@@ -1,0 +1,99 @@
+/* inst.cu: the kernels of one (family, L) variant.
+
+Copyright 2026 dashu-monty-cuda contributors.
+
+This file is part of dashu-monty-cuda, a free program; you can redistribute
+it and/or modify it under the terms of the GNU General Public License as
+published by the Free Software Foundation; either version 3 of the License,
+or (at your option) any later version.  See COPYING.
+*/
+
+/* build.rs compiles this file once per variant:
+
+     nvcc -fatbin -gencode ... -DDMC_FAMILY=<0|1|2> -DDMC_L=<L> inst.cu
+
+   DMC_FAMILY is 0 for solo (TPI = 1), 1 for warp (TPI = 2..32, a run-time
+   argument) and 2 for wide (TPI = 64 or 128).  The kernels are extern "C"
+   and named dmc_<op>_<letter><L> with the letter s, w or W: dmc_mul_s8,
+   dmc_mul_w12, dmc_reduce_W16.  Every kernel takes the frame and the TPI,
+   which the solo kernels ignore; the ladders take the ladder's parameter
+   block in between.
+
+   DMC_LADDERS = 0 leaves the two ladder kernels out: they hold some thirty
+   products each and take most of the time of a build, so build.rs compiles
+   them only up to DASHU_MONTY_CUDA_LADDER_MAX_L limbs per thread. */
+
+#include "frame.h"
+#include "elementwise.cuh"
+
+#ifndef DMC_LADDERS
+#define DMC_LADDERS 1
+#endif
+
+#if DMC_LADDERS
+#include "ladder_monty.cuh"
+#include "ladder_weier.cuh"
+#endif
+
+#define DMC_CAT_(a, b) a##b
+#define DMC_CAT(a, b) DMC_CAT_(a, b)
+#define DMC_KNAME(op) \
+  DMC_CAT (dmc_, DMC_CAT (op, DMC_CAT (_, DMC_CAT (DMC_LETTER, DMC_L))))
+#define DMC_KERNEL(op) \
+  extern "C" __global__ void __launch_bounds__ (DMC_TPB) \
+  DMC_KNAME (op) (dmc_frame f, uint32_t tpi)
+#define DMC_LKERNEL(op) \
+  extern "C" __global__ void __launch_bounds__ (DMC_TPB) \
+  DMC_KNAME (op) (dmc_frame f, dmc_ladder p, uint32_t tpi)
+
+#if DMC_FAMILY == 0
+
+#  define DMC_LETTER s
+#  define DMC_SOLO true
+#  define DMC_GROUP \
+    gm_group g; \
+    g.init (1); \
+    (void) tpi
+
+#elif DMC_FAMILY == 1
+
+#  define DMC_LETTER w
+#  define DMC_SOLO false
+#  define DMC_GROUP \
+    gm_group g; \
+    g.init (tpi)
+
+#else
+
+#  define DMC_LETTER W
+#  define DMC_SOLO false
+#  define DMC_GROUP \
+    __shared__ uint32_t smem[GM_WSHARED_WORDS (DMC_TPB, DMC_L)]; \
+    gm_wgroup g; \
+    g.init (tpi, smem, DMC_L)
+
+#endif
+
+#define DMC_BODY(op, fn) \
+  DMC_KERNEL (op) \
+  { \
+    DMC_GROUP; \
+    fn<DMC_L, DMC_SOLO> (g, f); \
+  }
+
+#define DMC_LBODY(op, fn) \
+  DMC_LKERNEL (op) \
+  { \
+    DMC_GROUP; \
+    fn<DMC_L, DMC_SOLO> (g, f, p); \
+  }
+
+DMC_BODY (mul, dmc_mul_body)
+DMC_BODY (lin, dmc_lin_body)
+DMC_BODY (mul_small, dmc_mul_small_body)
+DMC_BODY (reduce, dmc_reduce_body)
+
+#if DMC_LADDERS
+DMC_LBODY (mladder, dmc_mladder_body)
+DMC_LBODY (wladder, dmc_wladder_body)
+#endif

@@ -1,0 +1,117 @@
+//! The tuning table and the constants of the prover, as in FLINT's `ecpp.h`
+//! and `ecpp_tune`.
+
+/// Expected number of probable prime cofactors per round of the search.
+pub const MIN_PRIME: f64 = 4.0;
+
+/// From this size on, the pool admits every discriminant with a cheap class
+/// field tower, not only those with a small genus factor.
+pub const BIGPOOL_BITS: usize = 2500;
+
+/// Class number and odd part bounds of the pool.
+pub const POOL_HMAX: u32 = 400;
+pub const POOL_OMAX: u32 = 16;
+
+/// Bound on the size of the discriminants, as a power of two, by size of the input.
+pub const fn dmax_bits(bits: usize) -> u32 {
+    if bits < 1500 {
+        20
+    } else if bits < 3000 {
+        21
+    } else if bits < 4000 {
+        22
+    } else {
+        23
+    }
+}
+
+/// The primorial for the batch factoring is reduced in this many pieces when
+/// threads are used.
+pub const PRIMORIAL_CHUNKS: usize = 8;
+
+/// Largest number of odd prime factors of a discriminant of the pool.
+pub const DISC_MAXFAC: usize = 8;
+
+/// Cost bound for admission into the big pool.
+pub const DISC_COST_MAX: f64 = 20.0;
+
+/// Candidates realised for one number before giving up.
+pub const MAX_TRIES: usize = 16;
+
+/// Threads are only used from this size on.
+pub const THREAD_BITS: usize = 1000;
+
+/// bits, largest prime of the set, class number bound, trial division
+/// exponent: FLINT's table, with a lower trial division exponent from 1500
+/// bits on.  FLINT's was tuned on its arithmetic; here the remainder tree of
+/// the batch factoring costs more and the primality tests less, and the
+/// proofs of 2048 bits on one thread and of 3000 and 4096 bits on 24 threads
+/// are 10 to 25 per cent faster with 21 than with FLINT's 23 to 25 (measured
+/// on four or five primes each).  Above 4000 bits it is a guess: FLINT's
+/// less 4.
+const TUNE: [[usize; 4]; 19] = [
+    [300, 100, 4, 16],
+    [400, 120, 5, 17],
+    [600, 150, 6, 18],
+    [700, 250, 8, 20],
+    [1000, 350, 14, 21],
+    [1200, 400, 16, 21],
+    [1500, 450, 18, 21],
+    [2000, 450, 22, 21],
+    [2500, 500, 26, 21],
+    [3000, 500, 32, 21],
+    [3500, 500, 38, 21],
+    [4000, 500, 44, 21],
+    [4500, 550, 50, 21],
+    [5000, 600, 56, 22],
+    [6000, 700, 68, 23],
+    [7000, 800, 80, 23],
+    [8000, 900, 92, 24],
+    [9000, 1000, 104, 25],
+    [10000, 1100, 116, 26],
+];
+
+/// The parameters for an input of `bits` bits: the largest prime of the set,
+/// the class number bound and the trial division exponent.  Beyond the table
+/// they are extrapolated: 2 per 5 bits, 1 per 80 bits, and 1 per 4000 bits
+/// up to 30.
+pub fn tune(bits: usize) -> (u64, u32, u32) {
+    let Some(row) = TUNE.iter().find(|&&row| bits <= row[0]) else {
+        let [b, pmax, hmax, tdivexp] = TUNE[TUNE.len() - 1];
+        let beyond = bits - b;
+        return (
+            (pmax + beyond * 2 / 5) as u64,
+            (hmax + beyond / 80) as u32,
+            (tdivexp + beyond / 4000).min(30) as u32,
+        );
+    };
+    (row[1] as u64, row[2] as u32, row[3] as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_and_extrapolation() {
+        assert_eq!(tune(1), (100, 4, 16));
+        assert_eq!(tune(300), (100, 4, 16));
+        assert_eq!(tune(301), (120, 5, 17));
+        assert_eq!(tune(10000), (1100, 116, 26));
+        assert_eq!(tune(10500), (1100 + 200, 116 + 6, 26));
+        // the trial division exponent: FLINT's below 1500 bits, then 21
+        assert_eq!(tune(1200), (400, 16, 21));
+        assert_eq!(tune(1499), (450, 18, 21));
+        assert_eq!(tune(2048), (500, 26, 21));
+        assert_eq!(tune(4096), (550, 50, 21));
+        assert_eq!(tune(5000), (600, 56, 22));
+        assert_eq!(
+            tune(10_usize.pow(6)),
+            (1100 + 990_000 * 2 / 5, (116 + 990_000 / 80) as u32, 30)
+        );
+        assert_eq!(dmax_bits(1499), 20);
+        assert_eq!(dmax_bits(1500), 21);
+        assert_eq!(dmax_bits(3000), 22);
+        assert_eq!(dmax_bits(4000), 23);
+    }
+}

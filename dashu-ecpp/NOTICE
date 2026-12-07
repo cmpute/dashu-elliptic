@@ -1,0 +1,64 @@
+dashu-ecpp
+
+Copyright 2026 dashu-ecpp contributors.
+Licensed under the GNU General Public License, version 3 or later (see COPYING).
+
+The algorithm is a translation of the `ecpp` module of FLINT into Rust, with
+the two-phase scheduling of Enge's CM library.  The parts taken from each are
+listed here with their origin and license.
+
+1. src/ecpp/ of FLINT 3 (the ecpp module: ecpp.h, prove.c, disc.c,
+   cornacchia.c, point.c, point_gr.c, roots.c, genus_poly.c, tower.c,
+   cert.c, verify.c, and their tests).
+   Copyright (C) 2026 Fredrik Johansson.  Developed using Claude Fable 5.1.
+   From https://github.com/flintlib/flint, branch main, commit
+   5b0b5bef3f04e624da914704a287c7279e526773 (2026-12-03); the module is not
+   in a release yet.
+   License: GNU Lesser General Public License, version 3 or later.
+   FLINT's own statement of its prior art (doc/src/ecpp/prove.md), repeated
+   here because it applies to this crate as well:
+   - The organisation of the discriminant search follows fastECPP
+     (Franke, Kleinjung, Morain, Wirth 2004; Morain 2007), in the form of two
+     existing implementations: PARI/GP's primecert (Jared Asuncion) and CM
+     (Andreas Enge): discriminants smooth over a family of small primes,
+     whose square roots are computed once per n, the remainder-tree
+     factoring of the curve orders, the trial division bound and the minimum
+     gain per step.
+   - Taken from CM: the rounds of the search (the prime set is extended until
+     a few prime cofactors are expected), a trial division bound fixed for
+     the whole chain, the class number sieve in chunks, and the class field
+     tower with Hecke forms.  The normalisation of Weber's function as a
+     class invariant also follows CM.
+   - The decomposition of the class field tower is after Enge and Morain
+     (2003).
+   - New in FLINT: the factors of the Hilbert class polynomial over the genus
+     field, and the descent by radicals and by Kummer theory.
+   This crate is therefore distributed under the GNU General Public License,
+   version 3 or later (CM and dashu-monty-cuda carry the same license).
+
+2. CM 0.4.3 (Andreas Enge, Morain, et al.), https://www.multiprecision.org/cm/
+   lib/ecpp.c: the two phases (the descent that fixes the parameters of
+   every step, then the realisation of all of them, independent of each
+   other).  lib/classgroup.c: the composition and reduction of binary
+   quadratic forms.
+   License: GNU General Public License, version 3 or later.
+
+3. ecpp-verifier (Hubert Kario, Stefan Dordevic),
+   https://github.com/tomato42/ecpp-verifier
+   Only used as a description of the behaviour of Primo's certificate format
+   (Format=4); no code was copied.  The files tests/data/primo-*.out are
+   certificates written by Marcel Martin's Primo that ship with that
+   repository.
+   License: GNU Lesser General Public License, version 2.1 or later.
+
+4. Primo (Marcel Martin, https://www.ellipsa.eu/): the text format of the
+   certificates this crate writes and reads.  No code.
+
+5. PARI/GP (The PARI Group, https://pari.math.u-bordeaux.fr/): the class
+   numbers, the class polynomials and the composition tables of
+   tests/data/*.txt were computed with it and are used as reference data.
+   No code.
+
+Dependencies (not included): dashu-int, dashu-base, dashu-float,
+dashu-ball, dashu-poly, dashu-ntheory (MIT OR Apache-2.0), num-modular
+(Apache-2.0), rand (MIT OR Apache-2.0).

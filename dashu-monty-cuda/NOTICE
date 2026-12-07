@@ -1,0 +1,38 @@
+dashu-monty-cuda
+
+Copyright 2026 dashu-monty-cuda contributors.
+Licensed under the GNU General Public License, version 3 or later (see COPYING).
+
+This crate contains code from other projects:
+
+1. kernels/gm/gpu_mont.cuh
+   Multi-precision Montgomery arithmetic for GPU ECM stage 1.
+   Copyright 2026 Greg Childers.
+   From GMP-ECM, https://github.com/gchilders/gmp-ecm.git, branch
+   gpu-stage1-dynamic, commit 15188ce785409c339410ce6c81dd4a74e9e74126
+   (2026-10-26); file unchanged (its last change is commit 5ec835f).
+   SHA-256 of the vendored file:
+   775f4dc279137d3423897402f21c0b4ba7fd28de1016ef479d8738865705f017
+   License: GNU General Public License, version 3 or later.
+
+2. kernels/ladder_monty.cuh
+   The Montgomery ladder step and its bounds proof, with the general mode
+   (a24 and x(P) as full residues) added.
+   Copyright 2021 Seth Troishi, 2026 Greg Childers.
+   From the same repository, file gpu_stage1_kernel.cuh (ladder_step) and
+   the proof in the header of gpu_stage1.cu: ported, the order of the
+   operations and the bounds table unchanged.
+   License: GNU General Public License, version 3 or later.
+
+The rest of the crate is original to dashu-monty-cuda: kernels/frame.h,
+kernels/monty_ctx.cuh (the reduction, the zero test, the select and the
+memory access on top of gpu_mont.cuh), kernels/elementwise.cuh,
+kernels/ladder.cuh (the loop shared by the two ladders; it keeps the
+reference's conventions: the state (aX, aZ, bX, bZ) and the entry
+(P, 2P)), kernels/ladder_weier.cuh (the x-only ladder on a short
+Weierstrass curve, which GMP-ECM does not have), kernels/inst.cu, build.rs
+and everything under src/.
+
+Dependencies (not included): dashu-int and dashu-base (MIT OR Apache-2.0),
+cudarc (MIT OR Apache-2.0), the CUDA toolkit (NVIDIA license; only nvcc is
+run at build time, nothing of it is linked or redistributed).

@@ -1,0 +1,450 @@
+//! Shapes: how many threads hold one number.
+//!
+//! A number of n = TPI · L limbs is spread over TPI consecutive threads, L
+//! limbs each.  L is fixed when the kernels are built; TPI is a run-time
+//! argument of the warp and wide kernels.  A [`Shape`] is one (TPI, L).
+//!
+//! Everything here is host-side arithmetic on the build's variant table;
+//! nothing needs a GPU.
+
+use std::fmt;
+
+use crate::sys::VARIANTS;
+
+/// The number has to stay this far below 2^(32n): the lazy products of the
+/// kernels are correct for 16N <= 2^(32n).
+pub const SPARE_BITS: usize = 4;
+
+/// Threads per instance (1, 2, …, 32, 64 or 128) and limbs per thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Shape {
+    /// Threads holding one number together.
+    pub tpi: u32,
+    /// 32-bit limbs of the number in each of them.
+    pub l: u32,
+}
+
+/// Which kernels run a shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Family {
+    /// TPI = 1: one thread per number, no communication.
+    Solo,
+    /// TPI = 2, 4, …, 32: the lanes of part of a warp, shuffles.
+    Warp,
+    /// TPI = 64 or 128: whole warps of a block, shared memory.
+    Wide,
+}
+
+impl Family {
+    /// The family of kernels that runs `tpi` threads per instance.
+    pub fn of_tpi(tpi: u32) -> Option<Family> {
+        match tpi {
+            1 => Some(Family::Solo),
+            2..=32 if tpi.is_power_of_two() => Some(Family::Warp),
+            64 | 128 => Some(Family::Wide),
+            _ => None,
+        }
+    }
+
+    /// Every TPI of the family, in increasing order.
+    pub fn tpis(self) -> &'static [u32] {
+        match self {
+            Family::Solo => &[1],
+            Family::Warp => &[2, 4, 8, 16, 32],
+            Family::Wide => &[64, 128],
+        }
+    }
+
+    /// The letter of the family in kernel names.
+    pub fn letter(self) -> char {
+        match self {
+            Family::Solo => 's',
+            Family::Warp => 'w',
+            Family::Wide => 'W',
+        }
+    }
+}
+
+impl Shape {
+    /// The shape of `tpi` threads per instance and `l` limbs per thread.
+    pub const fn new(tpi: u32, l: u32) -> Shape {
+        Shape { tpi, l }
+    }
+
+    /// The family of kernels that runs this shape, or None if `tpi` is not
+    /// one a family knows.
+    pub fn family(self) -> Option<Family> {
+        Family::of_tpi(self.tpi)
+    }
+
+    /// Limbs in a number: TPI · L.
+    pub const fn limbs(self) -> usize {
+        (self.tpi * self.l) as usize
+    }
+
+    /// The largest modulus this shape holds, in bits.
+    pub const fn max_bits(self) -> usize {
+        32 * self.limbs() - SPARE_BITS
+    }
+
+    /// How many instances a block of 128 threads holds.
+    pub const fn instances_per_block(self) -> usize {
+        128 / self.tpi as usize
+    }
+
+    /// The instance count of a batch of `count` instances, padded to whole
+    /// blocks.
+    pub fn pad(self, count: usize) -> usize {
+        count.div_ceil(self.instances_per_block()) * self.instances_per_block()
+    }
+}
+
+impl fmt::Display for Shape {
+    /// The shape as in kernel names: `s8`, `w12`, `W16`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.family() {
+            Some(fam) => write!(f, "{}{}", fam.letter(), self.l),
+            None => write!(f, "{}:{}", self.tpi, self.l),
+        }
+    }
+}
+
+/// The limbs a modulus of `bits` bits needs at least.
+pub fn min_limbs(bits: usize) -> usize {
+    (bits + SPARE_BITS).div_ceil(32)
+}
+
+/// Every shape the build has kernels for, by family then L.
+pub fn compiled() -> Vec<Shape> {
+    let mut shapes: Vec<Shape> = VARIANTS
+        .iter()
+        .flat_map(|v| {
+            match v.family {
+                0 => &[1u32][..],
+                1 => &[2u32, 4, 8, 16, 32],
+                _ => &[64u32, 128],
+            }
+            .iter()
+            .map(|tpi| Shape::new(*tpi, v.l))
+        })
+        .collect();
+    shapes.sort_unstable();
+    shapes
+}
+
+/// Whether the build has the ladder kernels for this shape: they are
+/// built for at most [`ladder_max_l`] limbs per thread, where they fit in
+/// registers.  A shape without them does everything but
+/// [`MontgomeryRing::ladder`](crate::MontgomeryRing::ladder).
+pub fn has_ladders(shape: Shape) -> bool {
+    shape.family().is_some()
+        && VARIANTS
+            .iter()
+            .any(|v| v.family == family_index(shape.family()) && v.l == shape.l && v.ladders)
+}
+
+/// The largest L the ladder kernels were built for (`const` from the build:
+/// 0 when none were).
+pub const fn ladder_max_l() -> u32 {
+    crate::sys::LADDER_MAX_L
+}
+
+/// Whether the build has kernels for this shape.
+pub fn is_compiled(shape: Shape) -> bool {
+    shape.family().is_some()
+        && VARIANTS
+            .iter()
+            .any(|v| v.family == family_index(shape.family()) && v.l == shape.l)
+}
+
+/// The family as the build's variant table numbers it (3 for none).
+pub(crate) fn family_index(family: Option<Family>) -> u32 {
+    match family {
+        Some(Family::Solo) => 0,
+        Some(Family::Warp) => 1,
+        Some(Family::Wide) => 2,
+        None => 3,
+    }
+}
+
+/// The largest modulus any compiled shape holds, in bits.
+pub fn max_bits() -> usize {
+    VARIANTS
+        .iter()
+        .map(|v| match v.family {
+            0 => Shape::new(1, v.l),
+            1 => Shape::new(32, v.l),
+            _ => Shape::new(128, v.l),
+        })
+        .map(|s| s.max_bits())
+        .max()
+        .unwrap_or(0)
+}
+
+/// The shapes that can hold a modulus of `bits` bits and that the build has
+/// kernels for: the candidates the reference implementation times.
+///
+/// TPI runs over the powers of two up to 32 (up to 128 beyond what a warp
+/// holds), with L = ceil(min_limbs / TPI).  A solo shape of odd L brings the
+/// next even L too (it has a faster product), and a multi-threaded shape of
+/// one limb is skipped unless a single limb is all there is.
+pub fn candidates(bits: usize) -> Vec<Shape> {
+    let n_min = min_limbs(bits);
+    let warp_max_bits = 32 * 32 * max_l(Family::Warp) - SPARE_BITS;
+    let max_tpi = if bits > warp_max_bits { 128 } else { 32 };
+    let mut out = Vec::new();
+    let mut tpi = 1u32;
+    while tpi <= max_tpi {
+        let l0 = n_min.div_ceil(tpi as usize) as u32;
+        if !(tpi > 1 && l0 < 2 && n_min > 1) {
+            let more = if tpi == 1 && l0 % 2 == 1 { 2 } else { 1 };
+            for l in l0..l0 + more {
+                let shape = Shape::new(tpi, l);
+                if is_compiled(shape) {
+                    out.push(shape);
+                }
+            }
+        }
+        tpi *= 2;
+    }
+    out
+}
+
+/// The largest L the build has for a family (0 if none).
+fn max_l(family: Family) -> usize {
+    let idx = match family {
+        Family::Solo => 0,
+        Family::Warp => 1,
+        Family::Wide => 2,
+    };
+    VARIANTS
+        .iter()
+        .filter(|v| v.family == idx)
+        .map(|v| v.l as usize)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The shape to give [`Device::ring`](crate::Device::ring) for a modulus of
+/// `bits` bits that the ladders will multiply on: [`suggest`] when that
+/// shape has ladders, else the shape with the fewest threads whose L has
+/// them.  None if the build has none that holds the modulus.
+///
+/// The rule of [`suggest`] leaves 13 to 24 limbs per thread at some sizes,
+/// past where the ladders are built by default; this picks a shape with
+/// more threads there instead (for 16384 bits: TPI 64, L 9).  It is a
+/// fallback, not a timing: the shape of fewest threads need not be the
+/// fastest.
+pub fn suggest_ladder(bits: usize) -> Option<Shape> {
+    let default = suggest(bits)?;
+    if has_ladders(default) {
+        return Some(default);
+    }
+    let n = min_limbs(bits);
+    [1, 2, 4, 8, 16, 32, 64, 128]
+        .into_iter()
+        .map(|tpi| Shape::new(tpi, n.div_ceil(tpi as usize) as u32))
+        .find(|shape| has_ladders(*shape))
+}
+
+/// The shape [`Device::ring`](crate::Device::ring) picks for a modulus of
+/// `bits` bits when the caller gives none: None if the build has no kernels
+/// large enough.
+///
+/// A rule fitted to the throughput of the product kernel, measured on an L20
+/// while it was busy (so rough): for a given size the shapes with 8 to 16
+/// limbs per thread and TPI between n/16 and n/8 were within 15% of each
+/// other, 20 or more limbs per thread and the wide kernels were clearly
+/// slower.  The rule hits the fastest shape at every size measured:
+///
+/// - up to 8 limbs (252 bits): solo, L = n;
+/// - otherwise the fewest threads, a power of two from 2, that leave at most
+///   12 limbs per thread: 2 up to 24 limbs, 4 to 48, 8 to 96, 16 to 192, 32
+///   to 384; still 32 up to 768 limbs (24572 bits), then 64 up to 1536 and
+///   128 up to 3072.
+///
+/// Timing at run time (on the kernel that matters, the ladder) is to replace
+/// this; an explicit shape always wins.
+pub fn suggest(bits: usize) -> Option<Shape> {
+    let n = min_limbs(bits);
+    let shape = if n <= 8 {
+        Shape::new(1, n as u32)
+    } else if n <= 24 * 32 {
+        let mut tpi = 2u32;
+        while n.div_ceil(tpi as usize) > 12 {
+            tpi *= 2;
+        }
+        let tpi = tpi.min(32);
+        Shape::new(tpi, n.div_ceil(tpi as usize) as u32)
+    } else if n <= 24 * 64 {
+        Shape::new(64, n.div_ceil(64) as u32)
+    } else {
+        Shape::new(128, n.div_ceil(128) as u32)
+    };
+    is_compiled(shape).then_some(shape)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shapes_are_padded_to_whole_blocks() {
+        let s = Shape::new(8, 4);
+        assert_eq!(s.limbs(), 32);
+        assert_eq!(s.max_bits(), 1020);
+        assert_eq!(s.instances_per_block(), 16);
+        let expected: Vec<usize> = (0..40).map(|c: usize| c.div_ceil(16) * 16).collect();
+        assert_eq!((0..40).map(|c| s.pad(c)).collect::<Vec<_>>(), expected);
+        assert_eq!(Shape::new(128, 8).pad(3), 3);
+    }
+
+    #[test]
+    fn families() {
+        assert_eq!(Shape::new(1, 3).family(), Some(Family::Solo));
+        assert_eq!(Shape::new(32, 3).family(), Some(Family::Warp));
+        assert_eq!(Shape::new(64, 3).family(), Some(Family::Wide));
+        assert_eq!(Shape::new(3, 3).family(), None);
+        assert_eq!(Shape::new(48, 3).family(), None);
+        assert_eq!(Shape::new(256, 3).family(), None);
+        assert_eq!(Shape::new(4, 12).to_string(), "w12");
+        assert_eq!(Shape::new(2, 7).to_string(), "w7");
+        assert_eq!(Shape::new(3, 7).to_string(), "3:7");
+    }
+
+    #[test]
+    fn min_limbs_needs_the_spare_bits() {
+        assert_eq!(min_limbs(1), 1);
+        assert_eq!(min_limbs(28), 1);
+        assert_eq!(min_limbs(29), 2);
+        assert_eq!(min_limbs(1020), 32);
+        assert_eq!(min_limbs(1021), 33);
+    }
+
+    #[test]
+    fn compiled_shapes_are_the_builds_variants() {
+        let all = compiled();
+        assert!(!all.is_empty());
+        assert!(all.windows(2).all(|w| w[0] < w[1]));
+        for s in &all {
+            assert!(is_compiled(*s));
+        }
+        assert!(!is_compiled(Shape::new(1, 0)));
+        assert!(!is_compiled(Shape::new(3, 4)));
+        // the limits of the profiles
+        let top_l = max_l(Family::Warp);
+        assert_eq!(
+            max_bits(),
+            32 * (if max_l(Family::Wide) > 0 { 128 } else { 32 }) * top_l - SPARE_BITS
+        );
+    }
+
+    #[test]
+    fn candidates_follow_the_reference_rule() {
+        // 540 bits need 17 limbs: solo with L = 17 and 18, one shape per TPI
+        let expect = [
+            Shape::new(1, 17),
+            Shape::new(1, 18),
+            Shape::new(2, 9),
+            Shape::new(4, 5),
+            Shape::new(8, 3),
+            Shape::new(16, 2),
+        ]
+        .into_iter()
+        .filter(|s| is_compiled(*s))
+        .collect::<Vec<_>>();
+        assert_eq!(candidates(540), expect);
+        // 17 limbs: two threads, 9 limbs each
+        assert_eq!(suggest(540), Some(Shape::new(2, 9)));
+
+        // a single limb (28 bits): every TPI up to 32, even for the multi-threaded shapes
+        let c = candidates(28);
+        assert_eq!(c.first(), Some(&Shape::new(1, 1)));
+        for tpi in [1, 2, 4, 8, 16, 32] {
+            assert!(c.contains(&Shape::new(tpi, 1)), "{tpi}");
+        }
+        assert!(c.iter().all(|s| s.tpi <= 32));
+
+        // 30 bits need two limbs: solo only (the other shapes would be left with one limb
+        // per thread)
+        assert_eq!(candidates(30), vec![Shape::new(1, 2)]);
+
+        // beyond what a warp holds: TPI up to 128
+        let c = candidates(32 * 32 * max_l(Family::Warp) - SPARE_BITS + 1);
+        assert!(c.iter().any(|s| s.tpi == 128));
+        // 12288 bits need 385 limbs.  Within what a warp holds, TPI stops at 32 (the
+        // reference rule): the wide shapes are not candidates.
+        assert_eq!(candidates(32 * 128 * 3), vec![Shape::new(32, 13)]);
+        assert_eq!(suggest(32 * 128 * 3), Some(Shape::new(32, 13)));
+
+        // the largest modulus, and one bit more
+        assert!(candidates(max_bits())
+            .iter()
+            .any(|s| s.limbs() == (max_bits() + SPARE_BITS) / 32));
+        assert_eq!(candidates(max_bits() + 1), Vec::<Shape>::new());
+        assert_eq!(suggest(max_bits() + 1), None);
+    }
+
+    #[test]
+    fn suggest_follows_the_measured_rule() {
+        // the limb counts of the boundaries, as bits: 32 n - 4
+        let at = |n: usize| Some(Shape::new(1, n as u32));
+        assert_eq!(suggest(60), at(2));
+        assert_eq!(suggest(252), at(8));
+        // from 9 limbs on: two threads while L stays at most 12
+        assert_eq!(suggest(284), Some(Shape::new(2, 5)));
+        assert_eq!(suggest(764), Some(Shape::new(2, 12)));
+        assert_eq!(suggest(796), Some(Shape::new(4, 7)));
+        assert_eq!(suggest(32 * 48 - 4), Some(Shape::new(4, 12)));
+        assert_eq!(suggest(32 * 48 - 3), Some(Shape::new(8, 7)));
+        assert_eq!(suggest(32 * 96 - 4), Some(Shape::new(8, 12)));
+        assert_eq!(suggest(32 * 192 - 4), Some(Shape::new(16, 12)));
+        assert_eq!(suggest(32 * 384 - 4), Some(Shape::new(32, 12)));
+        // up to 768 limbs: still 32 threads
+        assert_eq!(suggest(32 * 768 - 4), Some(Shape::new(32, 24)));
+        // then the wide kernels, when the build has them
+        let wide = is_compiled(Shape::new(64, 13));
+        assert_eq!(suggest(32 * 768 - 3), wide.then_some(Shape::new(64, 13)));
+        assert_eq!(suggest(32 * 1536 - 4), wide.then_some(Shape::new(64, 24)));
+        assert_eq!(suggest(32 * 1536 - 3), wide.then_some(Shape::new(128, 13)));
+        assert_eq!(suggest(max_bits()), wide.then_some(Shape::new(128, 24)));
+        // every suggestion is compiled and holds its modulus
+        for bits in [
+            1, 28, 29, 60, 61, 252, 253, 284, 1000, 24572, 24573, 49148, 49149,
+        ] {
+            if let Some(s) = suggest(bits) {
+                assert!(is_compiled(s) && s.max_bits() >= bits, "{bits} bits: {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn suggest_ladder_has_ladders() {
+        if ladder_max_l() == 0 {
+            assert_eq!(suggest_ladder(1024), None);
+            return;
+        }
+        // the default shape wherever it has ladders, another one wherever
+        // it has not: every size the build can give ladders for gets one
+        for bits in 1..=max_bits().min(32 * 2048 - 4) {
+            let shape = suggest_ladder(bits).expect("a shape with ladders");
+            assert!(
+                has_ladders(shape) && shape.max_bits() >= bits,
+                "{bits} bits: {shape}"
+            );
+            let default = suggest(bits).expect("compiled");
+            if has_ladders(default) {
+                assert_eq!(shape, default, "{bits} bits");
+            }
+        }
+        // in the default build: the fewest threads whose L has ladders at
+        // the sizes whose default shape has none, and nothing past them
+        if ladder_max_l() == 16 && max_bits() == 32 * 3072 - 4 {
+            assert!(!has_ladders(suggest(16384).unwrap()));
+            assert_eq!(suggest_ladder(16384), Some(Shape::new(64, 9)));
+            assert_eq!(suggest_ladder(40960), Some(Shape::new(128, 11)));
+            assert_eq!(suggest_ladder(65532), suggest(65532));
+            assert_eq!(suggest_ladder(65533), None);
+        }
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "dashu-monty-cuda"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "GPL-3.0-or-later"
+description = "Batch Montgomery arithmetic on NVIDIA GPUs, with a dashu-int API"
+readme = "README.md"
+keywords = ["cuda", "montgomery", "bignum", "ecm", "ecpp"]
+categories = ["cryptography", "mathematics", "hardware-support", "api-bindings"]
+
+[dependencies]
+dashu-base = "0.6"
+dashu-int = "0.6"
+cudarc = { version = "0.19", default-features = false, features = [
+    "std",
+    "driver",
+    "nvrtc",
+    "dynamic-loading",
+    "cuda-version-from-build-system",
+    "fallback-latest",
+] }
+
+[profile.release]
+debug = 1

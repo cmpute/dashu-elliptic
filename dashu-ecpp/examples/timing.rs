@@ -1,0 +1,63 @@
+//! Timings of the prover: for each size given, a random prime of that many
+//! bits is proved on the threads given (the first argument, 0 for all the
+//! cores), then verified.
+//!
+//! ```text
+//! cargo run --release --example timing -- [threads] [bits...]
+//! ```
+
+use std::time::Instant;
+
+use dashu_base::BitTest as _;
+use dashu_ecpp::{prove, verify_with_threads, ProveOptions, Rng};
+use dashu_int::UBig;
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let threads: Option<usize> = args.next().map(|arg| arg.parse().expect("a number of threads")).filter(|&threads| threads > 0);
+    let verbose = std::env::var_os("ECPP_TIMING_VERBOSE").is_some();
+    let sizes: Vec<usize> = args.map(|arg| arg.parse().expect("a size in bits")).collect();
+    let sizes = if sizes.is_empty() { vec![1024, 2048, 4096] } else { sizes };
+    let all = || std::thread::available_parallelism().map_or(1, |n| n.get());
+    // ECPP_TIMING_SEED picks other random primes than the default ones
+    let seed: u64 = std::env::var("ECPP_TIMING_SEED").ok().and_then(|value| value.parse().ok()).unwrap_or(2026);
+    let mut rng = Rng::from_seed(seed);
+    for bits in sizes {
+        let n = random_prime(&mut rng, bits);
+        // ECPP_TIMING_TDIVEXP overrides FLINT's trial division bound (a tuning experiment)
+        let params = dashu_ecpp::Params {
+            tdivexp: std::env::var("ECPP_TIMING_TDIVEXP").ok().map(|value| value.parse().expect("an exponent")),
+            ..Default::default()
+        };
+        let options = ProveOptions { threads, seed: Some(1), verbose, params, ..Default::default() };
+        let start = Instant::now();
+        let certificate = prove(&n, &options).unwrap_or_else(|error| panic!("{bits} bits: {error}"));
+        let proved = start.elapsed();
+        let start = Instant::now();
+        verify_with_threads(&n, &certificate, threads.unwrap_or_else(all)).unwrap();
+        let verified = start.elapsed();
+        // what the steps cost: the largest discriminant and class number among them
+        let (mut largest, mut classes) = (0i64, 0usize);
+        for d in &certificate.discriminants {
+            largest = largest.max(d.unsigned_abs() as i64);
+            classes = classes.max(dashu_ecpp::qfb::reduced_forms(*d).len());
+        }
+        eprintln!(
+            "{bits} bits (seed {seed}) on {} thread(s): proved in {proved:.2?}, verified in {verified:.2?}; {} steps, largest |D| {largest}, largest class number {classes}",
+            threads.unwrap_or_else(all),
+            certificate.steps.len()
+        );
+    }
+}
+
+/// A random prime with `bits` bits, the three top bits set.
+fn random_prime(rng: &mut Rng, bits: usize) -> UBig {
+    let top = UBig::ONE << (bits - 2);
+    loop {
+        let candidate = (rng.next_below(&top) << 2usize) | (&top << 1usize) | &top | UBig::ONE;
+        if dashu_ntheory::is_probable_prime(&candidate) {
+            assert_eq!(candidate.bit_len(), bits);
+            return candidate;
+        }
+    }
+}

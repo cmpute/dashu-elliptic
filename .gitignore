@@ -1,0 +1,28 @@
+# Build output of cargo
+target/
+
+# GPU binaries that the build of dashu-monty-cuda may leave behind
+*.fatbin
+*.cubin
+
+# Test vectors too large for git: dashu-ecpp/README.md says how to get them back
+/dashu-ecpp/tests/data/hilbert-509096.txt
+/dashu-ecpp/tests/data/primo-4.3.3-12190bit-format4.out
+
+# Reference copy of a crate as published on crates.io: not a dependency
+/third_party/
+
+# Editors
+.vscode/
+.idea/
+*.swp
+
+# Temporary files
+*~
+*.orig
+*.rej
+*.log
+*.tmp
+__pycache__/
+core
+core.[0-9]*

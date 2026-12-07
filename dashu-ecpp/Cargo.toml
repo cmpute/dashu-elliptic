@@ -1,0 +1,33 @@
+[package]
+name = "dashu-ecpp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+description = "Elliptic curve primality proving (ECPP) with certificates in Primo's format, on dashu-int"
+keywords = ["primality", "ecpp", "elliptic-curve", "arbitrary-precision", "dashu"]
+categories = ["mathematics", "cryptography"]
+publish = false
+
+[features]
+default = []
+# the GPU point-multiplication engine; needs nvcc to build and an NVIDIA driver to run
+gpu = ["dep:dashu-monty-cuda"]
+
+[dependencies]
+# 0.6.3: Montgomery::sqrt, the inherent is_zero, ModularSymbols; dashu-poly's is_zero relies on it
+dashu-int = "0.6.3"
+dashu-base = "0.6"
+# Ball's midpoint is Repr<2>: building balls and taking midpoints needs these types
+dashu-float = "0.6"
+dashu-ball = "0.1"
+dashu-poly = "0.1"
+dashu-ntheory = "0.1"
+# ModularSymbols: UBig implements the trait, dashu-int does not re-export it
+num-modular = "0.6"
+# the Xoshiro256PlusPlus generator and a system entropy source, nothing else
+rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
+dashu-monty-cuda = { path = "../dashu-monty-cuda", optional = true }
+
+[profile.release]
+debug = false
