@@ -16,6 +16,11 @@ pub enum ProveError {
     VerificationFailed(VerifyError),
     /// The point-multiplication engine failed.
     Engine(EngineError),
+    /// The directory of the class data cache cannot be used.
+    Cache(String),
+    /// The progress file cannot be used: it is damaged, or it is the
+    /// progress of another number or of other parameters.
+    Progress(String),
 }
 
 /// Why a certificate does not prove that `n` is prime.
@@ -68,6 +73,8 @@ impl fmt::Display for ProveError {
             Self::GaveUp => write!(f, "no certificate was found"),
             Self::VerificationFailed(e) => write!(f, "internal error: the certificate built by the prover does not verify ({e})"),
             Self::Engine(e) => write!(f, "engine failure: {}", e.0),
+            Self::Cache(path) => write!(f, "the cache directory cannot be used: {path}"),
+            Self::Progress(message) => write!(f, "the progress file cannot be used: {message}"),
         }
     }
 }

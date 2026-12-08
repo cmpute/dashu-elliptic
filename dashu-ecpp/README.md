@@ -23,19 +23,21 @@ Done:
 - the prover on the CPU: the discriminant pool, the scan, the descent, the
   realisation; Hilbert class polynomials, the factors over the genus field,
   and the class field towers with Weber's invariant, in ball arithmetic;
+- the descent through the Kummer data of the levels of a tower of degree 5,
+  7, 11 and 13 (one p-th root instead of the powers of a degree-p
+  polynomial), built where the cost model says the numerics pay for
+  themselves;
+- a disk cache for the class polynomial data between the proofs
+  (`cache_dir`), and proofs that can be resumed: a progress file
+  (`progress`), and `descend` for the first phase alone;
 - the command line.
 
 Not done:
 
-- the descent by Kummer theory of FLINT: here every level of a class field
-  tower is descended by polynomial powers, 0.3 p^2 scalar multiplications for
-  a level of degree p, so the discriminants of large class number are
-  expensive and the scan avoids them;
-- the GPU engine (`EngineChoice::Gpu` is an error), a disk cache for the
-  class polynomial data, resumable descents;
+- the GPU engine (`EngineChoice::Gpu` is an error);
 - continuing a descent when the pool has no candidate left for a number: the
-  proof starts over with a larger pool (20 s at 4096 bits; one of the three
-  primes timed there needs it).
+  proof starts over with a larger pool (about 20 s lost at 4096 bits; one of
+  the three primes timed there needs it).
 
 Whether Primo itself accepts the certificates this crate writes has not
 been tried (they carry no `[Signature]`): please try one with
@@ -49,25 +51,43 @@ From Rust:
 use dashu_ecpp::{prove, verify, ProveOptions};
 use dashu_int::UBig;
 
-let n: UBig = "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000267".parse().unwrap();
+let n: UBig = "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000267".parse().unwrap(); // 10^100 + 267
 let options = ProveOptions { threads: Some(4), seed: Some(1), verbose: true, ..Default::default() };
 let certificate = prove(&n, &options)?; // verified before it is returned
 verify(&n, &certificate)?;
 print!("{}", certificate.to_primo());
 ```
 
-`ProveOptions` has the number of threads (all the cores by default), a seed
-(the same n, seed and number of threads give the same certificate; the
-number of threads matters because the scan tests more cofactors and counts
-its own cost as lower when it has more), the engine, three tuning parameters
-and `verbose`.
+`ProveOptions` has the number of threads (all the cores by default), a seed,
+the engine, three tuning parameters, `verbose`, and:
+
+- `cache_dir`: the class polynomial data are kept there between the proofs,
+  a file per discriminant and kind of data, and found there by the next
+  proofs.  A missing or damaged file only costs time: the data are
+  computed again, and the certificate is verified whatever the files say.
+  The directory does not change the certificate: the scan picks the
+  candidates without looking at it.  On this machine it saves nothing
+  measurable at 3000 bits and more, where the numerics are a small part of
+  a proof; it pays where they are dear (Hilbert class polynomials of large
+  class number) and for proofs that are run again.
+- `progress`: the file in which the proof keeps what it settles.  `prove`
+  started again on the same number and file goes on with the descent where
+  the file ends, and realises only the steps it does not have; a proof that
+  is through returns its certificate at once.  [`descend`] runs the first
+  phase alone and leaves such a file.
+
+The same n, seed and number of threads give the same certificate, whatever
+the cache directory holds.  The number of threads matters because the scan
+ranks the candidates by their cost per bit gained, and counts its own cost
+as lower when there are more threads.
 
 From the command line:
 
 ```text
-cargo run --release --example ecpp -- prove [--threads N] [--seed S] [--tdivexp E] [--out FILE] NUMBER
+cargo run --release --example ecpp -- prove [--threads N] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--out FILE] NUMBER
+cargo run --release --example ecpp -- descend [--threads N] [--tdivexp E] [--cache-dir DIR] --progress FILE NUMBER
 cargo run --release --example ecpp -- verify [--threads N] FILE
-cargo run --release --example ecpp -- is-prime NUMBER
+cargo run --release --example ecpp -- is-prime [--threads N] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
 ```
 
 Numbers are decimal, or hexadecimal with a `0x` prefix.  `prove` writes the
@@ -75,51 +95,70 @@ certificate to `FILE` (or the standard output) after checking it with this
 crate's verifier; the exit code is 0 for a prime, 1 for a composite or an
 invalid certificate, 2 for a wrong command line.
 
+With `--progress FILE`, a proof that is killed is gone on with by running
+the same command again.  `descend` runs the first phase alone, the search
+for the chain, and prints it; `prove --progress` on the same file then
+realises it in a few seconds.  The descent does not depend on the seed:
+`--seed` given to that `prove` fixes the seed of the realisation, and the
+runs after it take the seed from the file.  The file has to be removed for
+a proof from scratch.
+
 For timings: `cargo run --release --example timing -- [threads] [bits...]`.
 
 ## Timings
 
 Release build on a 2 x Xeon Gold 6462C (`available_parallelism` reports 24),
-random primes with the three top bits set, three of each size (two for the
-slow cases): the range is the shortest to the longest.
+random primes with the three top bits set, three of each size (one for 3000 and 4096 bits on one thread): the range is the
+shortest to the longest.
 
 | bits | 1 thread | 24 threads |
 |---|---|---|
-| 1024 | 0.9 - 1.1 s | 0.4 - 0.5 s |
-| 2048 | 8.8 - 12.6 s | 2.3 - 3.5 s |
-| 3000 | 64 - 74 s | 10 - 12 s |
-| 4096 | 253 - 388 s | 27 - 54 s |
+| 1024 | 0.82 - 1.1 s | 0.39 - 0.53 s |
+| 2048 | 8.4 - 10.7 s | 1.7 - 2.0 s |
+| 3000 | 64.4 s | 7.2 - 8.1 s |
+| 4096 | 272.1 s | 18.0 - 43.4 s |
 
 One of the 4096-bit primes needs a second pool: the default one has no
-candidate for one number of its chain, and the descent starts over.
+candidate for one number of its chain, and the descent starts over (43 s);
+the other two take 18 and 24 s.  The descent is the longer phase from 3000
+bits on: at 4096 bits about 16 s of the 18 to 24 s, half of it the probable
+prime tests of the cofactors.
+
+One 8192-bit prime on 24 threads: 617 s, 215 steps, verified in 5.3 s.
+The default pool ran out of candidates at one number, so the descent
+started over with the next (290 s together), and one step took 290 s to
+realise: a level of degree 29 has to be descended by polynomial powers.
+The tuning table above 8000 bits is FLINT's estimate, and the size of the
+pool there is the first thing to revisit.
 
 For comparison, the single-core times FLINT's documentation gives for the
 two small numbers: 10^100 + 267 in 17 ms (here 18 ms, 8 steps), 2^521 - 1 in
-84 ms (here 96 ms, 17 steps).  FLINT was not run here: the module is not in
+84 ms (here 102 ms, 18 steps).  FLINT was not run here: the module is not in
 a release yet.
 
-Verification: the 4096-bit certificates above in 0.4 s on 24 threads (9 to
-10 s on one); the 12190-bit, 363-step certificate written by Primo 4.3.3
+Verification: the 4096-bit certificates above in 0.4 to 0.5 s on 24 threads
+(10 s on one); the 12190-bit, 363-step certificate written by Primo 4.3.3
 (`tests/data/primo-4.3.3-12190bit-format4.out`) in 25 s on 24 threads.
 
 ## Tests
 
 ```text
-cargo test              # debug: a minute and a half
-cargo test --release    # 20 seconds
+cargo test              # about a minute and a half
+cargo test --release    # about a minute
 cargo clippy --all-targets
 ```
 
 The vectors: class polynomials against PARI (`tests/data/hilbert-*.txt`,
 the one with 500 classes is ignored by default), class numbers against
 PARI, the towers and the genus factors against the Hilbert class
-polynomials, certificates written by Primo (256, 768 and 12190 bits, the
-last ignored by default),
-tampering with every field of every kind of step, and the prover on random
-primes from 40 to 300 digits, on the two numbers above, on a 1040-bit prime
-with 1, 2 and 4 threads, on FLINT's regression case (1950 bits, n = 7 mod
-8, where the first two pools have no candidate worth its cost), and on
-composites.
+polynomials, the Kummer data against FLINT's test cases, certificates
+written by Primo (256, 768 and 12190 bits, the last ignored by default),
+tampering with every field of every kind of step, the cache (round trip,
+damaged and foreign files), the progress file (read back, a proof gone on
+with), and the prover on random primes from 40 to 300 digits, on the two
+numbers above, on a 1040-bit prime with 1, 2 and 4 threads, on FLINT's
+regression case (1950 bits, n = 7 mod 8, where the first two pools have no
+candidate worth its cost), and on composites.
 
 Two vectors are too large for git; the tests that use them (ignored by
 default) skip themselves, with a note, while the files are missing.  The
@@ -140,14 +179,16 @@ src/
   verify.rs    the verifier
   point.rs     scalar multiplication in Jacobian coordinates, the order check
   classpoly/   H_D, the genus factors, the class field towers; numeric.rs is all the ball arithmetic
+               kummer.rs the Kummer data and the descents through them; store.rs the disk cache
   poly/        what dashu-poly lacks for the descent: evaluation, roots
   qfb.rs       binary quadratic forms, the composition series of the class group
   disc.rs      the discriminant pool and the cost model
   scan.rs      one step of the descent: square roots, Cornacchia, batch trial division, tests
   downrun.rs   phase 1
   realise.rs   phase 2
+  progress.rs  the progress file
   engine/      the Engine trait and the CPU engine
-  prove.rs     prove and is_prime
+  prove.rs     prove, is_prime and descend
   nt/          sieves, product and remainder trees, Lucas sequences
 examples/
   ecpp.rs      the command line

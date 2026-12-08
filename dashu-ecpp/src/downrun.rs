@@ -8,6 +8,10 @@
 //!
 //! Every level keeps its scan, so that when the realisation of a step fails
 //! the descent can be resumed from that level with the next candidate.
+//!
+//! Given a journal ([`Journal`]), the descent writes what it settles to it;
+//! [`Descent::resume`] takes a descent up from what a journal says, for a
+//! proof that was interrupted ([`crate::Progress`]).
 
 use std::sync::Arc;
 
@@ -15,6 +19,7 @@ use dashu_base::BitTest as _;
 use dashu_int::UBig;
 
 use crate::disc;
+use crate::progress::{Choice, Journal, ProgressLevel};
 use crate::scan::{scan_cost, Candidate, Pool, Primorial, Scan};
 
 /// The primorials of a proof, by exponent: computed once and shared.
@@ -72,7 +77,7 @@ impl<'a> Level<'a> {
 pub struct GaveUp;
 
 /// The descent through the discriminant pool.
-pub struct Descent<'a> {
+pub struct Descent<'a, 'j> {
     /// The pool.
     pub pool: &'a Pool,
     tdivexp: u32,
@@ -86,9 +91,11 @@ pub struct Descent<'a> {
     /// of its input: the scans compare a dear candidate with starting over.
     /// `None` when the pool has them take one whatever it costs.
     spent: Option<f64>,
+    /// Where what the descent settles is written ([`Self::journal`]).
+    journal: Option<&'j Journal>,
 }
 
-impl<'a> Descent<'a> {
+impl<'a> Descent<'a, 'static> {
     /// A descent for `n` (a probable prime above 2^64) through `pool`.
     pub fn new(n: &UBig, pool: &'a Pool, tdivexp: u32, threads: usize, max_tries: usize) -> Self {
         // building the pool takes 0.95 s at Dmax = 2^22, as Dmax^1.5
@@ -101,7 +108,16 @@ impl<'a> Descent<'a> {
             max_tries,
             primorials: Primorials::new(if threads > 1 { crate::params::PRIMORIAL_CHUNKS } else { 1 }),
             levels: vec![Level::new(n.clone(), pool, tdivexp, threads)],
+            journal: None,
         }
+    }
+}
+
+impl<'a, 'j> Descent<'a, 'j> {
+    /// Writes what the descent settles to the journal from now on: every
+    /// candidate a level takes, every level given up, the end of the chain.
+    pub fn journal(&mut self, journal: Option<&'j Journal>) {
+        self.journal = journal;
     }
 
     /// Completes the chain from the last level on: candidates are taken
@@ -119,10 +135,15 @@ impl<'a> Descent<'a> {
                 threads,
                 max_tries,
                 spent,
+                journal,
             } = self;
+            let index = levels.len() - 1;
             let level = levels.last_mut().expect("an empty descent");
             // at most max_tries candidates are realised for one number
             if level.tries >= *max_tries {
+                if let Some(journal) = journal {
+                    journal.drop(index, &level.n);
+                }
                 levels.pop();
                 return Err(GaveUp);
             }
@@ -135,15 +156,28 @@ impl<'a> Descent<'a> {
             }
             let mut primorial = |e: u32| primorials.get(e);
             let Some(candidate) = level.scan.next_candidate(&mut primorial) else {
+                if let Some(journal) = journal {
+                    journal.drop(index, &level.n);
+                }
                 levels.pop();
                 return Err(GaveUp);
             };
             let q = candidate.q.clone();
+            if let Some(journal) = journal {
+                journal.down(
+                    index,
+                    &level.n,
+                    &Choice { d: pool.discs[candidate.disc].d, m: candidate.m.clone(), q: q.clone(), veven: candidate.veven },
+                );
+            }
             level.candidate = Some(candidate);
             // the end of the chain: q is below 2^64 and must be prime
             // (the scan tests for probable primality, which decides below 2^64)
             if q.bit_len() <= 64 {
                 return if dashu_ntheory::is_probable_prime(&q) {
+                    if let Some(journal) = journal {
+                        journal.end(index);
+                    }
                     Ok(())
                 } else {
                     continue;
@@ -177,6 +211,9 @@ impl<'a> Descent<'a> {
     pub fn retry_at(&mut self, level: usize) {
         assert!(level < self.levels.len());
         let q = self.levels[level].candidate.as_ref().expect("a candidate").q.clone();
+        if let Some(journal) = self.journal {
+            journal.drop(level + 1, &q);
+        }
         self.levels.truncate(level + 1);
         self.levels[level].scan.exclude(&q);
     }
@@ -187,6 +224,56 @@ impl<'a> Descent<'a> {
     pub fn retry_above(&mut self, level: usize) {
         assert!(level > 0);
         self.retry_at(level - 1);
+    }
+
+    /// The levels as a journal left them ([`crate::Progress::levels`]): the
+    /// first level proves [`Self::n0`], each next one the q of the candidate
+    /// above it, as the descent would have reached them.  The scans start
+    /// over, from the numbers the levels rule out.  `Err` when the levels
+    /// are not such a chain of this pool.
+    pub fn resume(&mut self, levels: &[ProgressLevel]) -> Result<(), String> {
+        let mut restored = Vec::with_capacity(levels.len());
+        let mut above: Option<UBig> = None;
+        for saved in levels {
+            let expected = above.unwrap_or_else(|| self.n0().clone());
+            if saved.n != expected {
+                return Err(format!("level {} is of another number than the level above leads to", restored.len()));
+            }
+            let mut level = Level::new(saved.n.clone(), self.pool, self.tdivexp, self.threads);
+            for q in &saved.excluded {
+                level.scan.exclude(q);
+            }
+            if let Some(choice) = &saved.choice {
+                level.candidate = Some(crate::scan::candidate_again(self.pool, &saved.n, choice).ok_or_else(|| format!("D = {} is not in the pool", choice.d))?);
+            }
+            level.tries = saved.tries;
+            above = level.candidate.as_ref().map(|candidate| candidate.q.clone());
+            restored.push(level);
+        }
+        self.levels = restored;
+        Ok(())
+    }
+
+    /// For a descent resumed with its last level open ([`crate::Progress::open`]):
+    /// the descent was going on below that level, and does again.
+    /// Whether the chain is complete instead: the candidate of the level has
+    /// a prime below 2^64 for q.
+    pub fn open_below(&mut self) -> bool {
+        let last = self.levels.last().expect("a level");
+        let q = last.candidate.as_ref().expect("the level is open: it has a candidate").q.clone();
+        if q.bit_len() > 64 {
+            self.levels.push(Level::new(q, self.pool, self.tdivexp, self.threads));
+            return false;
+        }
+        // below 2^64 the scan cannot say prime: the descent checks, and a
+        // composite has the level take its next candidate ([`Self::continue_from_last`])
+        if !dashu_ntheory::is_probable_prime(&q) {
+            return false;
+        }
+        if let Some(journal) = self.journal {
+            journal.end(self.levels.len() - 1);
+        }
+        true
     }
 }
 
@@ -203,7 +290,7 @@ mod tests {
         for n in [centennial, mersenne] {
             let mut found = None;
             for attempt in 0..=4 {
-                let (pool, tdivexp) = pool_for(n.bit_len(), attempt, &crate::prove::Params::default());
+                let (pool, tdivexp) = pool_for(n.bit_len(), attempt, &crate::prove::Params::default(), None);
                 let mut descent = Descent::new(&n, &pool, tdivexp, 4, MAX_TRIES);
                 if descent.continue_from_last().is_ok() {
                     let levels = descent.levels.len();
@@ -232,7 +319,7 @@ mod tests {
     #[test]
     fn retrying_a_level() {
         let n = UBig::from(2u8).pow(521) - UBig::ONE;
-        let (pool, tdivexp) = pool_for(n.bit_len(), 0, &crate::prove::Params::default());
+        let (pool, tdivexp) = pool_for(n.bit_len(), 0, &crate::prove::Params::default(), None);
         let mut descent = Descent::new(&n, &pool, tdivexp, 2, MAX_TRIES);
         descent.continue_from_last().unwrap();
         let depth = descent.levels.len();

@@ -1,28 +1,41 @@
 //! Prove and verify on the command line.
 //!
 //! ```text
-//! cargo run --release --example ecpp -- prove [--threads N] [--seed S] [--tdivexp E] [--out FILE] NUMBER
+//! cargo run --release --example ecpp -- prove [--threads N] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--out FILE] NUMBER
+//! cargo run --release --example ecpp -- descend [--threads N] [--tdivexp E] [--cache-dir DIR] --progress FILE NUMBER
 //! cargo run --release --example ecpp -- verify [--threads N] FILE
-//! cargo run --release --example ecpp -- is-prime NUMBER
+//! cargo run --release --example ecpp -- is-prime [--threads N] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
 //! ```
 //!
 //! A number is decimal, or hexadecimal with a `0x` prefix.  `prove` writes
 //! the certificate in Primo's `Format=4` to `FILE` (`-` for the standard
 //! output, the default) after checking it with this crate's verifier; the
 //! file can be verified again with `verify`, or in Primo (`Menu > Verify`).
+//! With `--cache-dir DIR` the class polynomial data are kept in `DIR`
+//! between the proofs, where the next ones find them.
+//!
+//! With `--progress FILE` a proof keeps its progress in `FILE`: started
+//! again on the same number, it goes on with the descent and with the steps
+//! the file does not have yet.  `descend` runs the first phase alone, the
+//! search for the chain, and prints the chain; `prove --progress FILE`
+//! then realises it.  The descent does not depend on the seed: `--seed`
+//! fixes the seed of the realisation the first time a proof goes on with
+//! the file, and the runs after that take it from the file.
+//! The file has to be removed for a proof from scratch.
 //! The exit code is 0 for a prime, 1 for a composite or an invalid
 //! certificate, and 2 for a wrong command line.
 
 use std::time::Instant;
 
 use dashu_base::BitTest as _;
-use dashu_ecpp::{prove, verify_with_threads, Certificate, Params, ProveOptions};
+use dashu_ecpp::{descend, prove, verify_with_threads, Certificate, Params, ProveOptions};
 use dashu_int::UBig;
 
 const USAGE: &str = "usage:
-  ecpp prove [--threads N] [--seed S] [--tdivexp E] [--out FILE] NUMBER
+  ecpp prove [--threads N] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--out FILE] NUMBER
+  ecpp descend [--threads N] [--tdivexp E] [--cache-dir DIR] --progress FILE NUMBER
   ecpp verify [--threads N] FILE
-  ecpp is-prime NUMBER
+  ecpp is-prime [--threads N] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
 numbers are decimal, or hexadecimal with a 0x prefix";
 
 /// What the command line says besides the command.
@@ -31,6 +44,8 @@ struct Options {
     threads: Option<usize>,
     seed: Option<u64>,
     tdivexp: Option<u32>,
+    cache_dir: Option<std::path::PathBuf>,
+    progress: Option<std::path::PathBuf>,
     out: Option<String>,
     positional: Vec<String>,
 }
@@ -58,6 +73,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--tdivexp" => {
                 options.tdivexp = Some(value()?.parse().map_err(|_| "--tdivexp needs a number")?);
+                i += 2;
+            }
+            "--cache-dir" => {
+                options.cache_dir = Some(value()?.into());
+                i += 2;
+            }
+            "--progress" => {
+                options.progress = Some(value()?.into());
                 i += 2;
             }
             "--out" => {
@@ -90,7 +113,15 @@ fn main() {
         "prove" => {
             let n = number(&one("prove"));
             let start = Instant::now();
-            let prove_options = ProveOptions { threads: options.threads, seed: options.seed, verbose: true, params: Params { tdivexp: options.tdivexp, ..Default::default() }, ..Default::default() };
+            let prove_options = ProveOptions {
+                threads: options.threads,
+                seed: options.seed,
+                verbose: true,
+                params: Params { tdivexp: options.tdivexp, ..Default::default() },
+                cache_dir: options.cache_dir.clone(),
+                progress: options.progress.clone(),
+                ..Default::default()
+            };
             let certificate = match prove(&n, &prove_options) {
                 Ok(certificate) => certificate,
                 Err(error) => {
@@ -115,6 +146,56 @@ fn main() {
                 None => print!("{certificate}"),
             }
         }
+        "descend" => {
+            let n = number(&one("descend"));
+            let Some(file) = options.progress.as_deref() else {
+                usage("descend needs --progress FILE, where the descent is kept for prove");
+            };
+            let start = Instant::now();
+            let prove_options = ProveOptions {
+                threads: options.threads,
+                params: Params { tdivexp: options.tdivexp, ..Default::default() },
+                cache_dir: options.cache_dir.clone(),
+                progress: Some(file.to_path_buf()),
+                ..Default::default()
+            };
+            let progress = match descend(&n, &prove_options) {
+                Ok(progress) => progress,
+                Err(error) => {
+                    eprintln!("ecpp: {error}");
+                    std::process::exit(1);
+                }
+            };
+            // the chain, number by number
+            let mut number = n.clone();
+            for (level, saved) in progress.levels.iter().enumerate() {
+                if let Some(choice) = &saved.choice {
+                    let classes = dashu_ecpp::qfb::reduced_forms(choice.d).len();
+                    eprintln!(
+                        "ecpp: {}: {} bits -> {} bits, D = {} (h = {classes}), v {}",
+                        level + 1,
+                        number.bit_len(),
+                        choice.q.bit_len(),
+                        choice.d,
+                        if choice.veven { "even" } else { "odd" }
+                    );
+                    number = choice.q.clone();
+                }
+            }
+            let Some(last) = progress.levels.last().filter(|_| progress.complete) else {
+                eprintln!("ecpp: the descent is not through");
+                std::process::exit(1);
+            };
+            eprintln!(
+                "ecpp: {} bits: {} levels, down to {} bits; {:.2?}; {} in {}",
+                n.bit_len(),
+                progress.levels.len(),
+                last.choice.as_ref().map_or(0, |choice| choice.q.bit_len()),
+                start.elapsed(),
+                progress.steps.len(),
+                file.display()
+            );
+        }
         "verify" => {
             let file = one("verify");
             let text = std::fs::read_to_string(&file).unwrap_or_else(|error| usage(&format!("{file}: {error}")));
@@ -134,7 +215,14 @@ fn main() {
         "is-prime" => {
             let n = number(&one("is-prime"));
             let start = Instant::now();
-            match prove(&n, &ProveOptions { threads: options.threads, seed: options.seed, ..Default::default() }) {
+            let prove_options = ProveOptions {
+                threads: options.threads,
+                seed: options.seed,
+                params: Params { tdivexp: options.tdivexp, ..Default::default() },
+                cache_dir: options.cache_dir,
+                ..Default::default()
+            };
+            match prove(&n, &prove_options) {
                 Ok(_) => eprintln!("prime ({:.2?})", start.elapsed()),
                 Err(error) => {
                     eprintln!("{error} ({:.2?})", start.elapsed());

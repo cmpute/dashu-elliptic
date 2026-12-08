@@ -8,6 +8,12 @@ pub const MIN_PRIME: f64 = 4.0;
 /// field tower, not only those with a small genus factor.
 pub const BIGPOOL_BITS: usize = 2500;
 
+/// From this size on, a class field tower is built with the Kummer data of
+/// its levels of degree 5 to 13 when the step can use them (n = +-1 mod p):
+/// the numerics grow, and a level costs a p-th root instead of the powers of
+/// a degree-p polynomial.
+pub const KUMMER_BITS: usize = 1500;
+
 /// Class number and odd part bounds of the pool.
 pub const POOL_HMAX: u32 = 400;
 pub const POOL_OMAX: u32 = 16;

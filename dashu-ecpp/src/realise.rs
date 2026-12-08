@@ -33,6 +33,7 @@ use crate::downrun::Descent;
 use crate::engine::{Engine, PointJob, PointOutcome, Twist};
 use crate::error::EngineError;
 use crate::nt;
+use crate::progress::Journal;
 use crate::rng::Rng;
 use crate::scan::Candidate;
 
@@ -175,28 +176,37 @@ fn level_rng(seed: u64, level: usize) -> Rng {
 
 /// Realises the steps of the chain of `descent` (after
 /// [`Descent::continue_from_last`] succeeded, every level has its
-/// candidate): the result for each level, on `threads` threads.
+/// candidate): the result for each level, on `threads` threads; `None` for
+/// the levels whose step is done already (`done`: a proof gone on with a
+/// journal, [`crate::Progress`]).  Each step is written to the journal as
+/// soon as it is realised.
 pub(crate) fn realise_chain(
-    descent: &Descent<'_>,
+    descent: &Descent<'_, '_>,
     class: &ClassData,
     engine: &dyn Engine,
     seed: u64,
     threads: usize,
-) -> Vec<Result<Realised, RealiseError>> {
+    done: &[bool],
+    journal: Option<&Journal>,
+) -> Vec<Option<Result<Realised, RealiseError>>> {
     let count = descent.levels.len();
     // the largest numbers first: they take the longest
-    let mut order: Vec<usize> = (0..count).collect();
+    let mut order: Vec<usize> = (0..count).filter(|&level| !done[level]).collect();
     order.sort_unstable_by_key(|&level| Reverse(descent.levels[level].n.bit_len()));
-    let done = crate::par::map(count, threads, |position| {
+    let realised = crate::par::map(order.len(), threads, |position| {
         let level = order[position];
         let current = &descent.levels[level];
         let candidate = current.candidate.as_ref().expect("a settled level");
         let disc = &descent.pool.discs[candidate.disc];
-        realise(&current.n, disc, candidate, class, engine, &mut level_rng(seed, level))
+        let result = realise(&current.n, disc, candidate, class, engine, &mut level_rng(seed, level));
+        if let (Some(journal), Ok(realised)) = (journal, &result) {
+            journal.step(level, &realised.step);
+        }
+        result
     });
-    let mut results = vec![Err(RealiseError::Failed); count];
-    for (position, result) in done.into_iter().enumerate() {
-        results[order[position]] = result;
+    let mut results = vec![None; count];
+    for (position, result) in realised.into_iter().enumerate() {
+        results[order[position]] = Some(result);
     }
     results
 }
@@ -283,15 +293,15 @@ pub(crate) mod tests {
         // the chain of a small prime: every level is realised, and the steps
         // verify together
         let n = UBig::from(10u8).pow(100) + UBig::from(267u32);
-        let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &crate::ProveOptions::default().params);
+        let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &crate::ProveOptions::default().params, None);
         let mut descent = Descent::new(&n, &pool, tdivexp, 1, crate::params::MAX_TRIES);
         descent.continue_from_last().unwrap();
         let count = descent.levels.len();
         let class = ClassData::new();
         for threads in [1usize, 3, 64] {
-            let results = realise_chain(&descent, &class, &crate::engine::CpuEngine, 5, threads);
+            let results = realise_chain(&descent, &class, &crate::engine::CpuEngine, 5, threads, &vec![false; descent.levels.len()], None);
             assert_eq!(results.len(), count);
-            let steps: Vec<Step> = results.into_iter().map(|result| result.expect("realised").step).collect();
+            let steps: Vec<Step> = results.into_iter().map(|result| result.expect("realised on the threads").expect("realised").step).collect();
             let certificate = crate::Certificate { n: n.clone(), steps, discriminants: Vec::new() };
             crate::verify::verify(&n, &certificate).unwrap();
         }

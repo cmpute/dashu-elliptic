@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use dashu_base::BitTest as _;
+
 use dashu_int::monty::{Montgomery, MontgomeryRepr};
 use dashu_base::Sign;
 use dashu_int::{IBig, UBig};
@@ -22,6 +24,37 @@ pub(crate) fn splitting_prime(d: i64, y: u64, start: u64) -> UBig {
         })
         .find(dashu_ntheory::is_probable_prime)
         .expect("a prime of the principal form")
+}
+
+/// A prime of exactly `bits` bits represented by the principal form of the
+/// discriminant d < 0, n = x^2 + |d| y^2 / 4 or x^2 + x y + (1 + |d|) y^2 / 4,
+/// in the class `residue` modulo `modulus`: x runs in a class modulo
+/// `modulus`, for y = 1, 2, ... until a prime turns up.
+pub(crate) fn splitting_prime_of_size(d: i64, bits: usize, modulus: u64, residue: u64) -> UBig {
+    let (c, cross) = if d % 4 == 0 { ((-d / 4) as u64, 0u64) } else { (((1 - d) / 4) as u64, 1) };
+    // from there x^2 is between 2^(bits-1) and 2^bits: (3/4 2^(bits/2))^2
+    let base = UBig::from(3u8) << (bits / 2 - 2);
+    let step = UBig::from(modulus);
+    let below = crate::scan::mod_small(&base, modulus);
+    for y in 1u64.. {
+        let value = |x: &UBig| x * x + UBig::from(cross * y) * x + UBig::from(c * y * y);
+        // n(x) = n(x0) (mod modulus) for x = x0 (mod modulus)
+        let class = |x: u64| (x * x + cross * y * x + c * y * y) % modulus;
+        for x0 in (0..modulus).filter(|&x| class(x) == residue) {
+            // the smallest x >= base in the class of x0
+            let start = &base + UBig::from((x0 + modulus - below) % modulus);
+            let mut x = start;
+            for _ in 0..400 {
+                let n = value(&x);
+                if n.bit_len() == bits && n.bit(0) && dashu_ntheory::is_probable_prime(&n) {
+                    assert_eq!(crate::scan::mod_small(&n, modulus), residue);
+                    return n;
+                }
+                x += &step;
+            }
+        }
+    }
+    unreachable!()
 }
 
 /// The contents of the test data file `name` of `tests/data`, read when the

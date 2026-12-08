@@ -11,9 +11,14 @@
 //! parameters of every step, then the realisation of all the steps, which
 //! are independent of each other and run in parallel.
 //!
-//! There is a CPU engine only ([`EngineChoice::Gpu`] is an error), and the
-//! descent by Kummer theory of FLINT is not implemented: every level of a
-//! class field tower is descended by polynomial powers.
+//! There is a CPU engine only ([`EngineChoice::Gpu`] is an error).  The
+//! levels of a class field tower are descended by Kummer theory where that
+//! pays, from [`params::KUMMER_BITS`] on, and by polynomial powers else.
+//!
+//! The class polynomial data can be kept in a directory between the proofs
+//! ([`ProveOptions::cache_dir`]), and the progress of a proof in a file, so
+//! that an interrupted proof is resumed where it stopped
+//! ([`ProveOptions::progress`], [`descend`]).
 //!
 //! Big integers are [`UBig`].  Everything the prover does is checked by the
 //! verifier before [`prove`] returns, so the correctness of a certificate
@@ -33,6 +38,7 @@ mod par;
 mod params;
 mod point;
 mod poly;
+mod progress;
 mod prove;
 pub mod qfb;
 mod realise;
@@ -47,7 +53,8 @@ pub use downrun::{Descent, GaveUp, Level, Primorials};
 pub use engine::{Engine, EngineChoice, PointJob, PointOutcome, Twist};
 pub use error::{EngineError, ParseError, ProveError, VerifyError};
 pub use params::tune;
-pub use prove::{is_prime, prove, Params, ProveOptions};
+pub use progress::{Choice, Journal, Progress, ProgressLevel};
+pub use prove::{descend, is_prime, prove, Params, ProveOptions};
 pub use rng::Rng;
 pub use scan::{cornacchia, Candidate, Pool, Primorial, Scan};
 pub use verify::{verify, verify_with_threads};

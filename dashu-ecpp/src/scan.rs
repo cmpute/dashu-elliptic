@@ -2,7 +2,8 @@
 //!
 //! Translated from FLINT's `prove.c` (`scan_init`, `_scan_fill_batch`,
 //! `_scan_next_candidate`) and `cornacchia.c`.  The square roots are
-//! dashu-int's (`Montgomery::sqrt`), not FLINT's shared Tonelli-Shanks.
+//! Tonelli–Shanks in dashu-int's Montgomery form ([`RootPlan`]), with what
+//! does not depend on the element computed once per number.
 //!
 //! For a number n, the discriminants of the pool are taken in the order of
 //! the pool, as the prime set grows: a prime p enters the set when p^* is a
@@ -12,14 +13,15 @@
 //! ([`MIN_PRIME`]).  Then the square roots are taken (in parallel),
 //! Cornacchia is run for all of them (in parallel), the small prime factors
 //! of the orders are removed with one remainder tree, and the admissible
-//! cofactors are sorted by size and tested for probable primality, smallest
-//! first; the probable prime with the best cost per bit gained is the
+//! cofactors are sorted by their estimated cost per bit gained and tested
+//! for probable primality in that order: the first probable prime is the
 //! candidate ([`Scan::next_candidate`]).
 
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use dashu_base::{BitTest as _, DivRem as _, Gcd, SquareRoot as _, SquareRootRem as _, UnsignedAbs as _};
-use dashu_int::monty::MontgomeryRepr;
+use dashu_int::monty::{Montgomery, MontgomeryRepr};
 use dashu_int::{IBig, Sign, UBig};
 use num_modular::ModularSymbols as _;
 
@@ -35,11 +37,14 @@ use crate::par;
 const PATIENCE: f64 = 40.0;
 
 /// The cost of one scan, in scalar multiplications at the size of `bits`:
-/// the square roots, the batch factoring and the primality tests.  Measured
-/// on the scans of the proofs of 1024 to 4096 bits, down the chains (the
-/// first scan of a proof computes the square roots of the prime set): about
-/// 8 (bits / 1024)^0.75 + 1 on one thread, 3 to 7 times less on 24,
-/// whatever the size.
+/// what the score of a candidate ([`Entry::score`]) counts for the scan that
+/// found it, and what every scan adds to what a proof has spent
+/// ([`crate::Descent`]).  Measured on the scans of the proofs of 1024 to
+/// 4096 bits when the batch factoring was their dearer part: about
+/// 8 (bits / 1024)^0.75 + 1 on one thread, 3 to 7 times less on 24.  A scan
+/// costs a third of that on 24 threads now, but as a weight the value
+/// stands: on five primes each, the proofs were 1 to 2 per cent slower
+/// with a quarter of it and 9 to 15 with four times.
 pub(crate) fn scan_cost(bits: usize, threads: usize) -> f64 {
     (8.0 * (bits as f64 / 1024.0).powf(0.75) + 1.0) / (threads as f64).sqrt()
 }
@@ -113,15 +118,30 @@ pub struct Pool {
     /// Whether a dear candidate is taken when the pool is exhausted, whatever
     /// its cost ([`Pool::set_take_dear`]).
     take_dear: bool,
+    /// For each prime of the set, the discriminants that have it as a
+    /// factor: those that become available when the prime enters the set.
+    with_prime: Vec<Vec<u32>>,
 }
 
 impl Pool {
     /// The pool of FLINT's `ecpp_prove`: odd primes up to `pmax`, the
-    /// discriminants of [`disc::table`] up to `dmax`.
-    pub fn new(pmax: u64, dmax: u64, hmax: u32, omax: u32, costmax: f64) -> Self {
+    /// discriminants of [`disc::table`] up to `dmax`.  The class polynomial
+    /// data are kept in the directory `cache_dir`, and taken from there, when
+    /// it is given.
+    pub fn new(pmax: u64, dmax: u64, hmax: u32, omax: u32, costmax: f64, cache_dir: Option<&Path>) -> Self {
         let primes: Vec<u64> = sieve::primes_up_to(pmax).into_iter().skip(1).map(u64::from).collect();
         let discs = disc::table(&primes, dmax, hmax, omax, costmax);
-        Self { primes, discs, class: crate::classpoly::ClassData::new(), dmax, take_dear: false }
+        let class = match cache_dir {
+            Some(dir) => crate::classpoly::ClassData::with_cache(dir),
+            None => crate::classpoly::ClassData::new(),
+        };
+        let mut with_prime = vec![Vec::new(); primes.len()];
+        for (i, disc) in discs.iter().enumerate() {
+            for &f in &disc.fac {
+                with_prime[f as usize].push(i as u32);
+            }
+        }
+        Self { primes, discs, class, dmax, take_dear: false, with_prime }
     }
 
     /// The class polynomial data computed so far.
@@ -182,28 +202,6 @@ impl Primorial {
         let value = trees::product(pieces.iter().cloned());
         Self { value, chunks: pieces }
     }
-
-    /// `self mod m`: each piece is reduced separately when there are pieces,
-    /// and the residues are multiplied modulo m through a balanced tree whose
-    /// levels are shared by the threads.
-    fn remainder(&self, m: &UBig, threads: usize) -> UBig {
-        if self.chunks.is_empty() || threads <= 1 {
-            return &self.value % m;
-        }
-        let mut level: Vec<UBig> = par::map(self.chunks.len(), threads, |k| &self.chunks[k] % m);
-        while level.len() > 1 {
-            level = par::map(level.len().div_ceil(2), threads, |i| {
-                let first = &level[2 * i];
-                let product = if 2 * i + 1 < level.len() { first * &level[2 * i + 1] } else { first.clone() };
-                if product < *m {
-                    product
-                } else {
-                    product % m
-                }
-            });
-        }
-        level.pop().expect("nonempty")
-    }
 }
 
 /// A square root modulo n.
@@ -213,6 +211,140 @@ enum Root {
     Ok(UBig),
     /// There is no root: n is composite.
     Failed,
+}
+
+/// The largest integer examined for a quadratic non-residue modulo n: the
+/// least one is almost always among the first few.
+const NON_RESIDUE_LIMIT: u64 = 1 << 16;
+
+/// Tonelli–Shanks for the square roots modulo n of the genus characters of
+/// one number.  dashu-int's square root raises a quadratic non-residue to
+/// the odd part of n − 1 for every element anew, and n − 1's odd part for
+/// every element besides the power of the root; here it is one power per
+/// element, and what does not depend on the element is one more power for
+/// all of them, a task of its own ([`Scan::prefetch`]).
+struct RootPlan {
+    /// n − 1 = odd · 2^s.
+    s: usize,
+    /// The power of the element that is the root, or its first candidate:
+    /// (n+1)/4, (n+3)/8 or (odd+1)/2.
+    exponent: UBig,
+    /// What the elements may need besides: `None` for n ≡ 3 (mod 4), and
+    /// for a composite n ≡ 1 (mod 8) without a non-residue among the small
+    /// numbers, for which no root is found.
+    shared: Option<Shared>,
+}
+
+/// What the elements of a number n ≡ 1 or 5 (mod 8) may need, as one power.
+enum Shared {
+    /// n ≡ 5 (mod 8): 2^((n-1)/4), a square root of −1; the candidate is
+    /// the root of −element for half the elements, and a root of the element
+    /// once multiplied by it.
+    SqrtMinusOne(UBig),
+    /// n ≡ 1 (mod 8): a quadratic non-residue raised to `odd`, n − 1 =
+    /// odd · 2^s, which generates the subgroup the root is recovered in.
+    NonResidue { z: u64, odd: UBig },
+}
+
+impl Shared {
+    /// The power, as a residue.
+    fn power(&self, ring: &MontgomeryRepr) -> UBig {
+        match self {
+            Self::SqrtMinusOne(exponent) => ring.reduce(UBig::from(2u8)).pow(exponent).residue(),
+            Self::NonResidue { z, odd } => ring.reduce(UBig::from(*z)).pow(odd).residue(),
+        }
+    }
+}
+
+impl RootPlan {
+    /// The plan for the odd `n`: no power is taken here.
+    fn new(n: &UBig) -> Self {
+        let n_minus_1 = n - UBig::ONE;
+        let s = n_minus_1.trailing_zeros().expect("n is odd");
+        // (n − 1) / 2^(s+1) + 1: (odd + 1) / 2, and (n + 1)/4, (n + 3)/8 for s = 1, 2
+        let exponent = (&n_minus_1 >> (s + 1)) + UBig::ONE;
+        let shared = match s {
+            1 => None,
+            2 => Some(Shared::SqrtMinusOne(&n_minus_1 >> 2usize)),
+            _ => {
+                let odd = &n_minus_1 >> s;
+                // the least quadratic non-residue
+                let mut shared = None;
+                for z in 2..=NON_RESIDUE_LIMIT {
+                    match UBig::from(z).checked_jacobi(n) {
+                        Some(1) => {}
+                        Some(-1) => {
+                            shared = Some(Shared::NonResidue { z, odd });
+                            break;
+                        }
+                        // a number not coprime to n: n is composite, no root is to be found
+                        _ => break,
+                    }
+                }
+                shared
+            }
+        };
+        Self { s, exponent, shared }
+    }
+
+    /// A square root of the `element` modulo n; `None` when there is none,
+    /// as for a character of a composite n.  The root is verified, so it is
+    /// a true root whatever n is.  `power` is the power of [`Self::shared`],
+    /// taken by whichever needs it first.
+    fn root<'a>(&self, ring: &'a MontgomeryRepr, element: Montgomery<'a>, power: &OnceLock<UBig>) -> Option<Montgomery<'a>> {
+        let residue = element.residue();
+        if residue.is_zero() {
+            return None;
+        }
+        if residue.is_one() {
+            return Some(element);
+        }
+        let mut root = element.pow(&self.exponent);
+        match &self.shared {
+            // element^((n-1)/4) = -1: the candidate is a root of -element
+            Some(shared @ Shared::SqrtMinusOne(_)) if root.sqr() != element => {
+                let sqrt_minus_one = power.get_or_init(|| shared.power(ring)).clone();
+                root = &root * &ring.reduce(sqrt_minus_one);
+            }
+            Some(shared @ Shared::NonResidue { .. }) => {
+                // Tonelli–Shanks: root = a^((odd+1)/2) and T = root^2 = a^(odd+1); the
+                // powers of a^odd are followed through T, which is a itself at the end
+                let generator = power.get_or_init(|| shared.power(ring)).clone();
+                let mut c = ring.reduce(generator);
+                let mut big = root.sqr();
+                let mut m = self.s;
+                while big != element {
+                    // the least i < m with (a^odd)^(2^i) = 1, that is T^(2^i) = a^(2^i)
+                    let (mut t, mut a) = (big.clone(), element.clone());
+                    let mut i = 0;
+                    while t != a && i < m {
+                        t = t.sqr();
+                        a = a.sqr();
+                        i += 1;
+                    }
+                    if i == m {
+                        return None;
+                    }
+                    // b = c^(2^(m-i-1)), then c = b^2, T = T·b^2 and root = root·b
+                    let mut b = c.clone();
+                    for _ in 0..m - i - 1 {
+                        b = b.sqr();
+                    }
+                    c = b.sqr();
+                    big = &big * &c;
+                    root = &root * &b;
+                    m = i;
+                }
+            }
+            _ => {
+                // n ≡ 1 (mod 8) without a non-residue: no root
+                if self.s > 2 {
+                    return None;
+                }
+            }
+        }
+        (root.sqr() == element).then_some(root)
+    }
 }
 
 /// One curve order of the current batch.
@@ -255,6 +387,47 @@ pub struct Candidate {
     pub sqrts: Vec<UBig>,
 }
 
+impl Entry {
+    /// The estimated cost per bit gained: the realisation plus the scan that
+    /// found the cofactor, in scalar multiplications.
+    fn score(&self, bits: usize, threads: usize) -> f64 {
+        (self.cost + scan_cost(bits, threads)) / (bits.saturating_sub(self.q.bit_len()).max(1) as f64)
+    }
+}
+
+/// The candidate a journal keeps ([`crate::progress::Choice`]) for `n`
+/// again, for a descent that is resumed: the discriminant has to be in the
+/// pool, and n to have the square roots of its genus characters modulo it,
+/// which are computed anew.  `None` otherwise.
+pub(crate) fn candidate_again(pool: &Pool, n: &UBig, choice: &crate::progress::Choice) -> Option<Candidate> {
+    let disc = pool.discs.iter().position(|disc| disc.d == choice.d)?;
+    let d = &pool.discs[disc];
+    let ring = MontgomeryRepr::new(n.clone());
+    let mut pstar = Vec::with_capacity(d.fac.len() + 1);
+    let mut sqrts = Vec::with_capacity(d.fac.len() + 1);
+    for &f in &d.fac {
+        let p = pool.primes[f as usize];
+        let p = if p % 4 == 1 { p as i64 } else { -(p as i64) };
+        pstar.push(p);
+        sqrts.push(ring.reduce(IBig::from(p)).sqrt()?.residue());
+    }
+    if d.q0 != 1 {
+        pstar.push(d.q0);
+        // 2 sqrt(q0) for q0 = -4, 8, -8
+        sqrts.push((ring.reduce(IBig::from(d.q0)).sqrt()?.residue() << 1usize) % n);
+    }
+    Some(Candidate {
+        disc,
+        m: choice.m.clone(),
+        q: choice.q.clone(),
+        veven: choice.veven,
+        cost: disc::cost(d, choice.veven, n.bit_len(), None, None),
+        tower: disc::use_tower(d, choice.veven),
+        pstar,
+        sqrts,
+    })
+}
+
 /// The state of the search for the candidates of one number.
 pub struct Scan<'a> {
     n: UBig,
@@ -269,9 +442,14 @@ pub struct Scan<'a> {
     sym: Vec<i8>,
     /// (-4 / n), (8 / n), (-8 / n).
     sym2: [i8; 3],
+    /// n mod 5, 7, 11 and 13: which levels of a class field tower a Kummer
+    /// descent can take ([`disc::kummer_wanted`]).
+    nmodp: [u64; 4],
     /// The square roots of the p^* and of -1, 2, -2.
     sqrt: Vec<Root>,
     sqrt2: [Root; 3],
+    /// Tonelli–Shanks for this n, made at the first [`Scan::prefetch`].
+    plan: Option<RootPlan>,
     /// The primes that are in the set.
     active: Vec<bool>,
     /// The discriminants already used for this n.
@@ -283,7 +461,8 @@ pub struct Scan<'a> {
     /// The admissible range of the cofactors.
     qmin: UBig,
     qmax: UBig,
-    /// The current batch, sorted by q; the first `bpos` are tested.
+    /// The current batch, sorted by score ([`Entry::score`]); the first
+    /// `bpos` are tested.
     batch: Vec<Entry>,
     bpos: usize,
     /// The realisation cost (in scalar multiplications) up to which a
@@ -333,8 +512,10 @@ impl<'a> Scan<'a> {
             ring: MontgomeryRepr::new(n.clone()),
             sym: vec![0; count],
             sym2,
+            nmodp: crate::classpoly::kummer::DEGREES.map(|p| mod_small(n, p as u64)),
             sqrt: vec![Root::Unknown; count],
             sqrt2: std::array::from_fn(|_| Root::Unknown),
+            plan: None,
             active: vec![false; count],
             used: vec![false; pool.discs.len()],
             pprime: 0,
@@ -440,10 +621,19 @@ impl<'a> Scan<'a> {
             .collect();
         which.extend((0..count).filter(|&k| need[k] && self.sqrt[k] == Root::Unknown).map(|k| k as i64));
 
-        let primes = &self.pool.primes;
-        let ring = &self.ring;
-        let roots = par::map(which.len(), self.threads, |i| {
-            let w = which[i];
+        let Self { pool, threads, plan, n, ring, .. } = self;
+        let plan = plan.get_or_insert_with(|| RootPlan::new(n));
+        // the power the elements may share is a task of its own, the first one; an
+        // element that needs it before it is there waits for it
+        let power = OnceLock::new();
+        let setup = usize::from(plan.shared.is_some());
+        let primes = &pool.primes;
+        let mut roots = par::map(which.len() + setup, *threads, |i| {
+            if i < setup {
+                power.set(plan.shared.as_ref().expect("a shared power").power(ring)).ok();
+                return None;
+            }
+            let w = which[i - setup];
             let value: IBig = if w >= 0 {
                 let p = primes[w as usize];
                 if p % 4 == 1 { p.into() } else { -IBig::from(p) }
@@ -455,9 +645,9 @@ impl<'a> Scan<'a> {
                 }
             };
             // None: the Jacobi symbol is 1 but there is no root, so n is composite
-            ring.reduce(value).sqrt().map(|root| root.residue())
+            plan.root(ring, ring.reduce(value), &power).map(|root| root.residue())
         });
-        for (w, root) in which.into_iter().zip(roots) {
+        for (w, root) in which.into_iter().zip(roots.drain(setup..)) {
             let state = root.map_or(Root::Failed, Root::Ok);
             if w >= 0 {
                 self.sqrt[w as usize] = state;
@@ -498,7 +688,7 @@ impl<'a> Scan<'a> {
     /// discriminants that become available are expected to yield about
     /// [`MIN_PRIME`] prime cofactors; then square roots, Cornacchia, removal
     /// of the small prime factors with one remainder tree, and the admissible
-    /// cofactors sorted by size.  Returns the number of cofactors, 0 when the
+    /// cofactors sorted by score.  Returns the number of cofactors, 0 when the
     /// primes are exhausted.
     fn fill_batch(&mut self, primorial: &mut dyn FnMut(u32) -> Arc<Primorial>) -> usize {
         let nprimes = self.pool.primes.len();
@@ -536,9 +726,9 @@ impl<'a> Scan<'a> {
                 new_primes += 1;
 
                 // the discriminants that become available with p
-                for i in 0..self.pool.discs.len() {
+                for &i in &self.pool.with_prime[k] {
+                    let i = i as usize;
                     let d = &self.pool.discs[i];
-                    let mut has = false;
                     let mut ok = !self.used[i];
                     match d.q0 {
                         -4 => ok = ok && self.sym2[0] == 1,
@@ -547,13 +737,11 @@ impl<'a> Scan<'a> {
                         _ => {}
                     }
                     for &f in &d.fac {
-                        if f as usize == k {
-                            has = true;
-                        } else if !self.active[f as usize] {
+                        if f as usize != k && !self.active[f as usize] {
                             ok = false;
                         }
                     }
-                    if !ok || !has {
+                    if !ok {
                         continue;
                     }
                     self.used[i] = true;
@@ -620,9 +808,7 @@ impl<'a> Scan<'a> {
             // the primorial is huge: its pieces are reduced modulo the product of the
             // orders separately, then the remainder tree
             let tree = trees::product_tree_with(mlist.clone(), self.threads);
-            let product = &tree.last().expect("nonempty")[0];
-            let r0 = primorial.remainder(product, self.threads);
-            trees::remainder_tree_with(&r0, &tree, self.threads)
+            trees::remainder_tree_of_pieces(&primorial.chunks, &tree, self.threads)
         };
         let mut entries = Vec::new();
         for ((m, disc_index, veven), r) in orders.into_iter().zip(&remainders) {
@@ -642,10 +828,23 @@ impl<'a> Scan<'a> {
                 continue;
             }
             let disc = &self.pool.discs[disc_index];
-            let cost = disc::cost(disc, veven, self.bits, self.pool.class.is_cached(disc.d));
+            // what the proof computed of the numerics already, for a
+            // discriminant used at another level or in an earlier try: the
+            // tower of this v, or H_D and its genus factor where there is no
+            // tower.  The cache directory is not asked: the candidates of a
+            // proof do not depend on what it happens to hold.
+            let class = &self.pool.class;
+            let cached = match disc::use_tower(disc, veven) {
+                Some(tower) => class.tower_in_memory(tower),
+                None => class.hilbert_in_memory(disc.d).then_some(false),
+            };
+            let cost = disc::cost(disc, veven, self.bits, cached, Some(&self.nmodp));
             entries.push(Entry { m, q, disc: disc_index, veven, status: 0, cost });
         }
-        entries.sort_unstable_by(|a, b| a.q.cmp(&b.q));
+        // the best candidate first: the first probable prime of the batch is then the
+        // best of it, and no cofactor is tested beyond the round that finds it
+        let score = |entry: &Entry| entry.score(self.bits, self.threads);
+        entries.sort_unstable_by(|a, b| score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.q.cmp(&b.q)));
         self.batch = entries;
         self.bpos = 0;
         self.batch.len()
@@ -660,8 +859,6 @@ impl<'a> Scan<'a> {
     /// up, unless it is dearer than starting over ([`Scan::unpark`]).
     /// `None` when there is nothing left.
     pub fn next_candidate(&mut self, primorial: &mut dyn FnMut(u32) -> Arc<Primorial>) -> Option<Candidate> {
-        // tests beyond the first probable prime when its realisation is not cheap
-        let extra = (self.threads * 4).max(16);
         loop {
             // no probable prime left to take: the next batch, or, when the pool is
             // exhausted, the dear ones that were parked
@@ -692,17 +889,11 @@ impl<'a> Scan<'a> {
                 }
             }
 
-            // Test the untested cofactors, smallest first.  The first probable prime is the
-            // one with the largest gain; testing further only pays if a candidate with a
-            // much cheaper realisation turns up, so stop as soon as one with a cheap
-            // realisation has been found, and otherwise after a few more tests.
-            let mut first_prime: Option<usize> = None;
-            while self.bpos < self.batch.len() {
-                if let Some(i) = first_prime {
-                    if self.batch[i].cost < 6.0 || self.bpos >= i + extra {
-                        break;
-                    }
-                }
+            // Test the untested cofactors in the order of the batch, best score first: the
+            // cofactors after the first probable prime all score worse, so the round that
+            // finds it is the last one.  A dear one is parked, and the tests go on.
+            let mut found = false;
+            while self.bpos < self.batch.len() && !found {
                 let chunk = self.threads.min(self.batch.len() - self.bpos);
                 let qs: Vec<&UBig> = self.batch[self.bpos..self.bpos + chunk].iter().map(|e| &e.q).collect();
                 // the cofactors have no small prime factors: straight to BPSW
@@ -715,9 +906,7 @@ impl<'a> Scan<'a> {
                             self.parked.push(entry.clone());
                         } else {
                             entry.status = 1;
-                            if first_prime.is_none() {
-                                first_prime = Some(self.bpos + b);
-                            }
+                            found = true;
                         }
                     }
                 }
@@ -983,10 +1172,6 @@ pub(crate) mod tests {
         assert_eq!(pieces.chunks.len(), 8);
         assert_eq!(whole.value, pieces.value);
         assert_eq!(trees::product(pieces.chunks.iter().cloned()), whole.value);
-        let m = UBig::from(1_000_003u32);
-        assert_eq!(whole.remainder(&m, 4), &whole.value % &m);
-        assert_eq!(pieces.remainder(&m, 4), &pieces.value % &m);
-        assert_eq!(pieces.remainder(&m, 1), &pieces.value % &m);
         assert_eq!(Primorial::new(0, 8).value, UBig::ONE);
         assert_eq!(Primorial::new(1, 8).value, UBig::from(2u8));
         assert_eq!(Primorial::new(2, 8).value, UBig::from(6u8));
@@ -1046,7 +1231,7 @@ pub(crate) mod tests {
         let centennial = UBig::from(10u8).pow(100) + UBig::from(267u32);
         assert!(dashu_ntheory::is_probable_prime(&mersenne) && dashu_ntheory::is_probable_prime(&centennial));
         for n in [mersenne, centennial, random_prime(&mut rng, 1024), random_prime(&mut rng, 2048)] {
-            let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &crate::prove::Params::default());
+            let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &crate::prove::Params::default(), None);
             assert!(!pool.discs.is_empty());
             for &threads in &[1usize, 3] {
                 let mut scan = Scan::new(&n, &pool, tdivexp, threads);
@@ -1073,7 +1258,7 @@ pub(crate) mod tests {
         // runs it again, and only then takes a dear one.
         let mut rng = Rng::from_seed(11);
         let n = random_prime(&mut rng, 1024);
-        let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &crate::prove::Params::default());
+        let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &crate::prove::Params::default(), None);
         let mut reference = Scan::new(&n, &pool, tdivexp, 1);
         let first = reference.next_candidate(&mut primorial_on_demand()).expect("a candidate");
         check_candidate(&n, &pool, &first, tdivexp);
@@ -1124,13 +1309,13 @@ pub(crate) mod tests {
         assert_eq!(mod_small(&n, 8), 7);
         assert!(dashu_ntheory::is_probable_prime(&n));
         let params = crate::prove::Params::default();
-        let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &params);
+        let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &params, None);
         let mut scan = Scan::new(&n, &pool, tdivexp, 4);
         assert!(scan.next_candidate(&mut primorial_on_demand()).is_none(), "a candidate at the default pool");
         // the next try: twice the primes.  The only cofactor is dear (h = 104
         // without Weber's function: a level of degree 13 by polynomial powers),
         // so the scan takes it only when told not to start over any more.
-        let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 1, &params);
+        let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 1, &params, None);
         let mut scan = Scan::new(&n, &pool, tdivexp, 4);
         scan.take_dear_candidates();
         let mut found = 0;
@@ -1140,5 +1325,41 @@ pub(crate) mod tests {
             found += 1;
         }
         assert!(found >= 1, "no candidate with the enlarged pool");
+    }
+
+    /// The roots of the plan are roots, for every n modulo 8 and for composite
+    /// moduli too, and there is one exactly when dashu-int's square root finds one.
+    #[test]
+    fn the_roots_of_the_plan() {
+        let mut rng = Rng::from_seed(11);
+        let mut shapes = [0usize; 4];
+        let mut compared = 0;
+        while shapes.iter().any(|&count| count < 3) || compared < 200 {
+            let bits = [70usize, 130, 200, 400, 1024][compared % 5];
+            // a probable prime, or a product of two of them
+            let prime = compared % 2 == 0;
+            let n = if prime {
+                let n = random_prime(&mut rng, bits);
+                shapes[((mod_small(&n, 8) - 1) / 2) as usize] += 1;
+                n
+            } else {
+                random_prime(&mut rng, bits / 2 + 8) * random_prime(&mut rng, bits - bits / 2 - 8)
+            };
+            let ring = MontgomeryRepr::new(n.clone());
+            let plan = RootPlan::new(&n);
+            for _ in 0..6 {
+                let a = rng.next_below(&n) | UBig::ONE;
+                let element = ring.reduce(a.clone());
+                let ours = plan.root(&ring, ring.reduce(a), &OnceLock::new());
+                if let Some(root) = &ours {
+                    assert_eq!(root.sqr(), element, "{n}");
+                }
+                if prime {
+                    assert_eq!(ours.is_some(), element.sqrt().is_some(), "{n}");
+                }
+                compared += 1;
+            }
+        }
+        assert!(shapes.iter().all(|&count| count >= 3));
     }
 }

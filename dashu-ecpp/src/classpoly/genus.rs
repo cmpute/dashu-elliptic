@@ -32,6 +32,7 @@ use dashu_int::monty::{Montgomery, MontgomeryRepr};
 
 
 use super::numeric::{self as num};
+use super::store::{Decoder, Encoder};
 use crate::qfb::reduced_forms;
 
 /// The genus data of a discriminant: the part of the factor of H_D over the
@@ -137,6 +138,41 @@ impl Genus {
     #[cfg(test)]
     pub(crate) fn degree(&self) -> usize {
         self.o
+    }
+
+    /// The data for the cache ([`super::store`]).
+    pub(super) fn encode(&self, out: &mut Encoder) {
+        out.put_usize(self.o);
+        out.put_list(&self.pstar, |out, p| out.put_usize(((*p << 1) ^ (*p >> 63)) as u64 as usize));
+        out.put_list(&self.kappa, |out, row| {
+            out.put_list(row, |out, (u, v)| {
+                out.put_int(u);
+                out.put_int(v);
+            })
+        });
+    }
+
+    /// The genus data of the discriminant `d` from the cache; `None` unless
+    /// the prime discriminants are those of d and the data have their shape.
+    pub(super) fn decode(d: i64, input: &mut Decoder) -> Option<Genus> {
+        let zigzag = |value: usize| -> i64 { ((value as u64 >> 1) as i64) ^ -((value as u64 & 1) as i64) };
+        let o = input.take_usize()?;
+        let pstar = input.take_list(|input| input.take_usize().map(zigzag))?;
+        let kappa = input.take_list(|input| {
+            input.take_list(|input| {
+                let u = input.take_int()?;
+                Some((u, input.take_int()?))
+            })
+        })?;
+        if !input.is_empty() || o == 0 || pstar.len() < 2 || kappa.len() != o || kappa.iter().any(|row| row.len() != kappa[0].len() || row.is_empty()) {
+            return None;
+        }
+        (pstar.iter().product::<i64>() == d).then_some(Genus { o, pstar, kappa })
+    }
+
+    /// Whether the factor serves the prime discriminants `pstar` of d.
+    pub(super) fn fits(&self, pstar: &[i64]) -> bool {
+        pstar.len() == self.pstar.len() && pstar.iter().all(|p| self.pstar.contains(p))
     }
 
     /// The factor modulo the prime n, the modulus of `ring`: monic, of degree

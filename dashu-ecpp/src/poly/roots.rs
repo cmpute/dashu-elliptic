@@ -7,7 +7,7 @@
 
 use dashu_base::BitTest as _;
 use dashu_int::monty::{Montgomery, MontgomeryRepr};
-use dashu_int::UBig;
+use dashu_int::{IBig, UBig};
 use dashu_poly::PolyInCtx;
 
 use crate::nt::inverse_mod;
@@ -27,10 +27,6 @@ pub(crate) enum RootError {
 
 /// A polynomial, ascending, monic unless said otherwise, without trailing zeros.
 type Poly<'a> = Vec<Montgomery<'a>>;
-
-fn cube<'a>(x: &Montgomery<'a>) -> Montgomery<'a> {
-    &(x * x) * x
-}
 
 /// A root of the monic polynomial `f`, whose coefficients modulo n are given
 /// ascending; f is assumed to split completely modulo n.
@@ -106,7 +102,7 @@ fn radicals<'a>(ring: &'a MontgomeryRepr, f: &Poly<'a>, rng: &mut Rng, n: &UBig)
 }
 
 /// f(root) == 0, f given by its ascending coefficients.
-fn is_root<'a>(ring: &'a MontgomeryRepr, f: &[Montgomery<'a>], root: &Montgomery<'a>) -> bool {
+pub(crate) fn is_root<'a>(ring: &'a MontgomeryRepr, f: &[Montgomery<'a>], root: &Montgomery<'a>) -> bool {
     let mut acc = ring.reduce(0u8);
     for c in f.iter().rev() {
         acc = &acc * root + c;
@@ -122,108 +118,164 @@ fn quadratic<'a>(ring: &'a MontgomeryRepr, c1: Montgomery<'a>, c0: Montgomery<'a
     Some((r - c1) * &ring.reduce(2u8).inv()?)
 }
 
-/// w^3 = z for a cube z, modulo the prime n = 1 (mod 3): Adleman, Manders
-/// and Miller for 3.
-fn cube_root<'a>(ring: &'a MontgomeryRepr, z: &Montgomery<'a>, rng: &mut Rng, n: &UBig) -> Option<Montgomery<'a>> {
+/// w^p = z for a p-th power z, modulo the prime n = 1 (mod p): Adleman,
+/// Manders and Miller.
+pub(crate) fn prime_root<'a>(
+    ring: &'a MontgomeryRepr,
+    z: &Montgomery<'a>,
+    p: u64,
+    rng: &mut Rng,
+    n: &UBig,
+) -> Option<Montgomery<'a>> {
     if z.is_zero() {
         return Some(z.clone());
     }
     let one = ring.reduce(1u8);
     let is_one = |x: &Montgomery| *x == one;
-    let three = UBig::from(3u8);
-    // n - 1 = 3^s t
+    let big = UBig::from(p);
+    let pth = |x: &Montgomery<'a>| x.pow(&big);
+    // n - 1 = p^s t
     let mut t = n.clone() - UBig::ONE;
     let mut s = 0usize;
-    while (&t % &three).is_zero() {
-        t = &t / &three;
+    while (&t % &big).is_zero() {
+        t = &t / &big;
         s += 1;
     }
     if s == 0 {
         return None;
     }
-    // w = z^e with 3e = 1 (mod t): then w^3 = z y^k, where y = z^t
-    let e = inverse_mod(&three, &t)?;
+    // w = z^e with p e = 1 (mod t): then w^p = z y^k, where y = z^t
+    let e = inverse_mod(&big, &t)?;
     let w = z.pow(&e);
-    let y = z.pow(&t);
+    let mut y = z.pow(&t);
     if is_one(&y) {
         return Some(w);
     }
-    // y^k is in the 3-Sylow subgroup, and a cube there
-    let k = (&e * &three - UBig::ONE) / &t;
-    let y = y.pow(&k);
-    // G = g^t has the order 3^s for a non-cube g
+    // y^k is in the p-Sylow subgroup, and a p-th power there
+    let k = (&e * &big - UBig::ONE) / &t;
+    y = y.pow(&k);
+    // G = g^t has the order p^s for a g that is not a p-th power
     let mut generator = None;
     for _ in 0..100 {
         let g = ring.reduce(rng.next_below(n)).pow(&t);
+        // G^(p^(s-1)) is 1 when the order of G is smaller
         let mut power = g.clone();
         for _ in 0..s - 1 {
-            power = cube(&power);
+            power = pth(&power);
         }
-        if !is_one(&power) {
+        if !is_one(&power) && !power.is_zero() {
             generator = Some(g);
             break;
         }
     }
     let generator = generator?;
-    // the discrete logarithm of y = G^(3m) to the base G, digit by digit
+    // an element of order p
+    let mut order_p = generator.clone();
+    for _ in 0..s - 1 {
+        order_p = pth(&order_p);
+    }
     let inverse = generator.inv()?;
+    // the discrete logarithm m of y = G^m to the base G, digit by digit:
+    // the k-th digit is the one making (G^-m y)^(p^(s-1-k)) the power
+    // G^(p^(s-1) digit) of that element
     let mut m = UBig::ZERO;
     for k in 0..s {
         let mut cur = inverse.pow(&m) * &y;
         for _ in 0..s - 1 - k {
-            cur = cube(&cur);
+            cur = pth(&cur);
         }
-        // an element of order 3
-        let mut power = generator.clone();
-        for _ in 0..s - 1 {
-            power = cube(&power);
-        }
-        let mut digit = 0u32;
-        while !is_one(&cur) && digit < 3 {
-            // multiply by power^2 = power^(-1)
-            cur = &(&cur * &power) * &power;
+        let mut power = one.clone();
+        let mut digit = 0u64;
+        while digit < p && cur != power {
+            power = &power * &order_p;
             digit += 1;
         }
-        if digit == 3 {
+        if digit == p {
             return None;
         }
-        m += three.pow(k) * digit;
+        m += big.pow(k) * digit;
     }
-    if (&m % &three).is_zero() {
-        let m = &m / &three;
+    if (&m % &big).is_zero() {
+        let m = &m / &big;
         let w = w * inverse.pow(&m);
-        return (cube(&w) == *z).then_some(w);
+        return (pth(&w) == *z).then_some(w);
     }
     None
 }
 
-/// F_(n^2) = F_n[s] / (s^2 + 3), where -3 is not a square when n = 2 (mod 3): a + b s.
-type F2<'a> = (Montgomery<'a>, Montgomery<'a>);
+/// An element of F_(n^2) = F_n[s] / (s^2 - c): a + b s.
+pub(crate) type F2<'a> = (Montgomery<'a>, Montgomery<'a>);
 
-fn f2_mul<'a>(x: &F2<'a>, y: &F2<'a>, three: &Montgomery<'a>) -> F2<'a> {
-    ((&x.0 * &y.0) - &(&x.1 * &y.1) * three, &x.0 * &y.1 + &x.1 * &y.0)
+/// F_(n^2) = F_n[s] / (s^2 - c), c a non-residue modulo the odd prime n:
+/// the elements a + b s.
+pub(crate) struct Extension<'a> {
+    /// The square of s.
+    c: Montgomery<'a>,
+    zero: Montgomery<'a>,
+    one: Montgomery<'a>,
 }
 
-fn f2_pow<'a>(x: &F2<'a>, e: &UBig, zero: &Montgomery<'a>, one: &Montgomery<'a>, three: &Montgomery<'a>) -> F2<'a> {
-    let mut acc = (one.clone(), zero.clone());
-    for i in (0..e.bit_len()).rev() {
-        acc = f2_mul(&acc, &acc, three);
-        if e.bit(i) {
-            acc = f2_mul(&acc, x, three);
-        }
+impl<'a> Extension<'a> {
+    /// The field with s^2 = c.
+    pub(crate) fn new(ring: &'a MontgomeryRepr, c: Montgomery<'a>) -> Self {
+        Self { c, zero: ring.reduce(0u8), one: ring.reduce(1u8) }
     }
-    acc
+
+    /// Whether x is 0.
+    pub(crate) fn is_zero(&self, x: &F2<'a>) -> bool {
+        x.0.is_zero() && x.1.is_zero()
+    }
+
+    /// Whether x is 1.
+    pub(crate) fn is_one(&self, x: &F2<'a>) -> bool {
+        x.0 == self.one && x.1 == self.zero
+    }
+
+    /// The element of F_n seen in F_(n^2).
+    pub(crate) fn embed(&self, x: Montgomery<'a>) -> F2<'a> {
+        (x, self.zero.clone())
+    }
+
+    /// x + y.
+    pub(crate) fn add(&self, x: &F2<'a>, y: &F2<'a>) -> F2<'a> {
+        (&x.0 + &y.0, &x.1 + &y.1)
+    }
+
+    /// x y.
+    pub(crate) fn mul(&self, x: &F2<'a>, y: &F2<'a>) -> F2<'a> {
+        // (a1 + b1 s)(a2 + b2 s) = a1 a2 + c b1 b2 + (a1 b2 + a2 b1) s
+        (&x.0 * &y.0 + &(&x.1 * &y.1) * &self.c, &x.0 * &y.1 + &x.1 * &y.0)
+    }
+
+    /// x^e.
+    pub(crate) fn pow(&self, x: &F2<'a>, e: &UBig) -> F2<'a> {
+        let mut acc = (self.one.clone(), self.zero.clone());
+        for i in (0..e.bit_len()).rev() {
+            acc = self.mul(&acc, &acc);
+            if e.bit(i) {
+                acc = self.mul(&acc, x);
+            }
+        }
+        acc
+    }
+
+    /// 1 / x; `None` when x is 0 or has no inverse (the modulus is not prime).
+    pub(crate) fn inv(&self, x: &F2<'a>) -> Option<F2<'a>> {
+        // 1 / (a + b s) = (a - b s) / (a^2 - c b^2)
+        let norm = &x.0 * &x.0 - &(&x.1 * &x.1) * &self.c;
+        let norm = norm.inv()?;
+        Some((&x.0 * &norm, &self.zero - &(x.1.clone() * &norm)))
+    }
 }
 
-/// u^3 = z in F_(n^2) for n = 2, 5 (mod 9): 3 divides n^2 - 1 exactly once,
-/// so the cube root of a cube z is z^e with 3e = 1 (mod (n^2 - 1)/3).
-fn cube_root_f2<'a>(ring: &'a MontgomeryRepr, z: &F2<'a>, n: &UBig) -> Option<F2<'a>> {
-    let (zero, one, three) = (ring.reduce(0u8), ring.reduce(1u8), ring.reduce(3u8));
-    let order = (n * n - UBig::ONE) / UBig::from(3u8);
-    let e = inverse_mod(&UBig::from(3u8), &order)?;
-    let u = f2_pow(z, &e, &zero, &one, &three);
-    let cube = f2_mul(&f2_mul(&u, &u, &three), &u, &three);
-    (cube.0 == z.0 && cube.1 == z.1).then_some(u)
+/// u^p = z in F_(n^2) when p divides n^2 - 1 exactly once: the p-th root
+/// of a p-th power z is z^e with p e = 1 (mod (n^2 - 1) / p).
+pub(crate) fn prime_root_f2<'a>(field: &Extension<'a>, z: &F2<'a>, p: u64, n: &UBig) -> Option<F2<'a>> {
+    let order = (n * n - UBig::ONE) / UBig::from(p);
+    let e = inverse_mod(&UBig::from(p), &order)?;
+    let u = field.pow(z, &e);
+    let power = field.pow(&u, &UBig::from(p));
+    (power.0 == z.0 && power.1 == z.1).then_some(u)
 }
 
 /// A root of x^3 + c2 x^2 + c1 x + c0 (Cardano).
@@ -251,7 +303,7 @@ fn cubic<'a>(
         // y^3 = -q
         let t = &zero - &q;
         let u = if crate::scan::mod_small(n, 3) == 1 {
-            cube_root(ring, &t, rng, n)?
+            prime_root(ring, &t, 3, rng, n)?
         } else {
             // cube roots are unique: t^e with 3e = 1 (mod n - 1)
             t.pow(&inverse_mod(&UBig::from(3u8), &(n.clone() - UBig::ONE))?)
@@ -268,7 +320,8 @@ fn cubic<'a>(
         let disc = (&zero - &disc).sqrt()?;
         let za = &zero - &q * &two.inv()?;
         let zb = &disc * &ring.reduce(18u8).inv()?;
-        let u = cube_root_f2(ring, &(za, zb), n)?;
+        let field = Extension::new(ring, ring.reduce(IBig::from(-3)));
+        let u = prime_root_f2(&field, &(za, zb), 3, n)?;
         let x = &u.0 + &u.0 - shift;
         return check(&x).then_some(x);
     }
@@ -284,7 +337,7 @@ fn cubic<'a>(
         // the other sign
         t = &zero - &q;
     }
-    let u = cube_root(ring, &t, rng, n)?;
+    let u = prime_root(ring, &t, 3, rng, n)?;
     if u.is_zero() {
         return None;
     }

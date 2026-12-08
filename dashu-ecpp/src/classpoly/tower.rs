@@ -23,14 +23,22 @@
 //! For D = -4m with m = 1, 2, 3, 5, 6, 7 (mod 8) the Weber invariant
 //! replaces j ([`super::weber`]), and the precision falls by the height
 //! factor.
+//!
+//! A tower built with them also carries, at its levels of prime degree 5 to
+//! 13, the Kummer data ([`super::kummer`]): their descent is then a single
+//! p-th root when n = +-1 (mod p), where the powers of a degree-p polynomial
+//! are the dearest part of the root finding.  They enlarge the numerics.
 
+use std::cmp::Ordering;
 use std::f64::consts::{LOG2_E, PI};
 
-use dashu_ball::CBall;
+use dashu_ball::{Ball, CBall, Radius};
 use dashu_int::monty::MontgomeryRepr;
 use dashu_int::{IBig, UBig};
 
+use super::kummer::{self, Kummer, KPoly, Site};
 use super::numeric::{self as num};
+use super::store::{Decoder, Encoder};
 use super::weber;
 use crate::poly::{self, roots::RootError};
 use crate::qfb::{composition_series, reduced_forms, Form};
@@ -41,6 +49,8 @@ pub(crate) struct Tower {
     d: i64,
     /// The Weber invariant instead of j.
     weber: bool,
+    /// Whether the tower was built with the Kummer data of its levels.
+    with_kummer: bool,
     /// The polynomial over K at the bottom of the tower, ascending.
     bottom: Vec<IBig>,
     /// The levels above the bottom polynomial, from the bottom up.
@@ -57,6 +67,18 @@ struct Level {
     /// The minimal polynomial V of the generator of the field below, and
     /// its derivative: c V'(y) = W_c(y).
     generator: (Vec<IBig>, Vec<IBig>),
+    /// The Kummer data ([`super::kummer`]): at the levels of degree 5 to 13
+    /// of a tower built with them, where they are algebraic integers.
+    kummer: Option<Kummer>,
+}
+
+/// How the levels of a tower were descended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Descents {
+    /// The levels descended through the Kummer data in F_n.
+    pub kummer: usize,
+    /// The levels descended through the Kummer data in F_(n^2).
+    pub kummer_f2: usize,
 }
 
 /// The height of H_D in bits: pi sqrt|D| times the sum of 1/a over the
@@ -77,38 +99,195 @@ pub(super) fn lgh(forms: &[Form]) -> f64 {
 /// by the height factor of the Weber invariant when it serves; and 64 + 4h
 /// guard bits.
 pub(super) fn precision(d: i64, h: usize, lgh: f64) -> usize {
-    (height(d, lgh) * 1.5 / if weber::ok(d) { weber::factor(d) } else { 1.0 }) as usize + 64 + 4 * h
+    precision_for(d, h, lgh, weber::ok(d))
+}
+
+/// [`precision`] for the class invariant given.
+fn precision_for(d: i64, h: usize, lgh: f64, weber: bool) -> usize {
+    (height(d, lgh) * 1.5 / if weber { weber::factor(d) } else { 1.0 }) as usize + 64 + 4 * h
+}
+
+/// The guard bits above the size of the Kummer numerators: the sums of the
+/// trees and of the coordinates lose less than p log p + log(blocks) bits
+/// more than their largest term, and their errors add up to theirs.
+const KUMMER_GUARD: usize = 128;
+
+/// [`precision_for`] for a tower of class number `h` built with the Kummer
+/// data, which needs a level of degree 5, 7, 11 or 13: the same, unless the
+/// numerators of the data are taller than the class polynomial.  The largest
+/// of them, at the level of degree p (the largest one, at the top), is about
+/// p X + H bits: the p-th power of the resolvents (X the size of the largest
+/// value of the class invariant, scaled by p^(p-1)), times the H - X bits of
+/// the other values, H being the height of the class polynomial.  The tower
+/// is built at that precision straight away ([`Tower::with_invariant`]),
+/// where FLINT tries the precision of the polynomials first.
+pub(super) fn kummer_precision(d: i64, h: usize, prec: usize, weber: bool) -> usize {
+    let height = (prec as f64 - 64.0 - 4.0 * h as f64) / 1.5;
+    // the largest value is at the principal form: exp(pi sqrt|D|) for j, and
+    // exp(pi sqrt|D| e / 48) for Weber's invariant, of height factor 72 / e
+    let largest = PI * (d.unsigned_abs() as f64).sqrt() * LOG2_E / if weber { weber::factor(d) / 1.5 } else { 1.0 };
+    let p = kummer::DEGREES.iter().rev().find(|&&p| h % p == 0).copied().unwrap_or(5) as f64;
+    (height + (p - 1.0) * (largest + p.log2()) + KUMMER_GUARD as f64).ceil() as usize
+}
+
+/// The bits of the largest coefficient of `vector`: the e with every |c| <
+/// 2^e, as [`dashu_ball::Radius::cmp_pow2`] compares them.
+fn bits(vector: &[CBall]) -> usize {
+    let largest = vector.iter().map(|c| c.re().mag().max(c.im().mag())).max().unwrap_or(Radius::ZERO);
+    let (mut low, mut high) = (0, 1);
+    while largest.cmp_pow2(high) == Ordering::Greater {
+        high *= 2;
+    }
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        if largest.cmp_pow2(mid) == Ordering::Greater {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    high as usize
 }
 
 impl Tower {
-    /// The tower of the fundamental discriminant `d`; `None` when no
-    /// composition series was found or the coefficients could not be
-    /// identified.
-    pub(crate) fn new(d: i64) -> Option<Tower> {
+    /// The tower of the fundamental discriminant `d`, with Weber's function
+    /// as the class invariant when it can serve, and with the Kummer data of
+    /// the levels of degree 5 to 13 when `kummer` (they enlarge the
+    /// numerics); `None` when no composition series was found or the
+    /// coefficients could not be identified.
+    pub(crate) fn new(d: i64, kummer: bool) -> Option<Tower> {
+        Self::with_invariant(d, kummer, weber::ok(d))
+    }
+
+    /// [`Tower::new`] with the class invariant given: Weber's function,
+    /// which needs D = 0 (mod 4), or j.
+    fn with_invariant(d: i64, kummer: bool, weber: bool) -> Option<Tower> {
         let forms = reduced_forms(d);
-        let weber = weber::ok(d);
         if forms.len() == 1 {
             // j itself: the polynomial of a single class
-            return Some(Tower { d, weber: false, bottom: super::hilbert::hilbert(d, &forms)?, levels: Vec::new() });
+            return Some(Tower { d, weber: false, with_kummer: false, bottom: super::hilbert::hilbert(d, &forms)?, levels: Vec::new() });
         }
         let (perm, degs) = composition_series(&forms, d)?;
-        let mut prec = precision(d, forms.len(), lgh(&forms));
-        // a coefficient that is not identified at four precisions never will be
-        for _ in 0..4 {
-            if let Some(tower) = build(d, &forms, &perm, &degs, weber, prec) {
-                return Some(tower);
-            }
-            prec = prec * 3 / 2 + 64;
+        // the Kummer data only where the numerics are cheap: with the Weber
+        // invariant, or for a small class number; and only at the degrees 5 to 13
+        let h = forms.len();
+        let kummer = kummer && (weber || h <= 64) && kummer::DEGREES.iter().any(|&p| h % p == 0);
+        let mut prec = precision_for(d, h, lgh(&forms), weber);
+        if kummer {
+            prec = kummer_precision(d, h, prec, weber);
         }
-        None
+        Self::built(d, &forms, &perm, &degs, weber, kummer, prec)
     }
+
+    /// [`Tower::with_invariant`] at `prec` bits first: a coefficient that is
+    /// not identified, and the Kummer data whose numerators are taller than
+    /// `prec`, are tried again at a higher precision.
+    fn built(d: i64, forms: &[Form], perm: &[usize], degs: &[usize], weber: bool, kummer: bool, mut prec: usize) -> Option<Tower> {
+        let mut retries = 0;
+        let mut kummer_retries = 0;
+        loop {
+            match build(d, forms, perm, degs, weber, kummer, prec) {
+                Some((tower, None)) => return Some(tower),
+                // The numerators are taller than they were thought to be: once
+                // more at their size.  Those within the precision that do not
+                // round are not algebraic integers: the levels keep their
+                // polynomials.
+                Some((tower, Some(largest))) => {
+                    let need = largest + KUMMER_GUARD;
+                    if kummer_retries >= 1 || need <= prec {
+                        return Some(tower);
+                    }
+                    kummer_retries += 1;
+                    prec = need.max(prec + 192);
+                }
+                // a coefficient that is not identified at four precisions never will be
+                None => {
+                    retries += 1;
+                    if retries == 4 {
+                        return None;
+                    }
+                    prec = prec * 3 / 2 + 64;
+                }
+            }
+        }
+    }
+
+    /// Whether the tower was built with the Kummer data.
+    pub(crate) fn with_kummer(&self) -> bool {
+        self.with_kummer
+    }
+
+    /// The tower for the cache ([`super::store`]): the invariant, the bottom
+    /// polynomial, and the levels with their Kummer data.
+    pub(super) fn encode(&self, out: &mut Encoder) {
+        out.put_usize(usize::from(self.weber));
+        out.put_ints(&self.bottom);
+        out.put_list(&self.levels, |out, level| {
+            out.put_usize(level.m);
+            out.put_list(&level.hecke, |out, w| out.put_ints(w));
+            out.put_ints(&level.generator.0);
+            out.put_usize(usize::from(level.kummer.is_some()));
+            if let Some(kummer) = &level.kummer {
+                kummer.encode(out);
+            }
+        });
+    }
+
+    /// The tower of the discriminant `d` from the cache, with the Kummer
+    /// data when `with_kummer`; `None` when the data are not those of the
+    /// tower of `d`, or do not end where the data end.
+    pub(super) fn decode(d: i64, with_kummer: bool, input: &mut Decoder) -> Option<Tower> {
+        let weber = input.take_usize()? == 1;
+        let bottom = input.take_ints()?;
+        let levels: Vec<Level> = input
+            .take_list(|input| {
+                let m = input.take_usize()?;
+                let hecke = input.take_list(|input| input.take_ints())?;
+                let v = input.take_ints()?;
+                let kummer = if input.take_usize()? == 1 { Some(Kummer::decode(m, input)?) } else { None };
+                Some(Level { m, hecke, generator: (v.clone(), poly::derivative(&v)), kummer })
+            })?;
+        if !input.is_empty() {
+            return None;
+        }
+        // the tower of the h classes of d: h = 1 has the polynomial of the single class,
+        // else the degrees of the levels add up to h, and every polynomial is monic
+        let monic = |p: &[IBig], degree: usize| p.len() == degree + 1 && p[degree].is_one();
+        let h = reduced_forms(d).len();
+        let well_formed = if levels.is_empty() {
+            h == 1 && monic(&bottom, 1)
+        } else {
+            levels.iter().map(|level| level.m).sum::<usize>() == h
+                && monic(&bottom, levels[0].m)
+                && levels.iter().all(|level| level.m >= 2 && level.hecke.len() == level.m && monic(&level.generator.0, level.m))
+        };
+        well_formed.then_some(Tower { d, weber, with_kummer, bottom, levels })
+    }
+
 
     /// A root of the class polynomial modulo the modulus of `ring`; n must
     /// split completely in the ring class field, as a prime with a CM curve
-    /// of this discriminant does.
+    /// of this discriminant does.  (The class data descend with
+    /// [`Tower::descend`] instead, to know what the Kummer data did.)
+    #[cfg(test)]
     pub(crate) fn root(&self, ring: &MontgomeryRepr, rng: &mut Rng) -> Result<UBig, RootError> {
+        self.descend(ring, rng, &mut Descents::default())
+    }
+
+    /// [`Tower::root`], telling how the levels were descended.
+    pub(crate) fn descend(&self, ring: &MontgomeryRepr, rng: &mut Rng, descents: &mut Descents) -> Result<UBig, RootError> {
         let bottom = poly::monic_mod(ring, &self.bottom).map_err(|_| RootError::NotInvertible)?;
         let mut r = poly::roots::poly_root(ring, &bottom, rng)?;
+        // sqrt(D) mod n, which the Kummer data need: either sign goes with one
+        // of the two conjugate data sets, both are tried.  A tower is asked
+        // for a prime, so D is a square unless n is composite, in which case
+        // the levels are descended by polynomial powers and n is rejected later.
+        let sqrt_d = if self.levels.iter().any(|level| level.kummer.is_some()) {
+            ring.reduce(IBig::from(self.d)).sqrt().map(|root| root.residue())
+        } else {
+            None
+        };
+        let n = ring.reduce(1u8).modulus().clone();
         for level in &self.levels {
             // the coefficients of the relative polynomial: c = W_c(r) / V'(r)
             let value = ring.reduce(r.clone());
@@ -116,7 +295,24 @@ impl Tower {
             let denominator = poly::eval_mod(ring, &level.generator.1, &value).inv().ok_or(RootError::NotInvertible)?;
             let mut f: Vec<_> = level.hecke[..level.m].iter().map(|w| poly::eval_mod(ring, w, &value) * &denominator).collect();
             f.push(ring.reduce(1u8));
-            r = poly::roots::poly_root(ring, &f, rng)?;
+            r = match level.kummer.as_ref().zip(sqrt_d.as_ref()) {
+                // by the Kummer data when n = +-1 (mod p); else, or when they do not fit n, by the polynomial
+                Some((kummer, sqrt_d)) => {
+                    let site = Site { ring, n: &n, value, denominator, f };
+                    match kummer.descent(&site, &ring.reduce(sqrt_d.clone()), rng) {
+                        Some((root, in_f2)) => {
+                            if in_f2 {
+                                descents.kummer_f2 += 1;
+                            } else {
+                                descents.kummer += 1;
+                            }
+                            root
+                        }
+                        None => poly::roots::poly_root(ring, &site.f, rng)?,
+                    }
+                }
+                None => poly::roots::poly_root(ring, &f, rng)?,
+            };
         }
         Ok(if self.weber { weber::to_j(ring, &ring.reduce(r), self.d) } else { r })
     }
@@ -124,10 +320,9 @@ impl Tower {
 
 /// The values of the invariant at the classes, in class group order; the
 /// conjugate classes share one evaluation.
-fn values(d: i64, forms: &[Form], perm: &[usize], weber: bool, prec: usize) -> Vec<CBall> {
-    let sqrt = num::sqrt_abs(d, prec);
+fn values(d: i64, forms: &[Form], perm: &[usize], weber: bool, sqrt: &Ball, prec: usize) -> Vec<CBall> {
     let one = |form: &Form| {
-        if weber { weber::value(form.a, form.b, d, prec) } else { num::j(&num::tau(form.a, form.b, &sqrt, prec), prec) }
+        if weber { weber::value(form.a, form.b, d, prec) } else { num::j(&num::tau(form.a, form.b, sqrt, prec), prec) }
     };
     let mut by_form: Vec<Option<CBall>> = vec![None; forms.len()];
     for &i in perm {
@@ -148,10 +343,19 @@ fn values(d: i64, forms: &[Form], perm: &[usize], weber: bool, prec: usize) -> V
     perm.iter().map(|&i| by_form[i].clone().expect("computed above")).collect()
 }
 
-/// The tower at precision `prec`.
-fn build(d: i64, forms: &[Form], perm: &[usize], degs: &[usize], weber: bool, prec: usize) -> Option<Tower> {
+/// The tower at precision `prec`, and whether the Kummer data of a level
+/// could not be identified (that level then keeps its polynomial only);
+/// `None` when a coefficient of a polynomial was not identified.
+/// The tower at `prec` bits; with the size of the largest Kummer numerator
+/// when one of them could not be rounded to the order of K (the tower then
+/// has the polynomials only, and the numerics are tried again at a
+/// precision above that size, see [`Tower::built`]).
+fn build(d: i64, forms: &[Form], perm: &[usize], degs: &[usize], weber: bool, kummer: bool, prec: usize) -> Option<(Tower, Option<usize>)> {
+    let mut kummer_failed = None;
+
     let h = forms.len();
-    let mut values = values(d, forms, perm, weber, prec);
+    let sqrt = num::sqrt_abs(d, prec);
+    let mut values = values(d, forms, perm, weber, &sqrt, prec);
     // the number of values at the current level, and their blocks of size m
     let mut num = h;
     // filled from the top down
@@ -171,24 +375,55 @@ fn build(d: i64, forms: &[Form], perm: &[usize], degs: &[usize], weber: bool, pr
         })?;
         // V = prod (X - y_k), and the Hecke numerators of the coefficients of the U_k
         let ys = coefficient(jj);
-        let cs: Vec<Vec<CBall>> = (0..m).map(coefficient).collect();
+        let mut cs: Vec<Vec<CBall>> = (0..m).map(coefficient).collect();
+        // ... with the vectors of the Kummer data: their numerators are
+        // larger than the polynomial ones, so only at the degrees 5 to 13
+        let nk = if kummer && kummer::DEGREES.contains(&m) { kummer::count(m) } else { 0 };
+        if nk > 0 {
+            let minv = kummer::minverse(m, prec);
+            let mut extra = vec![vec![CBall::ZERO; blocks]; nk];
+            for (k, block) in values.chunks_exact(m).enumerate() {
+                for (vector, value) in extra.iter_mut().zip(kummer::values(block, &minv, prec)) {
+                    vector[k] = value;
+                }
+            }
+            cs.extend(extra);
+        }
         let (v, w) = num::hecke_tree(&ys, &cs, 0, blocks, prec);
-        let hecke: Vec<Vec<IBig>> = w.iter().map(|w| num::round_complex(w)).collect::<Option<_>>()?;
+        let hecke: Vec<Vec<IBig>> = w.iter().take(m).map(|w| num::round_complex(w)).collect::<Option<_>>()?;
         let v = num::round_complex(&v)?;
-        levels.push(Level { m, hecke, generator: (v.clone(), poly::derivative(&v)) });
+        // the Kummer data may fail to be integral: the level then keeps its
+        // polynomial only
+        let data = if nk == 0 {
+            None
+        } else {
+            let mut rounded: Vec<KPoly> = Vec::with_capacity(nk);
+            for vector in &w[m..] {
+                match kummer::round(vector, &sqrt, prec) {
+                    Some(data) => rounded.push(data),
+                    None => {
+                        kummer_failed = Some(w[m..].iter().map(|vector| bits(vector)).max().unwrap_or(0));
+                        break;
+                    }
+                }
+            }
+            (rounded.len() == nk).then(|| Kummer::new(m, rounded))
+        };
+        levels.push(Level { m, hecke, generator: (v.clone(), poly::derivative(&v)), kummer: data });
         values = ys;
         num = blocks;
     }
     levels.reverse();
     let bottom = num::round_complex(&num::product(values.iter().map(num::linear).collect(), prec))?;
-    Some(Tower { d, weber, bottom, levels })
+    Some((Tower { d, weber, with_kummer: kummer, bottom, levels }, kummer_failed))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dashu_base::BitTest as _;
     use dashu_poly::PolyInCtx;
-    use crate::testutil::{evaluate, splitting_prime};
+    use crate::testutil::{evaluate, splitting_prime, splitting_prime_of_size};
 
     /// Whether a minimal polynomial of the tower (the bottom one included)
     /// has a multiple root modulo the prime n: n divides its discriminant,
@@ -205,31 +440,81 @@ mod tests {
     /// The roots of the tower modulo a prime that splits completely in the
     /// Hilbert class field are roots of H_D.
     fn check(d: i64, y: u64, start: u64) {
-        let start_time = std::time::Instant::now();
-        let tower = Tower::new(d).unwrap_or_else(|| panic!("D = {d}: no tower"));
-        // a prime of the principal form at which the Hecke forms are defined
-        let mut skipped = 0;
-        let ring = loop {
-            let ring = MontgomeryRepr::new(splitting_prime(d, y, start + 10 * skipped));
-            if !multiple_root(&tower, &ring) {
-                break ring;
+        // without and with the Kummer data
+        for kummer in [false, true] {
+            let start_time = std::time::Instant::now();
+            let tower = Tower::new(d, kummer).unwrap_or_else(|| panic!("D = {d}: no tower"));
+            // a prime of the principal form at which the Hecke forms are defined
+            let mut skipped = 0;
+            let ring = loop {
+                let ring = MontgomeryRepr::new(splitting_prime(d, y, start + 10 * skipped));
+                if !multiple_root(&tower, &ring) {
+                    break ring;
+                }
+                skipped += 1;
+            };
+            let hilbert = crate::classpoly::ClassData::new().hilbert(d).unwrap();
+            let hilbert = poly::monic_mod(&ring, &hilbert).unwrap();
+            for seed in 0..3u64 {
+                let mut rng = Rng::from_seed(seed);
+                let mut descents = Descents::default();
+                let root = tower.descend(&ring, &mut rng, &mut descents).unwrap_or_else(|error| panic!("D = {d}: {error:?}"));
+                assert!(evaluate(&ring, &hilbert, &ring.reduce(root)).is_zero(), "D = {d}, seed {seed}");
             }
-            skipped += 1;
-        };
+            let degrees: Vec<usize> = tower.levels.iter().map(|level| level.m).collect();
+            let height: usize = degrees.iter().sum();
+            let data: Vec<usize> = tower.levels.iter().filter(|level| level.kummer.is_some()).map(|level| level.m).collect();
+            eprintln!(
+                "D = {d}: h = {height}, levels {degrees:?}, weber {}, Kummer data {data:?}, {skipped} skipped, {:.2?}",
+                tower.weber,
+                start_time.elapsed()
+            );
+        }
+    }
+
+    /// How a level is descended: through its Kummer data in F_n or in
+    /// F_(n^2), by the polynomial, or anyway ([`Any`]: for data that need not
+    /// be integral).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Way {
+        InFn,
+        InF2,
+        Polynomial,
+        Any,
+    }
+
+    /// The tower of D has Kummer data at its level of degree p, and descends
+    /// the prime n, of the class `class` = (modulus, residue), by them, the
+    /// `way` ([`Way::Any`] asks for the data nowhere); to a root of H_D.
+    fn check_kummer(tower: &Tower, d: i64, p: usize, class: (u64, u64), way: Way) {
+        if way != Way::Any {
+            assert!(tower.levels.iter().any(|level| level.m == p && level.kummer.is_some()), "D = {d}: no Kummer data at the degree {p}");
+        }
+        let n = splitting_prime_of_size(d, 150, class.0, class.1);
+        assert_eq!(n.bit_len(), 150);
+        assert_eq!(crate::scan::mod_small(&n, class.0), class.1);
+        let ring = MontgomeryRepr::new(n);
         let hilbert = crate::classpoly::ClassData::new().hilbert(d).unwrap();
         let hilbert = poly::monic_mod(&ring, &hilbert).unwrap();
         for seed in 0..3u64 {
             let mut rng = Rng::from_seed(seed);
-            let root = tower.root(&ring, &mut rng).unwrap_or_else(|error| panic!("D = {d}: {error:?}"));
-            assert!(evaluate(&ring, &hilbert, &ring.reduce(root)).is_zero(), "D = {d}, seed {seed}");
+            let mut descents = Descents::default();
+            let root = tower.descend(&ring, &mut rng, &mut descents).unwrap_or_else(|error| panic!("D = {d}: {error:?}"));
+            assert!(evaluate(&ring, &hilbert, &ring.reduce(root)).is_zero(), "D = {d}, seed {seed}: n = {} mod {}", class.1, class.0);
+            let found = (descents.kummer, descents.kummer_f2);
+            assert_eq!(
+                found,
+                match way {
+                    Way::InFn => (1, 0),
+                    Way::InF2 => (0, 1),
+                    Way::Polynomial => (0, 0),
+                    Way::Any => found,
+                },
+                "D = {d}, seed {seed}: n = {} mod {}",
+                class.1,
+                class.0
+            );
         }
-        let degrees: Vec<usize> = tower.levels.iter().map(|level| level.m).collect();
-        let height: usize = degrees.iter().sum();
-        eprintln!(
-            "D = {d}: h = {height}, levels {degrees:?}, weber {}, {skipped} skipped, {:.2?}",
-            tower.weber,
-            start_time.elapsed()
-        );
     }
 
     #[test]
@@ -244,12 +529,71 @@ mod tests {
     }
 
     #[test]
+    fn the_kummer_descents() {
+        // the discriminants of FLINT's test: h(-119) = 10, h(-215) = 14, h(-591) = 22 (odd D,
+        // hence j); h(-296) = 10, h(-404) = 14, h(-1256) = 26 (Weber's function)
+        for (d, p) in [(-119i64, 5usize), (-215, 7), (-591, 11), (-296, 5), (-404, 7), (-1256, 13)] {
+            let start = std::time::Instant::now();
+            let tower = Tower::new(d, true).unwrap_or_else(|| panic!("D = {d}: no tower"));
+            // n = 1 (mod p): in F_n; n = -1 (mod p), but p^2 not dividing n + 1: in F_(n^2);
+            // n = 2 (mod p): by the polynomial
+            check_kummer(&tower, d, p, (p as u64, 1), Way::InFn);
+            check_kummer(&tower, d, p, ((p * p) as u64, p as u64 - 1), Way::InF2);
+            check_kummer(&tower, d, p, (p as u64, 2), Way::Polynomial);
+            eprintln!("D = {d}: {:.2?}", start.elapsed());
+        }
+        // j on an even discriminant, where the numerators of the data are far
+        // larger than the class polynomial: the roots are right whatever the
+        // data did
+        let tower = Tower::with_invariant(-1256, true, false).unwrap();
+        check_kummer(&tower, -1256, 13, (13, 1), Way::Any);
+        check_kummer(&tower, -1256, 13, (169, 12), Way::Any);
+        check_kummer(&tower, -1256, 13, (13, 2), Way::Any);
+        // a discrete logarithm in the p-Sylow subgroup: p^2 divides n - 1
+        let tower = Tower::new(-296, true).unwrap();
+        check_kummer(&tower, -296, 5, (25, 1), Way::InFn);
+        let tower = Tower::new(-404, true).unwrap();
+        check_kummer(&tower, -404, 7, (49, 1), Way::InFn);
+    }
+
+    /// The tower as the cache keeps it.
+    #[cfg(not(debug_assertions))]
+    fn kept(tower: &Tower) -> Vec<u8> {
+        let mut encoder = Encoder::new();
+        tower.encode(&mut encoder);
+        encoder.finish()
+    }
+
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn the_kummer_data_are_built_at_their_size() {
+        // The numerators of the Kummer data of -1996332 (h = 336 = 2^4 . 3 . 7)
+        // are taller than its class polynomial: at the precision of the
+        // polynomials they do not round, and the numerics are taken again at
+        // their size (measured: 2.7 s against 0.8 s); the estimate of that
+        // size, [`kummer_precision`], gives the same tower at once.
+        let d = -1996332;
+        let forms = reduced_forms(d);
+        let (perm, degs) = composition_series(&forms, d).unwrap();
+        let plain = precision(d, forms.len(), lgh(&forms));
+        let planned = kummer_precision(d, forms.len(), plain, true);
+        assert!((planned as f64 / plain as f64 - 1.2).abs() < 0.01, "{planned} for {plain}");
+        let at_once = Tower::new(d, true).unwrap();
+        assert!(at_once.with_kummer() && at_once.levels.iter().any(|level| level.kummer.is_some()));
+        let again = Tower::built(d, &forms, &perm, &degs, true, true, plain).unwrap();
+        assert!(again.with_kummer() && again.levels.iter().any(|level| level.kummer.is_some()));
+        assert_eq!(kept(&at_once), kept(&again));
+        // the tower of the polynomials alone is not asked for the data
+        assert!(!Tower::new(d, false).unwrap().with_kummer());
+    }
+
+    #[test]
     fn a_prime_dividing_a_discriminant() {
         // The minimal polynomial of the level of D = -55 has the discriminant
         // 3^14 5^3 7^2 23^2 47^2 71^2.  71 = 3^2 + 3 . 2 + 14 . 2^2 splits
         // completely in the Hilbert class field, but the tower cannot be
         // descended there: the caller has to use H_D itself.
-        let tower = Tower::new(-55).unwrap();
+        let tower = Tower::new(-55, false).unwrap();
         let ring = MontgomeryRepr::new(UBig::from(71u8));
         assert!(multiple_root(&tower, &ring));
         assert_eq!(tower.root(&ring, &mut Rng::from_seed(0)), Err(RootError::NotInvertible));
@@ -268,3 +612,8 @@ mod tests {
         }
     }
 }
+
+
+
+
+

@@ -29,7 +29,9 @@ fn main() {
             tdivexp: std::env::var("ECPP_TIMING_TDIVEXP").ok().map(|value| value.parse().expect("an exponent")),
             ..Default::default()
         };
-        let options = ProveOptions { threads, seed: Some(1), verbose, params, ..Default::default() };
+        // ECPP_TIMING_CACHE names a directory for the class data (the cache)
+        let cache_dir = std::env::var_os("ECPP_TIMING_CACHE").map(std::path::PathBuf::from);
+        let options = ProveOptions { threads, seed: Some(1), verbose, params, cache_dir, ..Default::default() };
         let start = Instant::now();
         let certificate = prove(&n, &options).unwrap_or_else(|error| panic!("{bits} bits: {error}"));
         let proved = start.elapsed();

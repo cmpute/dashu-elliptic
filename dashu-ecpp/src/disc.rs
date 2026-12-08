@@ -19,7 +19,8 @@
 //! roots cost nothing beyond that set, and thousands of D's are available
 //! for every n.
 
-use crate::params::DISC_MAXFAC;
+use crate::classpoly::kummer::DEGREES;
+use crate::params::{self as cst, DISC_MAXFAC};
 
 /// One discriminant of the pool.
 #[derive(Debug, Clone, PartialEq)]
@@ -145,30 +146,92 @@ pub(crate) fn scalar_multiplication(bits: usize) -> f64 {
     0.0062 * (bits.max(200) as f64 / 1024.0).powf(2.7)
 }
 
-/// The cost of a complex multiplication of balls at `prec` bits, in
-/// microseconds.
+/// The cost of a multiplication of complex balls at `prec` bits, in
+/// microseconds, on one core: measured on this machine from 1000 to 16000
+/// bits, with x = prec / 1000.
 fn ball_mul(prec: f64) -> f64 {
-    (15.6 * (prec / 10_000.0).powf(1.33)).max(1.4)
-}
-
-/// The cost of `CBall::exp_pi_i` at `prec` bits, in microseconds.
-fn ball_exp(prec: f64) -> f64 {
-    if prec < 3000.0 {
-        398.0 * (prec / 3000.0).powf(1.3)
+    let x = prec / 1000.0;
+    if x < 1.0 {
+        5.5 * x.powf(0.6)
+    } else if x <= 4.5 {
+        5.2 - 0.34 * x + 0.667 * x * x
     } else {
-        6500.0 * (prec / 10_000.0).powf(2.4)
+        2.71 * x.powf(1.265)
     }
 }
 
-/// The time of the numerics of the class field tower of class number `h`
-/// at `prec` bits, in seconds: the h values, an exponential and 60
-/// multiplications each (150 with j, for the theta series), and the Hecke
-/// trees, (1 + 2p) (h' / p)^2 / 2 multiplications at a level of degree p
-/// above h' classes.  Measured on towers of 12 to 512 classes, to a factor
-/// of 2.
-fn tower_numerics(h: u32, prec: f64, weber: bool) -> f64 {
-    let (mul, exp) = (ball_mul(prec), ball_exp(prec));
-    let values = h as f64 * (exp + if weber { 60.0 } else { 150.0 } * mul);
+/// The cost of one value of Weber's function at the principal form, in
+/// microseconds, by x = prec / 1000: an exponential and the eta series.
+const WEBER_VALUE: [(f64, f64); 10] =
+    [(0.25, 201.0), (0.5, 277.0), (1.0, 376.0), (2.0, 854.0), (3.0, 1388.0), (4.5, 2628.0), (6.0, 5339.0), (8.0, 10193.0), (12.0, 23201.0), (16.0, 42911.0)];
+
+/// The cost of one value of j at the principal form, in microseconds, by
+/// x = prec / 1000: an exponential and the theta series.
+const J_VALUE: [(f64, f64); 10] =
+    [(0.25, 83.0), (0.5, 112.0), (1.0, 163.0), (2.0, 315.0), (3.0, 461.0), (4.5, 821.0), (6.0, 1465.0), (8.0, 2615.0), (12.0, 4914.0), (16.0, 8151.0)];
+
+/// The cost at `x` from a table of measured points, in a logarithmic
+/// interpolation, and on the last slope beyond them.
+fn between(table: &[(f64, f64)], x: f64) -> f64 {
+    if x <= table[0].0 {
+        return table[0].1;
+    }
+    let logs = |i: usize| (table[i].0.ln(), table[i].1.ln());
+    let (x, mut x0, mut c0) = (x.ln(), table[0].0.ln(), table[0].1.ln());
+    for i in 1..table.len() {
+        let (x1, c1) = logs(i);
+        if x <= x1 {
+            return (c0 + (c1 - c0) * (x - x0) / (x1 - x0)).exp();
+        }
+        (x0, c0) = (x1, c1);
+    }
+    let (xp, _) = logs(table.len() - 2);
+    (c0 + (c0 - logs(table.len() - 2).1) * (x - x0) / (x0 - xp)).exp()
+}
+
+/// The cost of one value of the class invariant of the fundamental
+/// discriminant `d` at `prec` bits, in microseconds, on the average over
+/// its reduced forms.  Weber's function: a quotient of two eta values, 1.25
+/// times the principal form's, the other forms' series being longer.  j: the
+/// theta series of the form (a, b) take sqrt(prec . a) terms, four
+/// multiplications each; as the first coefficients grow with |D|, so does
+/// their average.  Measured on H_D of 100 to 500 classes, to 15 per cent.
+fn value(d: i64, prec: f64, weber: bool) -> f64 {
+    let x = prec / 1000.0;
+    if weber {
+        1.25 * between(&WEBER_VALUE, x)
+    } else {
+        between(&J_VALUE, x) + 0.0202 * (d.unsigned_abs() as f64).powf(0.4) * prec.sqrt() * ball_mul(prec)
+    }
+}
+
+/// The work of the Kummer values of one block of a level of degree p
+/// ([`crate::classpoly::kummer::values`]): the resolvents, their p-th powers
+/// and the coordinates, about p^2.8 multiplications of complex balls.
+/// Measured on towers of 176 to 352 classes, from 2100 to 7800 bits.
+fn kummer_block(p: usize) -> f64 {
+    match p {
+        5 => 200.0,
+        7 => 1100.0,
+        11 => 4500.0,
+        _ => 4500.0,
+    }
+}
+
+/// The time of the numerics of the class field tower of the fundamental
+/// discriminant `d` of class number `h` at `prec` bits, in seconds: the h
+/// values of the class invariant; the Kummer values of the blocks when
+/// `kummer`; and the Hecke trees, (1 + 2v) (h' / p)^2 / 2 multiplications at
+/// a level of degree p above h' classes and v vectors: the p coefficients
+/// of the relative polynomial, and the (p - 1)^2 Kummer vectors at the
+/// degrees 5 to 13.  The precision is [`crate::classpoly::tower_precision`],
+/// or that the Kummer data need
+/// ([`crate::classpoly::kummer_precision`]).  Measured on towers of 144 to
+/// 512 classes, to 25 per cent.
+fn tower_numerics(d: i64, h: u32, prec: f64, weber: bool, kummer: bool) -> f64 {
+    let mul = ball_mul(prec);
+    let values = h as f64 * value(d, prec, weber);
+    let mut kummer_values = 0.0;
     // the levels from the top, where the largest prime factor of h lies
     let mut factors = Vec::new();
     let (mut rest, mut p) = (h, 2);
@@ -182,17 +245,23 @@ fn tower_numerics(h: u32, prec: f64, weber: bool) -> f64 {
     let mut tree = 0.0;
     let mut classes = h as f64;
     for &p in factors.iter().rev() {
-        tree += (1.0 + 2.0 * p as f64) * (classes / p as f64).powi(2) / 2.0;
+        let vectors = if kummer && DEGREES.contains(&(p as usize)) {
+            kummer_values += (classes / p as f64) * kummer_block(p as usize);
+            (p * p - p + 1) as f64
+        } else {
+            p as f64
+        };
+        tree += (1.0 + 2.0 * vectors) * (classes / p as f64).powi(2) / 2.0;
         classes /= p as f64;
     }
-    (values + 5.0 * tree * mul) * 1e-6 + 0.001
+    (values + (kummer_values + tree) * mul) * 1e-6 + 0.001
 }
 
 /// The time of the numerics of H_D, of degree h, at `prec` bits, in
-/// seconds: the h values of j and the product of the factors.
-fn hilbert_numerics(h: u32, prec: f64) -> f64 {
-    let (mul, exp) = (ball_mul(prec), ball_exp(prec));
-    (h as f64 * (exp + 150.0 * mul) + 1.6 * (h as f64).powi(2) * mul) * 1e-6 + 0.001
+/// seconds: the h values of j (the product of the factors is one per cent
+/// of it).
+fn hilbert_numerics(d: i64, h: u32, prec: f64) -> f64 {
+    h as f64 * value(d, prec, false) * 1e-6 + 0.001
 }
 
 /// A root of a polynomial of degree `degree` that splits completely, in
@@ -209,19 +278,108 @@ fn root_finding(degree: u32) -> f64 {
     }
 }
 
-/// Estimated cost of realising a step with D, in units of one scalar
+/// The descent through a level of a class field tower by its Kummer data:
+/// a primitive p-th root of unity, the p-th root of A, and the (p - 1)^2
+/// evaluations of Hecke numerators, in units of one scalar multiplication.
+const KUMMER_ROOT: f64 = 1.0;
+
+/// The tower of `d` ([`use_tower`]) and its class number.
+fn tower_of(d: &Disc, veven: bool) -> Option<(i64, u32)> {
+    let tower = use_tower(d, veven)?;
+    Some((tower, if tower == 4 * d.d { d.h4() } else { d.h }))
+}
+
+/// What the Kummer data of the tower of class number `h` spare at a step
+/// with n, in units of one scalar multiplication: a p-th root instead of
+/// the powers ([`root_finding`]) at every level of degree p among 5, 7, 11
+/// and 13 with n = +-1 (mod p) in `nmodp`, the only residues they serve.
+fn kummer_spared(h: u32, nmodp: &[u64; 4]) -> f64 {
+    DEGREES
+        .iter()
+        .copied()
+        .zip(nmodp.iter().copied())
+        .filter(|&(p, residue)| residue == 1 || residue as usize == p - 1)
+        .map(|(p, _)| {
+            let (mut rest, mut levels) = (h, 0);
+            while rest % p as u32 == 0 {
+                rest /= p as u32;
+                levels += 1;
+            }
+            levels as f64 * (root_finding(p as u32) - KUMMER_ROOT)
+        })
+        .sum()
+}
+
+/// Whether the class field tower of `d` is built with the Kummer data for a
+/// step with n of `bits` bits: from [`cst::KUMMER_BITS`] on, when one of
+/// its levels has degree p among 5, 7, 11 and 13 with n = +-1 (mod p), the
+/// only case in which the data serve this n ([`classpoly::kummer`]); where
+/// they are built, with the Weber invariant or for a small class number;
+/// and when they pay for themselves in one step: the numerics they add,
+/// at the precision their numerators need ([`classpoly::kummer_precision`]),
+/// cost less than the p-th roots by powers they spare
+/// ([`kummer_spared`]).  The tower without the data being in the cache
+/// already (`plain_cached`), all the numerics with them are added.  So a
+/// tower whose numerators are much taller than its class polynomial, at the
+/// degree 11 with a large D, keeps its powers.  `nmodp` are the residues
+/// of n modulo these primes.
+pub fn kummer_wanted(d: &Disc, veven: bool, bits: usize, nmodp: &[u64; 4], plain_cached: bool) -> bool {
+    if bits < cst::KUMMER_BITS {
+        return false;
+    }
+    let Some((tower, h)) = tower_of(d, veven) else {
+        return false;
+    };
+    let spared = kummer_spared(h, nmodp);
+    let weber = use_weber(d.d, veven);
+    if spared <= 0.0 || !(weber || h <= 64) {
+        return false;
+    }
+    let prec = d.tower_precision[usize::from(veven)];
+    let with = tower_numerics(tower, h, crate::classpoly::kummer_precision(tower, h, prec as usize, weber) as f64, weber, true);
+    let added = if plain_cached { with } else { with - tower_numerics(tower, h, prec as f64, weber, false) };
+    added / scalar_multiplication(bits) < spared
+}
+
+/// The price of a level of degree `p` at `bits` bits: [`root_finding`],
+/// except for a descent through the Kummer data, which needs `kummer` (the
+/// data are built for this n, [`kummer_wanted`]) and n = +-1 (mod p).
+fn level_cost(p: u32, bits: usize, nmodp: Option<&[u64; 4]>, kummer: bool) -> f64 {
+    let powering = root_finding(p);
+    let served = nmodp.is_some_and(|nmodp| {
+        DEGREES.iter().copied().zip(nmodp.iter().copied()).any(|(degree, residue)| degree == p as usize && (residue == 1 || residue as usize == degree - 1))
+    });
+    if bits < cst::KUMMER_BITS || !kummer || !served {
+        return powering;
+    }
+    KUMMER_ROOT
+}
+
+/// Whether the levels of the tower of `d` are descended through the Kummer
+/// data for a step with n: those in the cache serve whatever they cost
+/// (`cached`, as for [`cost`]); a tower to build gets them when they pay
+/// for themselves ([`kummer_wanted`]).
+pub(crate) fn kummer_used(d: &Disc, veven: bool, bits: usize, nmodp: Option<&[u64; 4]>, cached: Option<bool>) -> bool {
+    match cached {
+        Some(true) => nmodp.is_some(),
+        _ => nmodp.is_some_and(|nmodp| kummer_wanted(d, veven, bits, nmodp, cached == Some(false))),
+    }
+}
+
+/// Estimated cost of realising a step with D for n, in units of one scalar
 /// multiplication on the curve at the size of the number: the twists, the
 /// class polynomial numerics, and the root findings of the descent, each
 /// level of a class field tower being one.  The constants are measured on
 /// this implementation (a release build on one core of a Xeon Gold 6462C),
 /// see [`scalar_multiplication`], [`tower_numerics`] and [`root_finding`].
 ///
-/// There is no descent by Kummer theory, which in FLINT makes a level of
-/// prime degree p a single p-th root when n = +-1 (mod p); and the tower is
-/// always tried first, so its price is not capped by that of the genus
-/// factor, as FLINT's is.  `cached` says that the class polynomial
-/// numerics of D are already in the cache.
-pub fn cost(d: &Disc, veven: bool, bits: usize, cached: bool) -> f64 {
+/// `cached` says what the cache holds of the class polynomial numerics of
+/// D: `None` nothing, `Some(kummer)` the tower, with its Kummer data or
+/// without.  `nmodp`, the residues of n modulo 5, 7, 11 and 13, tell the
+/// levels the Kummer data of the tower serve ([`kummer_wanted`]), which
+/// then count as p-th roots; without them every level costs its powers,
+/// and the tower is priced without the data.
+pub fn cost(d: &Disc, veven: bool, bits: usize, cached: Option<bool>, nmodp: Option<&[u64; 4]>) -> f64 {
     // the twists are tried in turn: 6 for D = -3, 4 for D = -4, 2 else; a
     // full scalar multiplication each, the last one in half of the cases
     let mut cost = match d.d {
@@ -233,39 +391,47 @@ pub fn cost(d: &Disc, veven: bool, bits: usize, cached: bool) -> f64 {
         return cost;
     }
     let weber = use_weber(d.d, veven);
-    let numerics = if let Some(tower) = use_tower(d, veven) {
+    let kummer = kummer_used(d, veven, bits, nmodp, cached);
+    let numerics = if let Some((tower, mut h)) = tower_of(d, veven) {
         // The class field tower.  Odd D with v even goes through the order
         // of conductor 2, of discriminant 4D: three times the class number
         // for |D| = 3 mod 8; the same for |D| = 1 mod 8.
-        let mut h = if tower == 4 * d.d { d.h4() } else { d.h };
-        let tower = tower_numerics(h, d.tower_precision[usize::from(veven)] as f64, weber);
+        let numerics = if cached == Some(true) || (cached.is_some() && !kummer) {
+            0.0
+        } else {
+            let mut prec = d.tower_precision[usize::from(veven)];
+            if kummer {
+                prec = crate::classpoly::kummer_precision(tower, h, prec as usize, weber) as u32;
+            }
+            tower_numerics(tower, h, prec as f64, weber, kummer)
+        };
         let mut p: u32 = 2;
         while h > 1 {
             while h % p == 0 {
                 h /= p;
-                cost += root_finding(p);
+                cost += level_cost(p, bits, nmodp, kummer);
             }
             p += 1;
         }
-        tower
+        numerics
     } else {
         // No tower (j and h > 48): a root of the factor of H_D over the
         // genus field, of degree o, else of H_D itself.  Both need the
         // numerics of H_D.
         cost += root_finding(if d.g >= 2 { d.o } else { d.h });
-        hilbert_numerics(d.h, d.hilbert_precision as f64)
+        if cached.is_some() {
+            0.0
+        } else {
+            hilbert_numerics(d.d, d.h, d.hilbert_precision as f64)
+        }
     };
-    if cached {
-        cost
-    } else {
-        cost + numerics / scalar_multiplication(bits)
-    }
+    cost + numerics / scalar_multiplication(bits)
 }
 
 /// The optimistic estimate (v even, numerics not cached, 4000 bits) used to
 /// order and admit the pool.
 pub fn pool_cost(d: &Disc) -> f64 {
-    cost(d, true, 4000, false)
+    cost(d, true, 4000, None, None)
 }
 
 /// The sum of 1/a over the proper reduced forms of the discriminant -`abs`
@@ -486,6 +652,7 @@ pub fn table(primes: &[u64], dmax: u64, hmax: u32, omax: u32, costmax: f64) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cst::KUMMER_BITS;
 
     /// The fundamental discriminants and class numbers PARI computes (tests/data).
     fn pari() -> Vec<(i64, u32)> {
@@ -585,21 +752,40 @@ mod tests {
         assert!(table(&odd, 10_000, 2, 16, 0.0).iter().all(|d| d.h <= 2));
     }
 
-    /// The cost without its numerics: the twists and the root findings of
-    /// the levels of `h` (`degree` 0), or of one root of degree `degree`.
-    fn skeleton(h: u32, degree: u32, twists: f64) -> f64 {
+    /// The cost without its numerics: the twists and the levels of `h` at
+    /// `bits` bits for the residues `nmodp` of n (`degree` 0), or of one
+    /// root of degree `degree`.
+    fn skeleton(h: u32, degree: u32, twists: f64, bits: usize, nmodp: Option<&[u64; 4]>, kummer: bool) -> f64 {
         let mut cost = twists;
         let mut p = 2;
         let mut rest = h;
         while rest > 1 {
             while rest % p == 0 {
                 rest /= p;
-                cost += root_finding(p);
+                cost += level_cost(p, bits, nmodp, kummer);
             }
             p += 1;
         }
         cost + root_finding(degree)
     }
+
+    /// The tower numerics at 4096 bits for the residues `nmodp` of n,
+    /// with the Kummer data when they pay for themselves there.
+    fn numerics(d: &Disc, veven: bool, nmodp: Option<&[u64; 4]>) -> f64 {
+        let weber = use_weber(d.d, veven);
+        let h = if use_tower(d, veven) == Some(4 * d.d) { d.h4() } else { d.h };
+        let kummer = nmodp.is_some_and(|nmodp| kummer_wanted(d, veven, 4096, nmodp, false));
+        let mut prec = d.tower_precision[usize::from(veven)];
+        if kummer {
+            prec = crate::classpoly::kummer_precision(use_tower(d, veven).expect("a tower"), h, prec as usize, weber) as u32;
+        }
+        tower_numerics(use_tower(d, veven).expect("a tower"), h, prec as f64, weber, kummer) / scalar_multiplication(4096)
+    }
+
+    /// n = 1 (mod 5), 7, 11 and 13: a Kummer descent at every such level.
+    const KUMMER: [u64; 4] = [1, 1, 1, 1];
+    /// n = 2 (mod 5), 7, 11 and 13: the powers everywhere.
+    const POWERING: [u64; 4] = [2, 2, 2, 2];
 
     #[test]
     fn described_discriminants() {
@@ -672,39 +858,110 @@ mod tests {
     }
 
     #[test]
+    fn the_kummer_data_pay_for_themselves() {
+        // The numerators at the degree 11 are much taller than the class
+        // polynomial: 7819 bits where 4500 do for the polynomials of
+        // -990120 (h = 352 = 2^5 . 11), 14.5 s of numerics where 1.3 s do.
+        // A p-th root spares 7.5 scalar multiplications (2.2 s at 4096
+        // bits): the data do not pay for themselves in one step.
+        let d = Disc::describe(-990120);
+        assert_eq!((d.h, use_weber(d.d, false), d.tower_precision), (352, true, [4500, 4500]));
+        assert_eq!(crate::classpoly::kummer_precision(-990120, 352, 4500, true), 7819);
+        assert_eq!(kummer_spared(352, &[2, 2, 1, 2]), root_finding(11) - KUMMER_ROOT);
+        assert!(!kummer_wanted(&d, false, 3000, &[2, 2, 1, 2], false));
+        assert!(!kummer_wanted(&d, false, 4096, &[2, 2, 1, 2], false));
+        // at the degree 13 (h = 312 = 2^3 . 3 . 13) they do: 5.4 s of
+        // numerics for 0.5 s, against 49.7 scalar multiplications
+        let d = Disc::describe(-3690520);
+        assert_eq!((d.h, crate::classpoly::kummer_precision(-3690520, 312, 2398, true)), (312, 5250));
+        assert!(kummer_wanted(&d, false, 3000, &[2, 2, 2, 12], false));
+        assert!(kummer_wanted(&d, false, 4096, &[2, 2, 2, 12], false));
+        // at the degree 7 (h = 336 = 2^4 . 3 . 7): 1.9 s more of numerics
+        // against 0.6 s per step at 3000 bits, 1.5 s at 4096 bits
+        let d = Disc::describe(-1996332);
+        assert_eq!(d.h, 336);
+        assert!(!kummer_wanted(&d, false, 3000, &[2, 1, 2, 2], false));
+        assert!(kummer_wanted(&d, false, 4096, &[2, 1, 2, 2], false));
+        // the residues decide: n = 3 (mod 7) has the powers whatever the cost
+        assert!(!kummer_wanted(&d, false, 8192, &[2, 3, 2, 2], false));
+        // without the Weber invariant, only a small class number has the data
+        let d = Disc::describe(-284359);
+        assert_eq!((d.h, use_weber(d.d, false)), (336, false));
+        assert!(!kummer_wanted(&d, false, 4096, &KUMMER, false));
+        // the small towers: 294 bits of numerics for a level of degree 5
+        let d = Disc::describe(-47);
+        assert!(kummer_wanted(&d, false, KUMMER_BITS, &KUMMER, false) && kummer_wanted(&d, false, KUMMER_BITS, &KUMMER, true));
+    }
+
+    #[test]
     fn costs() {
         // h = 1: only the twists
-        assert_eq!(cost(&Disc::describe(-7), false, 4096, false), 1.5);
-        assert_eq!(cost(&Disc::describe(-3), false, 4096, false), 4.5);
-        assert_eq!(cost(&Disc::describe(-4), false, 4096, false), 3.5);
+        assert_eq!(cost(&Disc::describe(-7), false, 4096, None, None), 1.5);
+        assert_eq!(cost(&Disc::describe(-3), false, 4096, None, None), 4.5);
+        assert_eq!(cost(&Disc::describe(-4), false, 4096, None, None), 3.5);
         let at = |bits: usize| scalar_multiplication(bits);
+        let average = |h: u32, twists: f64| skeleton(h, 0, twists, 4096, None, false);
 
         // D = -47, h = 5: a tower of one level of degree 5.  With v odd it is
         // the tower of D with j; with v even that of 4D = -188, which has the
         // same class number (47 = 7 mod 8), with Weber's function.
         let d = Disc::describe(-47);
         assert_eq!((d.h, d.g, d.o), (5, 1, 5));
-        let (with_j, with_weber) = (cost(&d, false, 4096, false), cost(&d, true, 4096, false));
+        let (with_j, with_weber) = (cost(&d, false, 4096, None, None), cost(&d, true, 4096, None, None));
         assert_eq!(use_tower(&d, false), Some(-47));
         assert_eq!(use_tower(&d, true), Some(-188));
         assert_eq!(Disc::describe(-188).h, 5);
-        let numerics = tower_numerics(5, d.tower_precision[0] as f64, false) / at(4096);
-        assert!((with_j - skeleton(5, 0, 1.5) - numerics).abs() < 1e-9);
-        let numerics = tower_numerics(5, d.tower_precision[1] as f64, true) / at(4096);
-        assert!((with_weber - skeleton(5, 0, 1.5) - numerics).abs() < 1e-9);
-        assert!(with_weber < with_j);
+        assert!((with_j - average(5, 1.5) - numerics(&d, false, None)).abs() < 1e-9);
+        assert!((with_weber - average(5, 1.5) - numerics(&d, true, None)).abs() < 1e-9);
+        // the numerics of these small towers are nothing against a step (the
+        // Weber values cost twice the j values at 100 bits)
+        assert!((with_j - with_weber).abs() < 0.01);
         // the numerics weigh more at 1000 bits, and nothing once cached
-        assert!(cost(&d, false, 1000, false) > with_j);
-        assert!((cost(&d, false, 1000, true) - skeleton(5, 0, 1.5)).abs() < 1e-12);
+        assert!(cost(&d, false, 1000, None, None) > with_j);
+        assert!((cost(&d, false, 1000, Some(false), None) - skeleton(5, 0, 1.5, 1000, None, false)).abs() < 1e-12);
+        // From KUMMER_BITS on, n = 1 (mod 5) descends the level by Kummer
+        // theory: one p-th root instead of the powers, and the Kummer data
+        // in the numerics; n = 2 (mod 5) has the powers, without the data.
+        // The numerators of the data are small here (345 bits for 208), so
+        // the data pay for themselves at once.
+        assert_eq!((d.tower_precision[0], crate::classpoly::kummer_precision(-47, 5, d.tower_precision[0] as usize, false)), (208, 345));
+        assert!(kummer_wanted(&d, false, 4096, &KUMMER, false));
+        let kummer = cost(&d, false, 4096, None, Some(&KUMMER));
+        assert!((kummer - skeleton(5, 0, 1.5, 4096, Some(&KUMMER), true) - numerics(&d, false, Some(&KUMMER))).abs() < 1e-9);
+        let powering = cost(&d, false, 4096, None, Some(&POWERING));
+        assert!((powering - skeleton(5, 0, 1.5, 4096, Some(&POWERING), false) - numerics(&d, false, Some(&POWERING))).abs() < 1e-9);
+        assert!(kummer < with_j && kummer < powering);
+        assert!(tower_numerics(-47, 5, 3000.0, false, true) > tower_numerics(-47, 5, 3000.0, false, false));
+        // with the data in the cache, the root is cheap whatever the numerics cost
+        assert!((cost(&d, false, 4096, Some(true), Some(&KUMMER)) - skeleton(5, 0, 1.5, 4096, Some(&KUMMER), true)).abs() < 1e-12);
+        // below, the powers whatever n is
+        let below = cost(&d, false, KUMMER_BITS - 1, Some(false), Some(&KUMMER));
+        assert!((below - skeleton(5, 0, 1.5, KUMMER_BITS - 1, None, false)).abs() < 1e-12);
+        assert!(!kummer_wanted(&d, false, KUMMER_BITS - 1, &KUMMER, false) && kummer_wanted(&d, false, KUMMER_BITS, &KUMMER, false));
+        assert!(!kummer_wanted(&d, false, 4096, &[2, 1, 1, 1], false));
+        // h = 25: the two levels of degree 5 are descended for n = 1 (mod 5), twice
+        let d25 = Disc::describe(-479);
+        assert_eq!(d25.h, 25);
+        assert!(!kummer_wanted(&d25, false, 4096, &POWERING, false) && kummer_wanted(&d25, false, 4096, &[1, 2, 2, 2], false));
+        assert!((kummer_spared(25, &[1, 2, 2, 2]) - 2.0 * (root_finding(5) - KUMMER_ROOT)).abs() < 1e-12);
 
         // a Weber tower of h = 20 = 2^2 . 5: two levels of degree 2 and one of
-        // degree 5, a polynomial powering whatever n is (there is no Kummer
-        // descent)
+        // degree 5, a Kummer descent for n = -1 (mod 5)
         let d = Disc { h: 20, g: 3, o: 5, ..Disc::describe(-40) };
         assert!(use_weber(d.d, false));
-        let numerics = tower_numerics(20, d.tower_precision[1] as f64, true) / at(4096);
-        assert!((cost(&d, false, 4096, false) - (skeleton(20, 0, 1.5) + numerics)).abs() < 1e-12);
-        assert!((cost(&d, false, 4096, true) - skeleton(20, 0, 1.5)).abs() < 1e-12);
+        assert!((cost(&d, false, 4096, None, None) - (average(20, 1.5) + numerics(&d, false, None))).abs() < 1e-12);
+        let minus = [4, 2, 2, 2];
+        let data = kummer_wanted(&d, false, 4096, &minus, false);
+        assert!(data);
+        assert!((cost(&d, false, 4096, None, Some(&minus)) - (skeleton(20, 0, 1.5, 4096, Some(&minus), data) + numerics(&d, false, Some(&minus)))).abs() < 1e-12);
+        // the tower without the data in the cache: they are added when the
+        // numerics with them cost less than the roots they spare
+        let again = kummer_wanted(&d, false, 4096, &minus, true);
+        assert!(again);
+        let data_bits = crate::classpoly::kummer_precision(d.d, 20, d.tower_precision[0] as usize, true);
+        let with = tower_numerics(d.d, 20, data_bits as f64, true, true) / at(4096);
+        assert!((cost(&d, false, 4096, Some(false), Some(&minus)) - (skeleton(20, 0, 1.5, 4096, Some(&minus), again) + if again { with } else { 0.0 })).abs() < 1e-12);
+        assert!((cost(&d, false, 4096, Some(true), Some(&minus)) - skeleton(20, 0, 1.5, 4096, Some(&minus), true)).abs() < 1e-12);
         assert_eq!(root_finding(5), 7.5);
 
         // odd D with v even: the tower of the order of conductor 2, of three
@@ -713,37 +970,75 @@ mod tests {
         assert_eq!(d.h, 3);
         assert_eq!(Disc::describe(-236).h, 9);
         assert_eq!(use_tower(&d, true), Some(-236));
-        let numerics = tower_numerics(9, d.tower_precision[1] as f64, true) / at(4096);
-        assert!((cost(&d, true, 4096, false) - (skeleton(9, 0, 1.5) + numerics)).abs() < 1e-9);
+        assert!((cost(&d, true, 4096, None, None) - (average(9, 1.5) + numerics(&d, true, None))).abs() < 1e-9);
         // with v odd there is no Weber invariant for odd D: the tower of D with j
-        assert!((cost(&d, false, 4096, true) - skeleton(3, 0, 1.5)).abs() < 1e-12);
+        assert!((cost(&d, false, 4096, Some(false), None) - average(3, 1.5)).abs() < 1e-12);
         // for |D| = 7 mod 8 the order of conductor 2 has the same class number
         let d = Disc::describe(-23);
         assert_eq!(d.h, 3);
         assert_eq!(use_tower(&d, true), Some(-92));
-        assert!((cost(&d, true, 4096, true) - skeleton(3, 0, 1.5)).abs() < 1e-12);
+        assert!((cost(&d, true, 4096, Some(false), None) - average(3, 1.5)).abs() < 1e-12);
 
         // a class number with a prime factor above 13 is dear: the level of degree 17
         let d = Disc::describe(-383);
         assert_eq!((d.h, d.o), (17, 17));
-        let numerics = tower_numerics(17, d.tower_precision[0] as f64, false) / at(4096);
-        assert!((cost(&d, false, 4096, false) - (skeleton(17, 0, 1.5) + numerics)).abs() < 1e-9);
+        assert!((cost(&d, false, 4096, None, None) - (average(17, 1.5) + numerics(&d, false, None))).abs() < 1e-9);
+        // 17 is beyond the degrees of the Kummer data: the powers whatever n is
+        assert_eq!(cost(&d, false, 4096, None, Some(&KUMMER)), cost(&d, false, 4096, None, None));
         assert_eq!(use_tower(&d, false), Some(-383));
         // with many odd classes and no small class number, no tower either: the
         // numerics of H_D and a root of the genus factor, of degree 85
         let d = Disc { h: 170, g: 2, o: 85, ..d };
         assert_eq!(use_tower(&d, false), None);
-        let numerics = hilbert_numerics(170, d.hilbert_precision as f64) / at(4096);
-        assert!((cost(&d, false, 4096, false) - (skeleton(0, 85, 1.5) + numerics)).abs() < 1e-9);
+        let numerics = hilbert_numerics(d.d, 170, d.hilbert_precision as f64) / at(4096);
+        assert!((cost(&d, false, 4096, None, None) - (skeleton(0, 85, 1.5, 4096, None, false) + numerics)).abs() < 1e-9);
         // a single genus: a root of H_D itself
         let d = Disc { g: 1, o: 170, ..d };
-        assert!((cost(&d, false, 4096, true) - skeleton(0, 170, 1.5)).abs() < 1e-9);
+        assert!((cost(&d, false, 4096, Some(false), None) - skeleton(0, 170, 1.5, 4096, None, false)).abs() < 1e-9);
 
         // the numerics grow with the class number and the precision, faster than the trees
-        assert!(tower_numerics(384, 3000.0, true) > 8.0 * tower_numerics(96, 3000.0, true));
-        assert!(tower_numerics(384, 9000.0, true) > 5.0 * tower_numerics(384, 3000.0, true));
-        assert!(tower_numerics(64, 2000.0, false) > tower_numerics(64, 2000.0, true));
-        assert!(hilbert_numerics(500, 26_000.0) > 10.0 * hilbert_numerics(230, 11_000.0));
+        assert!(tower_numerics(-1, 384, 3000.0, true, false) > 5.0 * tower_numerics(-1, 96, 3000.0, true, false));
+        assert!(tower_numerics(-1, 384, 9000.0, true, false) > 5.0 * tower_numerics(-1, 384, 3000.0, true, false));
+        // At one precision the values of Weber's function cost what the values
+        // of j cost; a Weber tower is cheaper by its precision, smaller by
+        // the height factor.
+        assert!(value(-509096, 2000.0, false) > value(-509096, 2000.0, true));
+        let tower = tower_numerics(-1, 64, 2000.0, true, false);
+        let values = 64.0 * 1.25 * between(&WEBER_VALUE, 2.0) * 1e-6 + 0.001;
+        assert!(tower / values > 1.3 && tower / values < 1.5);
+        // the Kummer data make the levels of degree 5 to 13 dearer: h = 390 =
+        // 2 . 3 . 5 . 13 has one of 5 and one of 13, h = 400 = 2^4 . 5^2 two
+        // of 5, h = 96 = 2^5 . 3 none.  With the data the tower of h = 390
+        // costs about five times the plain one, the tower of h = 400 about
+        // 2.7 times (measured: 4.6 and 2.5)
+        let plain = |h| tower_numerics(-1, h, 3000.0, true, false);
+        assert!(tower_numerics(-1, 390, 3000.0, true, true) > 4.0 * plain(390));
+        let with = tower_numerics(-1, 400, 3000.0, true, true);
+        assert!(with > 2.0 * plain(400) && with < 4.0 * plain(400));
+        // the Kummer values of the level of degree 13 outweigh those of the two levels of degree 5
+        assert!(tower_numerics(-1, 390, 3000.0, true, true) > with);
+        assert_eq!(tower_numerics(-1, 96, 3000.0, true, true), plain(96));
+        // the towers and the H_D that were measured for the model, to 25
+        // per cent (a fifth of it is the precision the Kummer data need,
+        // which [`crate::classpoly::kummer_precision`] estimates)
+        for (d, h, prec, weber, kummer, time) in [
+            (-1996332, 336, 2982.0, true, false, 0.806),
+            (-1996332, 336, 3596.0, true, true, 2.68),
+            (-236040, 176, 2103.0, true, false, 0.238),
+            (-236040, 176, 3806.0, true, true, 1.67),
+            (-3690520, 312, 2398.0, true, false, 0.466),
+            (-3690520, 312, 5250.0, true, true, 5.38),
+            (-990120, 352, 4500.0, true, false, 1.34),
+            (-990120, 352, 7819.0, true, true, 14.46),
+            (-284359, 336, 29_662.0, false, false, 46.7),
+        ] {
+            let model = tower_numerics(d, h, prec, weber, kummer);
+            assert!((model / time - 1.0).abs() < 0.25, "D = {d}, {prec} bits: {model:.3} s for {time} s");
+        }
+        for (d, h, prec, time) in [(-30488, 100, 4423.0, 0.224), (-91544, 230, 10_533.0, 3.58), (-509096, 500, 26_196.0, 54.9)] {
+            let model = hilbert_numerics(d, h, prec);
+            assert!((model / time - 1.0).abs() < 0.2, "H_{d}: {model:.3} s for {time} s");
+        }
         assert!((at(1024) - 0.0062).abs() < 1e-12 && (at(4096) / at(1024) - 4.0f64.powf(2.7)).abs() < 1e-9);
     }
 
