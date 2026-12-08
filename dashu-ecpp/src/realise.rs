@@ -197,7 +197,7 @@ pub(crate) fn realise_chain(
         let level = order[position];
         let current = &descent.levels[level];
         let candidate = current.candidate.as_ref().expect("a settled level");
-        let disc = &descent.pool.discs[candidate.disc];
+        let disc = &descent.pool.data().discs[candidate.disc];
         let result = realise(&current.n, disc, candidate, class, engine, &mut level_rng(seed, level));
         if let (Some(journal), Ok(realised)) = (journal, &result) {
             journal.step(level, &realised.step);

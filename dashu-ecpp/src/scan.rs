@@ -10,15 +10,20 @@
 //! square modulo n, and a discriminant becomes available when all its odd
 //! primes are in the set and its character at 2 is 1.  The set grows until
 //! the available discriminants are expected to yield a few prime cofactors
-//! ([`MIN_PRIME`]).  Then the square roots are taken (in parallel),
+//! ([`MIN_PRIME`]).  The pool has sizes ([`shape`]); a scan sees the first,
+//! and when it has nothing left the descent has it see the next
+//! ([`Scan::enlarge`]): the scan goes on where it is, with the primes and
+//! the discriminants that the size adds.  Then the square roots are taken
+//! (in parallel),
 //! Cornacchia is run for all of them (in parallel), the small prime factors
 //! of the orders are removed with one remainder tree, and the admissible
 //! cofactors are sorted by their estimated cost per bit gained and tested
 //! for probable primality in that order: the first probable prime is the
 //! candidate ([`Scan::next_candidate`]).
 
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use dashu_base::{BitTest as _, DivRem as _, Gcd, SquareRoot as _, SquareRootRem as _, UnsignedAbs as _};
 use dashu_int::monty::{Montgomery, MontgomeryRepr};
@@ -29,6 +34,10 @@ use crate::disc::{self, Disc};
 use crate::nt::{sieve, trees};
 use crate::params::{self as cst, MIN_PRIME, THREAD_BITS};
 use crate::par;
+use crate::prove::Params;
+
+/// The largest prime set the pool is enlarged to.
+pub(crate) const PMAX_MAX: u64 = 100_000;
 
 /// The realisation cost, in scalar multiplications, up to which the scan
 /// takes a probable prime as it comes.  A step dearer than that is worth
@@ -104,44 +113,150 @@ pub(crate) fn jacobi_u64(a: u64, p: u64) -> i8 {
     a.checked_jacobi(&p).unwrap_or(0)
 }
 
-/// The prime set and the discriminant pool of one proof.
-pub struct Pool {
-    /// The odd primes up to the largest prime of the set, increasing.
-    pub primes: Vec<u64>,
-    /// The pool, sorted (see [`disc::table`]).
-    pub discs: Vec<Disc>,
-    /// The class polynomial data computed for the discriminants so far: it
-    /// does not depend on n, and the steps of a proof share it.
-    class: crate::classpoly::ClassData,
+/// One size of the pool.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shape {
+    /// The largest prime of the set.
+    pub pmax: u64,
     /// The bound on the discriminants.
-    dmax: u64,
-    /// Whether a dear candidate is taken when the pool is exhausted, whatever
-    /// its cost ([`Pool::set_take_dear`]).
-    take_dear: bool,
-    /// For each prime of the set, the discriminants that have it as a
-    /// factor: those that become available when the prime enters the set.
+    pub dmax: u64,
+    /// The bounds on the class numbers and on their odd parts.
+    pub hmax: u32,
+    pub omax: u32,
+    /// The realisation cost, in scalar multiplications, up to which a
+    /// discriminant with a large odd part is admitted all the same.
+    pub costmax: f64,
+}
+
+/// The `attempt`-th size of the pool of a proof of a number of `bits` bits.
+/// Size 0 is FLINT's tuning, and every scan sees it to begin with.  Every
+/// size after has twice the primes of the one before and admits twice the
+/// class numbers and odd parts; from `BIGPOOL_BITS` on,
+/// where the pool consists of all the smooth discriminants with a cheap
+/// class field tower, dearer towers too.  The larger sizes are for the
+/// numbers with few usable discriminants (n = 7 mod 8 rules out every
+/// D = -4m, -8m with m = 3 mod 4) and no prime cofactor among them.
+/// `None` when the primes would pass `PMAX_MAX`: there is no such size.
+pub fn shape(bits: usize, attempt: u32, pmax: Option<u64>) -> Option<Shape> {
+    let (tuned, _, _) = cst::tune(bits);
+    let pmax = pmax.unwrap_or(tuned).checked_shl(attempt).filter(|&pmax| pmax <= PMAX_MAX)?;
+    // Below BIGPOOL_BITS the discriminants are bounded by the square of the largest prime.
+    let bigpool = bits >= cst::BIGPOOL_BITS;
+    let dmax = if bigpool { 1u64 << cst::dmax_bits(bits) } else { pmax * pmax }.min(1u64 << cst::dmax_bits(bits)).max(40_000);
+    let costmax = match (bigpool, attempt) {
+        (true, 0) => cst::DISC_COST_MAX,
+        (true, _) => cst::DISC_COST_MAX * (3u64 << attempt) as f64,
+        (false, _) => 0.0,
+    };
+    Some(Shape { pmax, dmax, hmax: (cst::POOL_HMAX << attempt).min(4000), omax: (cst::POOL_OMAX << attempt).min(256), costmax })
+}
+
+/// The largest size of the pool for a number of `bits` bits with the primes
+/// asked for.
+pub(crate) fn largest_attempt(bits: usize, pmax: Option<u64>) -> u32 {
+    (0..).take_while(|&attempt| shape(bits, attempt, pmax).is_some()).last().expect("the first size is one")
+}
+
+/// The odd primes up to `pmax`, increasing.
+fn odd_primes(pmax: u64) -> Vec<u64> {
+    sieve::primes_up_to(pmax).into_iter().skip(1).map(u64::from).collect()
+}
+
+/// For each prime of `primes`, the indices in `discs` of the discriminants
+/// that have it as a factor.
+fn with_prime(primes: &[u64], discs: &[Disc]) -> Vec<Vec<u32>> {
+    let mut with_prime = vec![Vec::new(); primes.len()];
+    for (i, disc) in discs.iter().enumerate() {
+        for &f in &disc.fac {
+            with_prime[f as usize].push(i as u32);
+        }
+    }
+    with_prime
+}
+
+/// The primes and the discriminants of a pool, as they are once its sizes
+/// are made ([`Pool::data`]).
+#[derive(Debug)]
+pub struct PoolData {
+    /// The odd primes up to the largest prime of the largest size made,
+    /// increasing.
+    pub primes: Vec<u64>,
+    /// The discriminants, in cost order within each size: the
+    /// ones of the smaller sizes come first, where they were, so that an
+    /// index into this list stays right as the pool grows.
+    pub discs: Vec<Disc>,
+    /// What the pool has at each size: the number of its primes and that of
+    /// its discriminants.  A scan sees the size it is at
+    /// ([`Scan::size`]): the primes and the discriminants before those
+    /// counts.
+    pub sizes: Vec<(usize, usize)>,
+    /// For each prime, the discriminants that have it as a factor: those
+    /// that become available when the prime enters the set.
     with_prime: Vec<Vec<u32>>,
 }
 
+/// The prime set and the discriminant pool of one proof.
+///
+/// The pool has sizes, made from the size of the input ([`shape`]).  A scan
+/// ([`Scan`]) sees the first one, FLINT's tuning.  A level of the descent
+/// that finds no candidate in it has its scan see the next size
+/// ([`Scan::enlarge`]) and goes on where it is, with the primes and the
+/// discriminants that were added: the descent does not start over with a
+/// larger pool.  What the pool had stays where it is, and a size is made
+/// once for all the scans.
+pub struct Pool {
+    /// The primes and the discriminants, as far as the sizes are made;
+    /// replaced as they are made.
+    data: RwLock<Arc<PoolData>>,
+    /// The class polynomial data computed for the discriminants so far: it
+    /// does not depend on n, and the steps of a proof share it.
+    class: crate::classpoly::ClassData,
+    /// What the sizes of the pool are made from: the size of the input, and
+    /// the largest prime asked for (`None` for the tuning's).
+    bits: usize,
+    pmax: Option<u64>,
+    /// The class numbers and the sums of 1/a ([`disc::class_data`]) up to
+    /// the largest `dmax` of the sizes made.  The sieve is what making a
+    /// table costs, and is not done again for the next size.
+    classes: RwLock<(Vec<u16>, Vec<f32>)>,
+}
+
 impl Pool {
-    /// The pool of FLINT's `ecpp_prove`: odd primes up to `pmax`, the
-    /// discriminants of [`disc::table`] up to `dmax`.  The class polynomial
-    /// data are kept in the directory `cache_dir`, and taken from there, when
-    /// it is given.
-    pub fn new(pmax: u64, dmax: u64, hmax: u32, omax: u32, costmax: f64, cache_dir: Option<&Path>) -> Self {
-        let primes: Vec<u64> = sieve::primes_up_to(pmax).into_iter().skip(1).map(u64::from).collect();
-        let discs = disc::table(&primes, dmax, hmax, omax, costmax);
+    /// The pool for a number of `bits` bits, made up to its `attempt`-th
+    /// size: 0 is FLINT's tuning, the first size, and a larger one is one a
+    /// proof resumes at.  A size beyond `PMAX_MAX` is the largest one
+    /// there is.  The changes of `params` to the tuning are applied.  The
+    /// class polynomial data are kept in the directory `cache_dir`, and
+    /// taken from there, when it is given.
+    pub fn new(bits: usize, attempt: u32, params: &Params, cache_dir: Option<&Path>) -> Self {
+        let attempt = attempt.min(largest_attempt(bits, params.pmax));
+        let first = shape(bits, 0, params.pmax).expect("a size");
+        let classes = disc::class_data(first.dmax);
+        let primes = odd_primes(first.pmax);
+        let discs = disc::table_with(&classes, &primes, first.dmax, first.hmax, first.omax, first.costmax);
         let class = match cache_dir {
             Some(dir) => crate::classpoly::ClassData::with_cache(dir),
             None => crate::classpoly::ClassData::new(),
         };
-        let mut with_prime = vec![Vec::new(); primes.len()];
-        for (i, disc) in discs.iter().enumerate() {
-            for &f in &disc.fac {
-                with_prime[f as usize].push(i as u32);
-            }
+        let with_prime = with_prime(&primes, &discs);
+        let sizes = vec![(primes.len(), discs.len())];
+        let pool = Self {
+            data: RwLock::new(Arc::new(PoolData { primes, discs, sizes, with_prime })),
+            class,
+            bits,
+            pmax: params.pmax,
+            classes: RwLock::new(classes),
+        };
+        for _ in 0..attempt {
+            pool.enlarge();
         }
-        Self { primes, discs, class, dmax, take_dear: false, with_prime }
+        pool
+    }
+
+    /// The primes and the discriminants as they are, with what the pool has
+    /// at each of its sizes.
+    pub fn data(&self) -> Arc<PoolData> {
+        self.data.read().expect("not poisoned").clone()
     }
 
     /// The class polynomial data computed so far.
@@ -149,21 +264,56 @@ impl Pool {
         &self.class
     }
 
-    /// The bound on the discriminants.
-    pub(crate) fn dmax(&self) -> u64 {
-        self.dmax
+    /// The largest size of the pool that is made: 0 is the tuning's.
+    pub fn attempt(&self) -> u32 {
+        self.data().sizes.len() as u32 - 1
     }
 
-    /// From now on the scans through this pool take a parked candidate when
-    /// it is exhausted, whatever its cost: the pools before would rather
-    /// have the proof start over with a larger one.
-    pub(crate) fn set_take_dear(&mut self, take_dear: bool) {
-        self.take_dear = take_dear;
+    /// The largest prime asked for (`Params::pmax`): what a journal keeps.
+    pub(crate) fn pmax_asked(&self) -> Option<u64> {
+        self.pmax
     }
 
-    /// Whether the scans take dear candidates whatever they cost.
-    pub(crate) fn takes_dear(&self) -> bool {
-        self.take_dear
+    /// Makes the next size of the pool if this is not the largest one
+    /// allowed: twice the primes, and the discriminants of twice the class
+    /// numbers and odd parts.  What the pool had stays where it is, and the
+    /// new discriminants come after them, so that the scans go on.
+    /// Returns whether there was a size to make.
+    pub(crate) fn enlarge(&self) -> bool {
+        let current = self.data();
+        let attempt = current.sizes.len() as u32;
+        let Some(shape) = shape(self.bits, attempt, self.pmax) else { return false };
+        // below BIGPOOL_BITS the discriminants are bounded by the square of
+        // the largest prime: the class numbers of the new range
+        if self.classes.read().expect("not poisoned").0.len() <= shape.dmax as usize {
+            *self.classes.write().expect("not poisoned") = disc::class_data(shape.dmax);
+        }
+        let classes = self.classes.read().expect("not poisoned");
+        let primes = odd_primes(shape.pmax);
+        let mut discs = current.discs.clone();
+        let known: HashSet<i64> = discs.iter().map(|disc| disc.d).collect();
+        discs.extend(
+            disc::table_with(&classes, &primes, shape.dmax, shape.hmax, shape.omax, shape.costmax)
+                .into_iter()
+                .filter(|disc| !known.contains(&disc.d)),
+        );
+        let with_prime = with_prime(&primes, &discs);
+        let sizes = current.sizes.iter().copied().chain([(primes.len(), discs.len())]).collect();
+        *self.data.write().expect("not poisoned") = Arc::new(PoolData { primes, discs, sizes, with_prime });
+        true
+    }
+
+    /// Makes the sizes of the pool up to `size`, for a scan to see it
+    /// ([`Scan::enlarge`]).  `False` when there is no such size: the pool
+    /// keeps the sizes it has.
+    pub(crate) fn grow_to(&self, size: u32) -> bool {
+        if size > largest_attempt(self.bits, self.pmax) {
+            return false;
+        }
+        while self.attempt() < size {
+            self.enlarge();
+        }
+        true
     }
 }
 
@@ -363,6 +513,24 @@ struct Entry {
     status: u8,
     /// The estimated realisation cost for this n.
     cost: f64,
+    /// Whether only a larger size of the pool admits the discriminant
+    /// ([`beyond`]): the larger sizes are for the levels that have nothing
+    /// else, and what a scan takes as it comes is what the first size
+    /// admits, whatever size the scan sees.
+    beyond: bool,
+}
+
+/// Whether only a larger size of the pool admits the discriminant `d`, of
+/// realisation cost `cost` for this n: the bounds of the first size are the
+/// class number and the odd part ([`cst::POOL_HMAX`], [`cst::POOL_OMAX`]),
+/// and from [`cst::BIGPOOL_BITS`] on a class field tower cheaper than
+/// [`cst::DISC_COST_MAX`] whatever the odd part; and a step dearer than
+/// [`PATIENCE`] is never taken as it comes.  The larger sizes admit class
+/// numbers up to four times [`cst::POOL_HMAX`], for which the model of the
+/// cost fails: measured at 4096 bits, steps the model gives 40 scalar
+/// multiplications took 135 and 310 seconds.
+fn beyond(bits: usize, d: &Disc, cost: f64) -> bool {
+    cost > PATIENCE || d.h > cst::POOL_HMAX || (d.o > cst::POOL_OMAX && !(bits >= cst::BIGPOOL_BITS && cost < cst::DISC_COST_MAX))
 }
 
 /// A candidate for one step with n: the discriminant D, a curve order
@@ -400,13 +568,14 @@ impl Entry {
 /// pool, and n to have the square roots of its genus characters modulo it,
 /// which are computed anew.  `None` otherwise.
 pub(crate) fn candidate_again(pool: &Pool, n: &UBig, choice: &crate::progress::Choice) -> Option<Candidate> {
-    let disc = pool.discs.iter().position(|disc| disc.d == choice.d)?;
-    let d = &pool.discs[disc];
+    let data = pool.data();
+    let disc = data.discs.iter().position(|disc| disc.d == choice.d)?;
+    let d = &data.discs[disc];
     let ring = MontgomeryRepr::new(n.clone());
     let mut pstar = Vec::with_capacity(d.fac.len() + 1);
     let mut sqrts = Vec::with_capacity(d.fac.len() + 1);
     for &f in &d.fac {
-        let p = pool.primes[f as usize];
+        let p = data.primes[f as usize];
         let p = if p % 4 == 1 { p as i64 } else { -(p as i64) };
         pstar.push(p);
         sqrts.push(ring.reduce(IBig::from(p)).sqrt()?.residue());
@@ -452,6 +621,9 @@ pub struct Scan<'a> {
     plan: Option<RootPlan>,
     /// The primes that are in the set.
     active: Vec<bool>,
+    /// The size of the pool the scan sees: the first one to begin with, the
+    /// next one when the scan has nothing left ([`Scan::enlarge`]).
+    size: u32,
     /// The discriminants already used for this n.
     used: Vec<bool>,
     /// The next prime of the set to consider.
@@ -467,16 +639,16 @@ pub struct Scan<'a> {
     bpos: usize,
     /// The realisation cost (in scalar multiplications) up to which a
     /// probable prime is taken as it comes; dearer ones are [`parked`].
+    /// Raised to [`PATIENCE`] (or infinite at the largest size of the pool)
+    /// once the parked ones are released ([`Scan::unpark`]).
     patience: f64,
-    /// Probable primes dearer than `patience`: they wait until the pool is
-    /// exhausted, and are taken then when they are still cheaper than giving
-    /// up ([`Scan::unpark`]).
+    /// Probable primes beyond the first size of the pool or dearer than
+    /// `patience`: they wait.  From the third size of the pool on, a scan with
+    /// nothing left takes those up to [`PATIENCE`] ([`Scan::unpark`]), while
+    /// dearer ones still wait until the largest size of the pool is reached;
+    /// before the third size, the scan keeps them all parked and returns `None`
+    /// so the descent can backtrack or enlarge it.
     parked: Vec<Entry>,
-    /// What the proof this scan belongs to has cost so far, in scalar
-    /// multiplications at the size of its input ([`Scan::unpark`]);
-    /// `None` when a parked candidate is taken whatever it costs
-    /// ([`Pool::set_take_dear`]).
-    spent: Option<f64>,
     /// The q's already tried for this n.
     tried: Vec<UBig>,
 }
@@ -502,7 +674,7 @@ impl<'a> Scan<'a> {
         let fourth = n.nth_root(4) + UBig::from(2u8);
         let qmin = &fourth * &fourth;
         let qmax = n >> delta as usize;
-        let count = pool.primes.len();
+        let count = pool.data().sizes[0].0;
         Self {
             n: n.clone(),
             bits,
@@ -517,7 +689,8 @@ impl<'a> Scan<'a> {
             sqrt2: std::array::from_fn(|_| Root::Unknown),
             plan: None,
             active: vec![false; count],
-            used: vec![false; pool.discs.len()],
+            size: 0,
+            used: vec![false; pool.data().sizes[0].1],
             pprime: 0,
             delta,
             qmin,
@@ -526,39 +699,72 @@ impl<'a> Scan<'a> {
             bpos: 0,
             patience: PATIENCE,
             parked: Vec::new(),
-            spent: Some(0.0),
             tried: Vec::new(),
         }
     }
 
-    /// What the proof has cost so far, the building of the pool included:
-    /// the parking of dear candidates compares their realisation with
-    /// starting over, which costs about as much ([`Scan::unpark`]).
-    pub(crate) fn set_spent(&mut self, spent: f64) {
-        self.spent = Some(spent);
+    /// Whether the scan already sees the largest size of the pool.
+    fn at_largest(&self) -> bool {
+        self.size >= largest_attempt(self.pool.bits, self.pool.pmax)
     }
 
-    /// A parked candidate is taken when the pool is exhausted, whatever its
-    /// cost.  The proofs say it through [`Pool::set_take_dear`]; the tests
-    /// say it to a scan directly.
-    #[cfg(test)]
-    pub(crate) fn take_dear_candidates(&mut self) {
-        self.spent = None;
-    }
-
-    /// Takes the probable primes that were parked as too dear, and stops
-    /// parking: called when the pool is exhausted.  Starting over with a
-    /// larger pool costs about what the proof has cost so far, so a parked
-    /// candidate is taken only when its realisation is cheaper than that.
-    /// Returns whether any was left.
+    /// Takes the probable primes that were parked as beyond the first size or
+    /// dearer than `patience`: called by a scan that has nothing left, once it
+    /// sees the third size of the pool at least.  While a larger size still
+    /// exists, only candidates up to [`PATIENCE`] are released — a step of
+    /// huge cost (such as a large prime factor of the class number) takes
+    /// minutes to realise, whereas backtracking or the next size takes a
+    /// fraction of a second.  At the largest size everything parked is
+    /// released so the scan does not give up while a curve exists.  Returns
+    /// whether any was released.
     fn unpark(&mut self) -> bool {
-        let budget = self.spent.unwrap_or(f64::INFINITY);
-        self.parked.retain(|entry| entry.cost <= budget);
-        self.patience = f64::INFINITY;
+        let cap = if self.at_largest() { f64::INFINITY } else { PATIENCE };
+        self.batch.clear();
+        let mut kept = Vec::new();
+        for entry in self.parked.drain(..) {
+            if entry.cost <= cap {
+                self.batch.push(Entry { status: 1, beyond: false, ..entry });
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.parked = kept;
         self.bpos = self.batch.len();
-        let any = !self.parked.is_empty();
-        self.batch.extend(self.parked.drain(..).map(|entry| Entry { status: 1, ..entry }));
-        any
+        if !self.batch.is_empty() {
+            self.patience = self.patience.max(cap);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Takes in what the size of the pool the scan sees now has more than
+    /// the one before ([`Scan::enlarge`]): a row for every prime and for
+    /// every discriminant.  Returns the discriminants that were added and
+    /// are available right away, all their primes being in the set already;
+    /// those with a prime that is not are had when the scan reaches that
+    /// prime.
+    fn catch_up(&mut self, data: &PoolData) -> Vec<usize> {
+        let (primes, discs) = self.seen(data);
+        self.sym.resize(primes, 0);
+        self.sqrt.resize(primes, Root::Unknown);
+        self.active.resize(primes, false);
+        let first = self.used.len();
+        self.used.resize(discs, false);
+        let mut fresh = Vec::new();
+        for (i, d) in data.discs.iter().enumerate().take(discs).skip(first) {
+            let ready = match d.q0 {
+                -4 => self.sym2[0] == 1,
+                8 => self.sym2[1] == 1,
+                -8 => self.sym2[2] == 1,
+                _ => true,
+            };
+            if ready && d.fac.iter().all(|&f| self.active[f as usize]) {
+                self.used[i] = true;
+                fresh.push(i);
+            }
+        }
+        fresh
     }
 
     /// The number this scan works on.
@@ -566,9 +772,36 @@ impl<'a> Scan<'a> {
         &self.n
     }
 
-    /// The cofactor q of a candidate that did not work out: it is not returned again.
+    /// The cofactor q of a candidate that did not work out: it is not
+    /// returned again.
     pub fn exclude(&mut self, q: &UBig) {
         self.tried.push(q.clone());
+    }
+
+    /// The size of the pool the scan sees: 0 is FLINT's tuning, the first
+    /// one.
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    /// Has the scan see the next size of the pool, and go on with it when
+    /// asked for a candidate again: it keeps its square roots and the
+    /// cofactors it tested, and takes in the primes and the discriminants
+    /// that the size adds.  The descent does this where a level has nothing
+    /// left, instead of starting over with a larger pool.  `False` when
+    /// there is no next size: the scan has nothing left for good.
+    pub fn enlarge(&mut self) -> bool {
+        if !self.pool.grow_to(self.size + 1) {
+            return false;
+        }
+        self.size += 1;
+        true
+    }
+
+    /// What the scan sees of the pool: the number of its primes and that of
+    /// its discriminants.
+    fn seen(&self, data: &PoolData) -> (usize, usize) {
+        data.sizes[self.size as usize]
     }
 
     /// sqrt(D) modulo n from the cached roots; `None` if a root is missing.
@@ -599,11 +832,12 @@ impl<'a> Scan<'a> {
     /// Computes the square roots that the discriminants `idx` need and that
     /// are not there yet, on the worker threads.
     fn prefetch(&mut self, idx: &[usize]) {
-        let count = self.pool.primes.len();
+        let data = self.pool.data();
+        let count = data.primes.len();
         let mut need2 = [false; 3];
         let mut need = vec![false; count];
         for &i in idx {
-            let d = &self.pool.discs[i];
+            let d = &data.discs[i];
             match d.q0 {
                 -4 => need2[0] = true,
                 8 => need2[1] = true,
@@ -621,13 +855,13 @@ impl<'a> Scan<'a> {
             .collect();
         which.extend((0..count).filter(|&k| need[k] && self.sqrt[k] == Root::Unknown).map(|k| k as i64));
 
-        let Self { pool, threads, plan, n, ring, .. } = self;
+        let Self { threads, plan, n, ring, .. } = self;
         let plan = plan.get_or_insert_with(|| RootPlan::new(n));
         // the power the elements may share is a task of its own, the first one; an
         // element that needs it before it is there waits for it
         let power = OnceLock::new();
         let setup = usize::from(plan.shared.is_some());
-        let primes = &pool.primes;
+        let primes = &data.primes;
         let mut roots = par::map(which.len() + setup, *threads, |i| {
             if i < setup {
                 power.set(plan.shared.as_ref().expect("a shared power").power(ring)).ok();
@@ -683,15 +917,18 @@ impl<'a> Scan<'a> {
         ms.into_iter().filter(|m| m.sign() == Sign::Positive).map(|m| m.unsigned_abs()).collect()
     }
 
-    /// Collects the next batch of orders: the prime set is extended, in
-    /// increasing order and skipping the non-residues, until the
+    /// Collects the next batch of orders.  First what the last enlarging of
+    /// the pool the scan sees made available ([`Scan::catch_up`]), then the
+    /// prime set is extended, in increasing order and skipping the non-residues, until the
     /// discriminants that become available are expected to yield about
     /// [`MIN_PRIME`] prime cofactors; then square roots, Cornacchia, removal
     /// of the small prime factors with one remainder tree, and the admissible
     /// cofactors sorted by score.  Returns the number of cofactors, 0 when the
     /// primes are exhausted.
     fn fill_batch(&mut self, primorial: &mut dyn FnMut(u32) -> Arc<Primorial>) -> usize {
-        let nprimes = self.pool.primes.len();
+        let data = self.pool.data();
+        let mut fresh = self.catch_up(&data);
+        let (nprimes, ndiscs) = self.seen(&data);
         // Down the chain of a small input the primorial's size matters: the
         // size-tuned bound rather than the input's.
         let tdivexp = if self.bits < THREAD_BITS {
@@ -703,19 +940,25 @@ impl<'a> Scan<'a> {
         let prob_prime = 1.7811 * tdivexp as f64 / self.bits as f64;
 
         let mut orders: Vec<(UBig, usize, bool)> = Vec::new();
-        let mut idx: Vec<usize> = Vec::new();
         self.batch.clear();
         self.bpos = 0;
 
-        while orders.is_empty() && self.pprime < nprimes {
-            let mut new_primes = 0usize;
+        while orders.is_empty() && (self.pprime < nprimes || !fresh.is_empty()) {
+            let mut idx: Vec<usize> = std::mem::take(&mut fresh);
+            // orders per success times the probability of a success, 2^(g-1) / h
+            let twists = |d: &Disc| match d.d {
+                -3 => 6.0,
+                -4 => 4.0,
+                _ => 2.0,
+            };
+            let mut expected: f64 = idx.iter().map(|&i| prob_prime * twists(&data.discs[i]) / data.discs[i].o as f64).sum();
 
             // extend the prime set until enough is expected
-            let mut expected = 0.0;
+            let mut new_primes = 0usize;
             while expected < MIN_PRIME && self.pprime < nprimes {
                 let k = self.pprime;
                 self.pprime += 1;
-                let p = self.pool.primes[k];
+                let p = data.primes[k];
                 if self.sym[k] == 0 {
                     self.sym[k] = if jacobi_u64(mod_small(&self.n, p), p) == 1 { 1 } else { -1 };
                 }
@@ -725,10 +968,14 @@ impl<'a> Scan<'a> {
                 self.active[k] = true;
                 new_primes += 1;
 
-                // the discriminants that become available with p
-                for &i in &self.pool.with_prime[k] {
+                // the discriminants that become available with p; those of the
+                // sizes the scan does not see are left alone
+                for &i in &data.with_prime[k] {
                     let i = i as usize;
-                    let d = &self.pool.discs[i];
+                    if i >= ndiscs {
+                        continue;
+                    }
+                    let d = &data.discs[i];
                     let mut ok = !self.used[i];
                     match d.q0 {
                         -4 => ok = ok && self.sym2[0] == 1,
@@ -746,19 +993,12 @@ impl<'a> Scan<'a> {
                     }
                     self.used[i] = true;
                     idx.push(i);
-                    // orders per success times the probability of a success, 2^(g-1) / h
-                    let twists = match d.d {
-                        -3 => 6.0,
-                        -4 => 4.0,
-                        _ => 2.0,
-                    };
-                    expected += prob_prime * twists / d.o as f64;
+                    expected += prob_prime * twists(d) / d.o as f64;
                 }
             }
             // the discriminants without odd prime factor (-4, -8) on the first round
             if self.pprime <= new_primes + 1 {
-                for i in 0..self.pool.discs.len() {
-                    let d = &self.pool.discs[i];
+                for (i, d) in data.discs.iter().enumerate().take(ndiscs) {
                     if d.fac.is_empty() && !self.used[i] {
                         let ready = match d.q0 {
                             -4 => self.sym2[0] == 1,
@@ -781,7 +1021,7 @@ impl<'a> Scan<'a> {
 
             // Cornacchia for all of them
             let found: Vec<Option<(Vec<UBig>, bool)>> = par::map(idx.len(), self.threads, |w| {
-                let d = &self.pool.discs[idx[w]];
+                let d = &data.discs[idx[w]];
                 let sqrt_d = self.sqrt_disc(d)?;
                 let (t, v) = cornacchia(&self.n, d.d, &sqrt_d)?;
                 Some((self.orders(d, &t, &v), !v.bit(0)))
@@ -793,7 +1033,6 @@ impl<'a> Scan<'a> {
                     }
                 }
             }
-            idx.clear();
         }
         if orders.is_empty() {
             return 0;
@@ -827,7 +1066,7 @@ impl<'a> Scan<'a> {
             if self.tried.contains(&q) {
                 continue;
             }
-            let disc = &self.pool.discs[disc_index];
+            let disc = &data.discs[disc_index];
             // what the proof computed of the numerics already, for a
             // discriminant used at another level or in an earlier try: the
             // tower of this v, or H_D and its genus factor where there is no
@@ -839,7 +1078,7 @@ impl<'a> Scan<'a> {
                 None => class.hilbert_in_memory(disc.d).then_some(false),
             };
             let cost = disc::cost(disc, veven, self.bits, cached, Some(&self.nmodp));
-            entries.push(Entry { m, q, disc: disc_index, veven, status: 0, cost });
+            entries.push(Entry { m, q, disc: disc_index, veven, status: 0, cost, beyond: beyond(self.bits, disc, cost) });
         }
         // the best candidate first: the first probable prime of the batch is then the
         // best of it, and no cofactor is tested beyond the round that finds it
@@ -853,17 +1092,21 @@ impl<'a> Scan<'a> {
     /// The next candidate for n: among the probable prime cofactors of the
     /// current batch, the one with the best estimated cost per bit gained
     /// that has not been returned yet; when the batch is used up, the next
-    /// batch.  A probable prime whose realisation is dearer than
-    /// [`PATIENCE`] scalar multiplications waits until the pool is exhausted
-    /// and every gain has been tried: it is taken then rather than giving
-    /// up, unless it is dearer than starting over ([`Scan::unpark`]).
-    /// `None` when there is nothing left.
+    /// batch.  A probable prime beyond the first size of the pool or dearer
+    /// than `PATIENCE` scalar multiplications waits until the scan has
+    /// nothing else: from the third size of the pool on those up to
+    /// `PATIENCE` are taken then, and dearer ones only at the largest size
+    /// of the pool; before that, the scan keeps them parked and returns
+    /// `None`, so the descent can backtrack or have the scan see a larger pool
+    /// ([`Scan::enlarge`]) and ask again.  `None` for good when the scan sees
+    /// the largest size there is and nothing is left.
     pub fn next_candidate(&mut self, primorial: &mut dyn FnMut(u32) -> Arc<Primorial>) -> Option<Candidate> {
         loop {
             // no probable prime left to take: the next batch, or, when the pool is
             // exhausted, the dear ones that were parked
             if self.bpos >= self.batch.len() && !self.batch.iter().any(|e| e.status == 1) {
-                if self.pprime >= self.pool.primes.len() {
+                let data = self.pool.data();
+                if self.pprime >= self.seen(&data).0 {
                     // The prime set is exhausted without a candidate: an n for which few
                     // discriminants are usable (n = 7 mod 8 excludes every D = -4m, -8m with
                     // m = 3 mod 4) and no cofactor happened to be prime.  Before giving up,
@@ -879,9 +1122,12 @@ impl<'a> Scan<'a> {
                         self.bpos = 0;
                         continue;
                     }
-                    // nothing cheap with any gain: a dear probable prime will do
-                    // if it is cheaper than starting over with a larger pool
-                    if !self.unpark() {
+                    // nothing of the first size with any gain: from the third
+                    // size of the pool on, the parked ones up to PATIENCE will
+                    // do (and dearer ones only at the largest size); before,
+                    // the scan says it has nothing and keeps them, so the
+                    // descent can backtrack or have it see a larger pool
+                    if self.size < 2 || !self.unpark() {
                         return None;
                     }
                 } else if self.fill_batch(primorial) == 0 {
@@ -902,7 +1148,8 @@ impl<'a> Scan<'a> {
                     let entry = &mut self.batch[self.bpos + b];
                     entry.status = 2;
                     if is_probable {
-                        if entry.cost > self.patience {
+                        // (after [`Self::unpark`] nothing is parked any more)
+                        if entry.cost > self.patience || entry.beyond {
                             self.parked.push(entry.clone());
                         } else {
                             entry.status = 1;
@@ -943,12 +1190,13 @@ impl<'a> Scan<'a> {
             let entry = &self.batch[i];
             let (disc_index, m, q, veven, cost) = (entry.disc, entry.m.clone(), entry.q.clone(), entry.veven, entry.cost);
             self.batch[i].status = 2;
-            let d = &self.pool.discs[disc_index];
+            let data = self.pool.data();
+            let d = &data.discs[disc_index];
             let mut pstar = Vec::with_capacity(d.fac.len() + 1);
             let mut sqrts = Vec::with_capacity(d.fac.len() + 1);
             let mut complete = true;
             for &f in &d.fac {
-                let p = self.pool.primes[f as usize];
+                let p = data.primes[f as usize];
                 pstar.push(if p % 4 == 1 { p as i64 } else { -(p as i64) });
                 match &self.sqrt[f as usize] {
                     Root::Ok(root) => sqrts.push(root.clone()),
@@ -1184,8 +1432,10 @@ pub(crate) mod tests {
     /// Every candidate satisfies what the scan promises: m is one of the possible orders
     /// for D, i.e. 4n = t^2 + |D| v^2 with t = n + 1 - m up to the sign and the other
     /// orders of D = -3, -4; q divides m, is a probable prime and lies in the admissible range.
-    fn check_candidate(n: &UBig, pool: &Pool, cand: &Candidate, tdivexp: u32) {
-        let d = &pool.discs[cand.disc];
+    /// (For the other orders of D = -3 and -4 the v found here is not the one
+    /// of the solution, so its parity is not compared.)
+    pub(crate) fn check_candidate(n: &UBig, pool: &Pool, cand: &Candidate, tdivexp: u32) {
+        let d = &pool.data().discs[cand.disc];
         let four_n = n << 2usize;
         // t = |n + 1 - m|
         let np1 = n + UBig::ONE;
@@ -1199,7 +1449,11 @@ pub(crate) mod tests {
         if d.d == -4 {
             assert!((!t.bit(0)) , "t even for D = -4");
         }
-        assert_eq!(cand.veven, !v.bit(0));
+        // the other orders of D = -3 and -4 (three and two twists) belong to
+        // the same solution (t, v) of Cornacchia, not to this v
+        if d.d != -3 && d.d != -4 {
+            assert_eq!(cand.veven, !v.bit(0));
+        }
         // the genus characters are all 1: the roots are really square roots
         for (&pstar, root) in cand.pstar.iter().zip(&cand.sqrts) {
             let square = root * root % n;
@@ -1232,7 +1486,7 @@ pub(crate) mod tests {
         assert!(dashu_ntheory::is_probable_prime(&mersenne) && dashu_ntheory::is_probable_prime(&centennial));
         for n in [mersenne, centennial, random_prime(&mut rng, 1024), random_prime(&mut rng, 2048)] {
             let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &crate::prove::Params::default(), None);
-            assert!(!pool.discs.is_empty());
+            assert!(!pool.data().discs.is_empty());
             for &threads in &[1usize, 3] {
                 let mut scan = Scan::new(&n, &pool, tdivexp, threads);
                 // the first candidate must come; a small pool may then be exhausted, which
@@ -1255,25 +1509,24 @@ pub(crate) mod tests {
     fn dear_candidates_wait() {
         // With no patience at all every probable prime is parked, and the scan
         // still finds candidates: it runs the whole pool, lowers the gain and
-        // runs it again, and only then takes a dear one.
+        // runs it again, and only then takes a dear one, as the pool is at
+        // its third size.
         let mut rng = Rng::from_seed(11);
         let n = random_prime(&mut rng, 1024);
-        let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &crate::prove::Params::default(), None);
-        let mut reference = Scan::new(&n, &pool, tdivexp, 1);
-        let first = reference.next_candidate(&mut primorial_on_demand()).expect("a candidate");
-        check_candidate(&n, &pool, &first, tdivexp);
+        let params = crate::prove::Params::default();
+        let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 2, &params, None);
+        // the pool is made up to its third size: a scan that sees it
         let mut scan = Scan::new(&n, &pool, tdivexp, 1);
+        assert!(scan.enlarge() && scan.enlarge() && scan.size() == 2);
+        assert_eq!(pool.attempt(), 2);
         scan.patience = 0.0;
-        // a proof that has cost a thousand million scalar multiplications
-        // already: starting over is dearer than any candidate
-        scan.set_spent(1e9);
         let cand = scan.next_candidate(&mut primorial_on_demand()).expect("a candidate");
         check_candidate(&n, &pool, &cand, tdivexp);
-        assert_eq!((scan.pprime, scan.delta), (pool.primes.len(), 1));
-        assert_eq!(scan.patience, f64::INFINITY);
-        assert!(scan.parked.is_empty() && scan.batch.iter().filter(|e| e.status == 1).all(|e| e.cost > 0.0));
+        assert_eq!((scan.pprime, scan.delta), (pool.data().primes.len(), 1));
+        assert_eq!(scan.patience, PATIENCE);
+        assert!(scan.parked.iter().all(|e| e.cost > PATIENCE));
+        assert!(scan.batch.iter().filter(|e| e.status == 1).all(|e| e.cost > 0.0 && e.cost <= PATIENCE));
         // the next ones come without parking any more
-        let mut scan = scan;
         scan.exclude(&cand.q);
         let mut found = 1;
         while let Some(cand) = scan.next_candidate(&mut primorial_on_demand()) {
@@ -1282,27 +1535,171 @@ pub(crate) mod tests {
             found += 1;
         }
         assert!(found >= 2, "{found}");
+    }
 
-        // A parked candidate is not taken when starting over with a larger pool
-        // is cheaper: here nothing has been spent yet.
+    /// The number of primes the scan sees.
+    fn primes_seen(scan: &Scan<'_>, pool: &Pool) -> usize {
+        pool.data().sizes[scan.size() as usize].0
+    }
+
+    #[test]
+    fn dear_candidates_wait_for_the_pool() {
+        // Before the third size of the pool, a scan with nothing cheap left
+        // keeps its dear ones parked and says that it has nothing: the
+        // descent then has it see the next size and asks again.  What the
+        // scan computed stays: the parked ones, the symbols, the square
+        // roots.
+        let mut rng = Rng::from_seed(11);
+        let n = random_prime(&mut rng, 1024);
+        let params = crate::prove::Params::default();
+        let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &params, None);
+        assert_eq!(pool.attempt(), 0);
         let mut scan = Scan::new(&n, &pool, tdivexp, 1);
         scan.patience = 0.0;
-        scan.set_spent(0.0);
         assert!(scan.next_candidate(&mut primorial_on_demand()).is_none());
-        assert!(scan.parked.is_empty() && scan.patience == f64::INFINITY);
-        // and it is whatever its cost when the proof is told to take dear candidates
-        let mut scan = Scan::new(&n, &pool, tdivexp, 1);
-        scan.patience = 0.0;
-        scan.take_dear_candidates();
-        let cand = scan.next_candidate(&mut primorial_on_demand()).expect("a candidate");
+        let parked = scan.parked.len();
+        let (symbols, roots) = (scan.sym.clone(), scan.sqrt.clone());
+        assert!(parked >= 2, "{parked} parked");
+        assert!(roots.iter().any(|root| matches!(root, Root::Ok(_))) && !roots.iter().any(|root| matches!(root, Root::Failed)));
+        assert_eq!((scan.pprime, scan.delta, scan.patience), (primes_seen(&scan, &pool), 1, 0.0));
+        // the second size, made now: the dear ones still wait, the new
+        // material does not make the scan take the old ones again
+        assert!(scan.enlarge());
+        assert_eq!((scan.size(), pool.attempt()), (1, 1));
+        assert!(scan.next_candidate(&mut primorial_on_demand()).is_none());
+        assert_eq!(scan.patience, 0.0);
+        assert!(scan.parked.len() >= parked);
+        assert_eq!(&scan.sym[..symbols.len()], &symbols[..]);
+        assert_eq!(&scan.sqrt[..roots.len()], &roots[..]);
+        assert_eq!(scan.pprime, primes_seen(&scan, &pool));
+        // the third size: those up to PATIENCE are taken, dearer ones stay parked
+        assert!(scan.enlarge());
+        let cand = scan.next_candidate(&mut primorial_on_demand()).expect("the parked ones up to PATIENCE are taken from the third size on");
         check_candidate(&n, &pool, &cand, tdivexp);
+        assert!(cand.cost <= PATIENCE, "cost {}", cand.cost);
+        assert_eq!(scan.patience, PATIENCE);
+        assert!(scan.parked.iter().all(|e| e.cost > PATIENCE));
+    }
+
+    #[test]
+    fn very_dear_candidates_wait_for_the_largest_size() {
+        // A parked candidate dearer than PATIENCE is not released at size 2
+        // while a larger size of the pool still exists, so the descent can
+        // backtrack or enlarge instead of spending minutes on one step; it is
+        // only released once the scan is at the largest size.
+        let mut rng = Rng::from_seed(11);
+        let n = random_prime(&mut rng, 256);
+        // pmax = 10_000 -> sizes 0 (10k), 1 (20k), 2 (40k), 3 (80k); largest_attempt = 3
+        let params = crate::prove::Params { pmax: Some(10_000), ..Default::default() };
+        assert_eq!(largest_attempt(n.bit_len(), params.pmax), 3);
+        let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &params, None);
+        let mut scan = Scan::new(&n, &pool, tdivexp, 1);
+        // advance to size 2 (not the largest), pretend exhausted, with only a
+        // candidate way above PATIENCE parked
+        assert!(scan.enlarge() && scan.enlarge() && scan.size() == 2);
+        let data = pool.data();
+        scan.pprime = scan.seen(&data).0;
+        scan.delta = 1;
+        let entry = Entry {
+            m: UBig::from(2u8),
+            q: UBig::from(3u8),
+            disc: 0,
+            veven: true,
+            status: 2,
+            cost: PATIENCE * 20.0,
+            beyond: true,
+        };
+        scan.parked.push(entry);
+        assert!(!scan.unpark(), "must not release cost > PATIENCE while a larger size exists");
+        assert_eq!(scan.parked.len(), 1);
+        // at the largest size (3), it is released so the scan does not give up spuriously
+        assert!(scan.enlarge() && scan.at_largest());
+        assert!(scan.unpark(), "must release at the largest size");
+        assert!(scan.parked.is_empty());
+        assert_eq!(scan.patience, f64::INFINITY);
+        assert_eq!(scan.batch.len(), 1);
+        assert_eq!(scan.bpos, 1);
+    }
+
+    /// Every candidate the scan for `n` finds through `pool`, the scan being
+    /// given the next size of the pool wherever it has nothing left, up to
+    /// the size `sizes` (which it does not see); each candidate is checked,
+    /// and excluded once returned.
+    fn candidates_through(n: &UBig, pool: &Pool, tdivexp: u32, sizes: u32) -> Vec<(i64, UBig, UBig, bool)> {
+        let mut scan = Scan::new(n, pool, tdivexp, 1);
+        let mut found = Vec::new();
+        loop {
+            match scan.next_candidate(&mut primorial_on_demand()) {
+                Some(cand) => {
+                    check_candidate(n, pool, &cand, tdivexp);
+                    let d = pool.data().discs[cand.disc].d;
+                    found.push((d, cand.m, cand.q, cand.veven));
+                    scan.exclude(&found.last().expect("pushed").2);
+                }
+                // as the descent does: the scan sees the next size, and goes on
+                None if scan.size() < sizes && scan.enlarge() => (),
+                None => break,
+            }
+        }
+        assert_eq!(scan.size(), sizes);
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_scan_goes_on_where_the_pool_grows() {
+        // A pool far too small for the number, with nine primes.  The scan
+        // runs through it, is given the next sizes and goes on with what
+        // they add, three times, the sizes being made as they are needed.
+        // What it found by then is what a scan through a pool whose sizes
+        // are made from the start finds: nothing is lost and nothing is had
+        // twice.  And what the pool had is where it was.
+        let mut rng = Rng::from_seed(13);
+        let n = random_prime(&mut rng, 256);
+        let params = crate::prove::Params { pmax: Some(30), ..Default::default() };
+        let (grown, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &params, None);
+        assert_eq!((grown.data().primes.len(), grown.attempt()), (9, 0));
+        let found = candidates_through(&n, &grown, tdivexp, 3);
+        assert_eq!(grown.attempt(), 3);
+        assert_eq!(grown.data().primes.len(), 51, "the odd primes up to 240");
+        assert!(found.len() >= 4, "{} candidates", found.len());
+        // among them a discriminant the first size does not have
+        let (first, _) = crate::prove::pool_for(n.bit_len(), 0, &params, None);
+        assert!(found.iter().any(|(d, ..)| !first.data().discs.iter().any(|disc| disc.d == *d)), "no discriminant of the larger sizes: {found:?}");
+        // a pool made up to its fourth size from the start, a scan through it:
+        // the same candidates, the sizes being there already
+        let (whole, _) = crate::prove::pool_for(n.bit_len(), 3, &params, None);
+        assert_eq!(candidates_through(&n, &whole, tdivexp, 3), found);
+        // the primes and the discriminants of the first sizes come first, unchanged
+        let (grown, first) = (grown.data(), first.data());
+        assert_eq!(&grown.primes[..first.primes.len()], &first.primes[..]);
+        assert_eq!(&grown.discs[..first.discs.len()], &first.discs[..]);
+        assert!(grown.discs.len() > first.discs.len());
+        assert_eq!(grown.sizes, [(9, first.discs.len()), (16, grown.sizes[1].1), (29, grown.sizes[2].1), (51, grown.discs.len())]);
+        assert!(grown.sizes.windows(2).all(|pair| pair[0].1 < pair[1].1));
+        assert!(grown.discs.iter().map(|disc| disc.d).collect::<HashSet<_>>().len() == grown.discs.len(), "a discriminant twice");
+        // every discriminant is smooth over the primes, and its factors are indexed in them
+        for disc in &grown.discs {
+            for &f in &disc.fac {
+                assert!(disc.d.unsigned_abs() % grown.primes[f as usize] == 0, "D = {}", disc.d);
+            }
+        }
+        // the pool has no size past its largest one
+        let (largest, _) = crate::prove::pool_for(n.bit_len(), u32::MAX, &params, None);
+        assert_eq!(largest.attempt(), 11);
+        assert!(!largest.enlarge() && !largest.grow_to(12));
+        assert_eq!(shape(n.bit_len(), 12, params.pmax), None);
+        assert_eq!(shape(n.bit_len(), 11, params.pmax).map(|shape| shape.pmax), Some(61_440));
+        let mut scan = Scan::new(&n, &largest, tdivexp, 1);
+        while scan.enlarge() {}
+        assert_eq!(scan.size(), 11);
     }
 
     #[test]
     fn scan_enlarges_the_pool() {
         // FLINT's regression case: a 1950-bit prime with n = 7 mod 8, for which few
         // discriminants are usable and which has, by chance, no prime cofactor among
-        // those of the default pool: the prover must enlarge the pool, not give up.
+        // those of the default pool: the pool has to be enlarged, not given up on.
         let text = "88363814595325262951445720094930589777897145434462564937225488250994905022645222622725601396515582699063218221298025377608393118898106025205715037109591592612870685613877007100075133857203704904169022111933792777110350644611870624711587786863084348383335529279048305428172521478762017194976755312496362372974683031007992968097665280297619129559210622475419066399613556576823984180069109344036197352261142667486746457452339168941999567662039924945596078213579199882014901965117705901630993160274997938406439568014705038962747091037015881295787311820800467719372094876330311922693956283303";
         let n: UBig = text.parse().unwrap();
         assert_eq!(n.bit_len(), 1950);
@@ -1312,19 +1709,22 @@ pub(crate) mod tests {
         let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &params, None);
         let mut scan = Scan::new(&n, &pool, tdivexp, 4);
         assert!(scan.next_candidate(&mut primorial_on_demand()).is_none(), "a candidate at the default pool");
-        // the next try: twice the primes.  The only cofactor is dear (h = 104
-        // without Weber's function: a level of degree 13 by polynomial powers),
-        // so the scan takes it only when told not to start over any more.
-        let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 1, &params, None);
-        let mut scan = Scan::new(&n, &pool, tdivexp, 4);
-        scan.take_dear_candidates();
-        let mut found = 0;
-        while let Some(cand) = scan.next_candidate(&mut primorial_on_demand()) {
-            check_candidate(&n, &pool, &cand, tdivexp);
-            scan.exclude(&cand.q);
-            found += 1;
-        }
-        assert!(found >= 1, "no candidate with the enlarged pool");
+        // the second size has a cofactor, a dear one (h = 104 without Weber's
+        // function: a level of degree 13 by polynomial powers): it is parked
+        assert!(scan.enlarge());
+        assert!(scan.next_candidate(&mut primorial_on_demand()).is_none());
+        assert!(!scan.parked.is_empty() && scan.parked.iter().all(|entry| entry.cost > PATIENCE), "{:?}", scan.parked);
+        // the third size: what it adds is scanned first.  Its cofactors are
+        // of class numbers the first size does not admit (n = 7 mod 8 leaves
+        // few discriminants), so they are parked as long as the scan has
+        // something else to look at; at the end they are taken, and the dear
+        // one of the second size with them: the cheapest by the score.
+        assert!(scan.enlarge());
+        let cand = scan.next_candidate(&mut primorial_on_demand()).expect("a candidate with the enlarged pool");
+        check_candidate(&n, &pool, &cand, tdivexp);
+        assert!(cand.cost <= PATIENCE, "the dear one was taken: cost {}", cand.cost);
+        assert!(scan.patience == PATIENCE && !scan.parked.is_empty() && scan.parked.iter().all(|entry| entry.cost > PATIENCE));
+        assert_eq!(scan.pprime, primes_seen(&scan, &pool));
     }
 
     /// The roots of the plan are roots, for every n modulo 8 and for composite

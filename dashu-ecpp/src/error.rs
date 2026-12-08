@@ -9,7 +9,8 @@ use crate::UBig;
 pub enum ProveError {
     /// `n` was proved composite, with a proper factor if one was found.
     Composite(Option<UBig>),
-    /// No certificate was found: the discriminant pool is exhausted.
+    /// No certificate was found: the discriminant pool is exhausted at its
+    /// largest size.
     GaveUp,
     /// A certificate built by the prover failed its own verification.
     /// This must not happen; please report it as a bug.

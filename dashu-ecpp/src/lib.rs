@@ -9,7 +9,11 @@
 //! The algorithm is FLINT's `ecpp` module (see NOTICE), scheduled in two
 //! phases as in Enge's CM library: a serial descent that fixes the
 //! parameters of every step, then the realisation of all the steps, which
-//! are independent of each other and run in parallel.
+//! are independent of each other and run in parallel.  The discriminant
+//! pool has sizes ([`shape`]), made as the scans need them: a level of the
+//! descent that has no candidate in the size its scan sees goes back, and
+//! then has the scan see the next size, instead of the descent starting
+//! over.
 //!
 //! There is a CPU engine only ([`EngineChoice::Gpu`] is an error).  The
 //! levels of a class field tower are descended by Kummer theory where that
@@ -56,5 +60,5 @@ pub use params::tune;
 pub use progress::{Choice, Journal, Progress, ProgressLevel};
 pub use prove::{descend, is_prime, prove, Params, ProveOptions};
 pub use rng::Rng;
-pub use scan::{cornacchia, Candidate, Pool, Primorial, Scan};
+pub use scan::{cornacchia, shape, Candidate, Pool, PoolData, Primorial, Scan, Shape};
 pub use verify::{verify, verify_with_threads};

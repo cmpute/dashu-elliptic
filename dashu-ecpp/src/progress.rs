@@ -12,22 +12,26 @@
 //! once, in decimal numbers:
 //!
 //! ```text
-//! dashu-ecpp-progress 1
+//! dashu-ecpp-progress 2
 //! n <the number>
 //! seed <the seed of the realisation>
-//! attempt <the try for the pool> <trial division exponent> <largest prime of the set, 0 for the tuning's> <candidates tried for one number>
+//! attempt <the size of the pool> <trial division exponent> <largest prime of the set at the first size, 0 for the tuning's> <candidates tried for one number>
 //! down <level> <its number> <D> <m> <q> <even or odd: the v of the step>
 //! drop <level> <its number>
 //! end <level>
 //! step <level> <s> <w> <j J, or a A and b B> <t>
 //! ```
 //!
+//! The `attempt` line comes before anything else is done: a file that has
+//! none yet was cut at once, and says nothing ([`Progress::load`]).
+//!
 //! `down` is the candidate a level takes; `drop` gives a level up and rules
 //! its number out at the level above (a level that took no candidate has no
 //! `down`, only its `drop`); `end` says that the chain is complete,
 //! the number of the level being a prime below 2^64; `step` is the step
-//! that proves a level.  A new `attempt` starts the descent over with a
-//! larger pool.
+//! that proves a level.  A new `attempt` says that the pool was enlarged,
+//! where a level of the descent had nothing left: the descent goes on with
+//! it, the levels stay.
 //!
 //! A resumed descent is not the uninterrupted one.  The scans start over,
 //! from the numbers the file rules out, so below the level they resume at
@@ -45,7 +49,7 @@ use dashu_int::{IBig, UBig};
 
 use crate::cert::{Curve, Step};
 
-const MAGIC: &str = "dashu-ecpp-progress 1";
+const MAGIC: &str = "dashu-ecpp-progress 2";
 
 /// The candidate a level of the descent took, as a journal keeps it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,11 +83,13 @@ pub struct ProgressLevel {
 pub struct Progress {
     /// The number proved.
     pub n: UBig,
-    /// The try for the pool the descent is on: 0 is the tuning's.
+    /// The size of the pool the descent is on: 0 is the tuning's, and each
+    /// enlarging adds one.
     pub attempt: u32,
     /// The trial division exponent of the chain.
     pub tdivexp: u32,
-    /// The largest prime of the set; `None` for the tuning's.
+    /// The largest prime asked for at the first size of the set; `None` for
+    /// the tuning's.
     pub pmax: Option<u64>,
     /// The candidates realised for one number before the pool is given up on.
     pub max_tries: usize,
@@ -100,6 +106,9 @@ pub struct Progress {
     pub complete: bool,
     /// The steps realised, by level.
     pub steps: HashMap<usize, Step>,
+    /// Whether the journal says the size of the pool and the parameters of
+    /// the descent, which a proof writes before it does anything else.
+    sized: bool,
 }
 
 /// The next word of a line.
@@ -131,6 +140,10 @@ fn no_more(words: &mut std::str::SplitWhitespace<'_>) -> Result<(), String> {
 }
 
 impl Progress {
+    fn is_sized(&self) -> bool {
+        self.sized
+    }
+
     fn new(n: UBig) -> Self {
         Self {
             n,
@@ -143,14 +156,18 @@ impl Progress {
             open: true,
             complete: false,
             steps: HashMap::new(),
+            sized: false,
         }
     }
 
     /// The journal of the number `n` in the file `path`; `Ok(None)` when
-    /// there is none yet.
+    /// there is none, or when it does not say the size of the pool yet: such
+    /// a file was cut before the proof wrote that line, which it does before
+    /// anything else, so nothing was settled and a proof starts over as if
+    /// there were none.
     pub fn load(path: &Path, n: &UBig) -> io::Result<Option<Progress>> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Progress::read(&text, n).map(Some).map_err(io::Error::other),
+            Ok(text) => Progress::read(&text, n).map(|progress| Some(progress).filter(Progress::is_sized)).map_err(io::Error::other),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
@@ -196,11 +213,8 @@ impl Progress {
                 self.tdivexp = unsigned(&mut words)? as u32;
                 self.pmax = Some(unsigned(&mut words)?).filter(|&pmax| pmax > 0);
                 self.max_tries = unsigned(&mut words)? as usize;
-                // the descent starts over
-                self.levels.clear();
-                self.steps.clear();
-                self.open = true;
-                self.complete = false;
+                // the pool is larger: the descent goes on where it is
+                self.sized = true;
                 no_more(&mut words)
             }
             "down" => {
@@ -363,9 +377,10 @@ impl Journal {
         self.line(format_args!("seed {seed}"));
     }
 
-    /// The descent goes through the pool of the `attempt`-th try, with its
-    /// trial division exponent, its largest prime of the set (`None` for
-    /// the tuning's) and its bound on the candidates tried for one number.
+    /// The pool is at its `attempt`-th size (0 to begin with, one more at
+    /// each enlarging), with the trial division exponent of the chain, the
+    /// largest prime asked for at the first size (`None` for the tuning's)
+    /// and the bound on the candidates tried for one number.
     pub fn attempt(&self, attempt: u32, tdivexp: u32, pmax: Option<u64>, max_tries: usize) {
         self.line(format_args!("attempt {attempt} {tdivexp} {} {max_tries}", pmax.unwrap_or(0)));
     }
@@ -479,13 +494,15 @@ mod tests {
         let read = std::fs::read_to_string(path).unwrap();
         assert_eq!(read, text());
         assert_eq!(Progress::load(path, &n).unwrap(), Some(progress.clone()));
+        // the files of the first version, whose `attempt` started the descent over, are not read
+        assert!(Progress::read(&text().replace("progress 2", "progress 1"), &n).is_err());
         // gone on with: a step of another curve, and the end of the chain taken back
         let journal = Journal::resume(path).unwrap();
         journal.drop(1, &b);
         assert_eq!(journal.failure(), None);
         let progress = Progress::load(path, &n).unwrap().unwrap();
         assert_eq!(progress.levels.len(), 1);
-        assert_eq!(progress.levels[0].excluded, [b]);
+        assert_eq!(progress.levels[0].excluded.as_slice(), std::slice::from_ref(&b));
         // the step of the first level is worth as much as before
         assert!(progress.steps.contains_key(&0) && progress.steps.len() == 1 && !progress.complete && !progress.open);
         assert_eq!(Progress::load(path, &(n.clone() + UBig::from(2u8))).unwrap_err().to_string(), "line 2: the journal is of another number: 1000000000000000000000000000007");
@@ -515,10 +532,29 @@ mod tests {
         // of another number than the level above leads to
         assert!(Progress::read(&format!("{}drop 2 {}\n", text(), big(&[4, 5])), &n).is_err());
         assert!(Progress::read(&format!("{MAGIC}\nn {n}\ndrop 0 {n}\n"), &n).is_ok());
-        // a larger pool starts over
-        let progress = Progress::read(&format!("{}attempt 1 21 0 16\n", text()), &n).unwrap();
-        assert!(progress.levels.is_empty() && progress.steps.is_empty() && progress.open && !progress.complete);
-        assert_eq!(progress.attempt, 1);
+        // cut before its line about the pool: it says nothing, and is as if there were none
+        for cut in [format!("{MAGIC}\nn {n}\n"), format!("{MAGIC}\nn {n}\nseed 11\n")] {
+            std::fs::write(path, &cut).unwrap();
+            assert_eq!(Progress::load(path, &n).unwrap(), None, "{cut}");
+            let progress = Progress::read(&cut, &n).unwrap();
+            assert!(progress.levels.is_empty() && progress.steps.is_empty() && !progress.complete);
+        }
+        // a larger pool: the descent goes on where it is, the levels and the steps stay
+        let progress = Progress::read(&format!("{}attempt 2 21 0 16\n", text()), &n).unwrap();
+        assert_eq!((progress.attempt, progress.tdivexp, progress.pmax, progress.max_tries), (2, 21, None, 16));
+        assert!(progress.complete && !progress.open);
+        assert_eq!(progress.levels, Progress::read(&text(), &n).unwrap().levels);
+        assert_eq!(progress.steps.len(), 2);
+        // written by the journal, as a descent that enlarges the pool at its fourth level does
+        let journal = Journal::create(&n, path).unwrap();
+        journal.attempt(0, 21, None, 16);
+        journal.down(0, &n, &Choice { d: -23, m: a.clone(), q: b.clone(), veven: false });
+        journal.attempt(1, 21, None, 16);
+        journal.down(1, &b, &Choice { d: -47, m: b.clone(), q: c.clone(), veven: true });
+        assert_eq!(journal.failure(), None);
+        let progress = Progress::load(path, &n).unwrap().unwrap();
+        assert_eq!((progress.attempt, progress.levels.len()), (1, 2));
+        assert!(progress.open && !progress.complete && progress.levels.iter().all(|level| level.tries == 1));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

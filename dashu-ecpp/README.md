@@ -30,14 +30,13 @@ Done:
 - a disk cache for the class polynomial data between the proofs
   (`cache_dir`), and proofs that can be resumed: a progress file
   (`progress`), and `descend` for the first phase alone;
+- enlarging the discriminant pool in place when a level runs out of
+  candidates, instead of restarting the descent from scratch;
 - the command line.
 
 Not done:
 
-- the GPU engine (`EngineChoice::Gpu` is an error);
-- continuing a descent when the pool has no candidate left for a number: the
-  proof starts over with a larger pool (about 20 s lost at 4096 bits; one of
-  the three primes timed there needs it).
+- the GPU engine (`EngineChoice::Gpu` is an error).
 
 Whether Primo itself accepts the certificates this crate writes has not
 been tried (they carry no `[Signature]`): please try one with
@@ -113,23 +112,23 @@ shortest to the longest.
 
 | bits | 1 thread | 24 threads |
 |---|---|---|
-| 1024 | 0.82 - 1.1 s | 0.39 - 0.53 s |
+| 1024 | 0.82 - 1.1 s | 0.41 - 0.55 s |
 | 2048 | 8.4 - 10.7 s | 1.7 - 2.0 s |
-| 3000 | 64.4 s | 7.2 - 8.1 s |
-| 4096 | 272.1 s | 18.0 - 43.4 s |
+| 3000 | 62.6 s | 7.6 - 9.5 s |
+| 4096 | 242.9 s | 20.5 - 28.6 s |
 
-One of the 4096-bit primes needs a second pool: the default one has no
-candidate for one number of its chain, and the descent starts over (43 s);
-the other two take 18 and 24 s.  The descent is the longer phase from 3000
-bits on: at 4096 bits about 16 s of the 18 to 24 s, half of it the probable
-prime tests of the cofactors.
+When a level runs out of candidates in the default pool, the descent
+backtracks once and then enlarges that level's scan in place rather than
+restarting from scratch: all three 4096-bit primes finish in 20.5 to 28.6 s
+(compared with 18.0 to 43.4 s when restarting).  The descent is the longer
+phase from 3000 bits on: at 4096 bits about 14 to 19 s of the total, half of
+it the probable prime tests of the cofactors.
 
-One 8192-bit prime on 24 threads: 617 s, 215 steps, verified in 5.3 s.
-The default pool ran out of candidates at one number, so the descent
-started over with the next (290 s together), and one step took 290 s to
-realise: a level of degree 29 has to be descended by polynomial powers.
-The tuning table above 8000 bits is FLINT's estimate, and the size of the
-pool there is the first thing to revisit.
+One 8192-bit prime on 24 threads: 426 s, 229 steps, verified in 5.6 s
+(descent 347 s, realisation 69 s, largest class number 392; 617 s before
+in-place pool enlargement and the patience cap on unparking).  The tuning
+table above 8000 bits is FLINT's estimate, and the size of the pool there is
+the first thing to revisit.
 
 For comparison, the single-core times FLINT's documentation gives for the
 two small numbers: 10^100 + 267 in 17 ms (here 18 ms, 8 steps), 2^521 - 1 in
@@ -155,7 +154,9 @@ polynomials, the Kummer data against FLINT's test cases, certificates
 written by Primo (256, 768 and 12190 bits, the last ignored by default),
 tampering with every field of every kind of step, the cache (round trip,
 damaged and foreign files), the progress file (read back, a proof gone on
-with), and the prover on random primes from 40 to 300 digits, on the two
+with, resuming after the pool was enlarged), enlarging the pool in place
+(equivalence with a prebuilt pool, parked dear candidates, backtracking and
+per-scan sizes), and the prover on random primes from 40 to 300 digits, on the two
 numbers above, on a 1040-bit prime with 1, 2 and 4 threads, on FLINT's
 regression case (1950 bits, n = 7 mod 8, where the first two pools have no
 candidate worth its cost), and on composites.

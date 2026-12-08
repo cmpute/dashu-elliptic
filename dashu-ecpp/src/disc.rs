@@ -539,8 +539,18 @@ pub fn class_data(dmax: u64) -> (Vec<u16>, Vec<f32>) {
 /// most `hmax` and odd part at most `omax`, or else with a cheap realisation
 /// (cost below `costmax`); sorted by number of twists (D = -3, -4 first),
 /// then odd part, then cost, then |D|.
+#[cfg(test)]
 pub fn table(primes: &[u64], dmax: u64, hmax: u32, omax: u32, costmax: f64) -> Vec<Disc> {
-    let (h, lgh) = class_data(dmax);
+    table_with(&class_data(dmax), primes, dmax, hmax, omax, costmax)
+}
+
+/// [`table`] from the class numbers and the sums of 1/a of [`class_data`] for
+/// a range that covers `dmax`: a pool that is enlarged does not sieve again.
+pub(crate) fn table_with(classes: &(Vec<u16>, Vec<f32>), primes: &[u64], dmax: u64, hmax: u32, omax: u32, costmax: f64) -> Vec<Disc> {
+    let (h, lgh) = classes;
+    assert!(h.len() > dmax as usize && lgh.len() == h.len(), "the class numbers do not cover dmax");
+    let h = &h[..=dmax as usize];
+    let lgh = &lgh[..=dmax as usize];
     let lgh = |abs_d: u64| lgh[abs_d as usize] as f64;
 
     // rem[d] = d with the 2's and the primes of the set divided out

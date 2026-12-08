@@ -1,4 +1,4 @@
-//! `prove` and `is_prime`: the options, the discriminant pools, and the two
+//! `prove` and `is_prime`: the options, the discriminant pool, and the two
 //! phases of a proof; `descend`, the first phase alone.  With a progress
 //! file, a proof writes what it settles to it and, started again, is gone on
 //! with where the file ends ([`crate::Progress`]).
@@ -13,18 +13,20 @@ use crate::cert::{Certificate, Step};
 use crate::downrun::{Descent, GaveUp};
 use crate::engine::{engine, EngineChoice};
 use crate::error::ProveError;
-use crate::params::{self as cst, BIGPOOL_BITS, POOL_HMAX, POOL_OMAX};
+use crate::params::{self as cst};
 use crate::progress::{Journal, Progress};
 use crate::realise::{realise_chain, Realised, RealiseError};
 use crate::rng::Rng;
-use crate::scan::Pool;
+use crate::scan::{self, Pool};
 use crate::verify::verify_with_threads;
 use crate::UBig;
 
 /// What [`prove`] may change of FLINT's tuning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Params {
-    /// The largest prime of the set; `None` for FLINT's table.
+    /// The largest prime of the set at the first size of the pool; `None`
+    /// for FLINT's table.  A level of the descent that finds no candidate
+    /// has the pool enlarged, from there ([`scan::shape`]).
     pub pmax: Option<u64>,
     /// The trial division exponent, fixed for the whole chain; `None` for FLINT's table.
     pub tdivexp: Option<u32>,
@@ -42,51 +44,15 @@ impl Default for Params {
     }
 }
 
-/// The discriminant pool of the `attempt`-th try for an input of `bits`
+/// The discriminant pool at its `attempt`-th size for an input of `bits`
 /// bits, and the trial division exponent of the chain.
 ///
-/// Attempt 0 is FLINT's tuning.  When the pool is exhausted somewhere in the
-/// chain, the next try has twice the primes and admits twice the class
-/// numbers and odd parts: this happens for the occasional n with few usable
-/// discriminants (n = 7 mod 8 rules out every D = -4m, -8m with m = 3 mod 4)
-/// and no prime cofactor among them.  The first two tries give up on a
-/// number that has only expensive candidates; from the third on one of them
-/// is taken rather than starting over again.
+/// Attempt 0 is FLINT's tuning: there a proof starts.  The sizes are
+/// [`scan::shape`]; a proof gone on with has the pool made up to the size
+/// its journal is in, so that it has every discriminant the journal names.
 pub(crate) fn pool_for(bits: usize, attempt: u32, params: &Params, cache_dir: Option<&Path>) -> (Pool, u32) {
-    let (pmax, _, tdivexp) = cst::tune(bits);
-    let pmax = params.pmax.unwrap_or(pmax) << attempt;
-    let tdivexp = params.tdivexp.unwrap_or(tdivexp);
-    // From BIGPOOL_BITS on, the pool consists of all the smooth discriminants up to
-    // Dmax with a cheap class field tower; below, only those with a small odd part.
-    let bigpool = bits >= BIGPOOL_BITS;
-    let dmax = if bigpool {
-        1u64 << cst::dmax_bits(bits)
-    } else {
-        (pmax * pmax).min(1u64 << cst::dmax_bits(bits))
-    }
-    .max(40_000);
-    let costmax = if bigpool {
-        if attempt == 0 {
-            cst::DISC_COST_MAX
-        } else {
-            cst::DISC_COST_MAX * (3 << attempt) as f64
-        }
-    } else {
-        0.0
-    };
-    let mut pool = Pool::new(
-        pmax,
-        dmax,
-        (POOL_HMAX << attempt).min(4000),
-        (POOL_OMAX << attempt).min(256),
-        costmax,
-        cache_dir,
-    );
-    // The first two pools give up on a number that has only dear candidates:
-    // a larger pool probably has cheaper ones.  From the third on, a dear
-    // candidate is taken rather than starting over again and again.
-    pool.set_take_dear(attempt >= 2);
-    (pool, tdivexp)
+    let tdivexp = params.tdivexp.unwrap_or(cst::tune(bits).2);
+    (Pool::new(bits, attempt, params, cache_dir), tdivexp)
 }
 
 /// The options of a proof.
@@ -141,9 +107,6 @@ impl ProveOptions {
     }
 }
 
-/// The largest prime set the pools are enlarged to.
-const PMAX_MAX: u64 = 100_000;
-
 /// A progress file that cannot be used: `message` says why.
 fn progress_error(path: &Path, message: impl std::fmt::Display) -> ProveError {
     ProveError::Progress(format!("{}: {message}", path.display()))
@@ -191,13 +154,10 @@ fn seed_of(journal: Option<&Journal>, resumed: Option<&Progress>, options: &Prov
     }
 }
 
-/// The first try for the pool of a proof gone on with: the one its journal
-/// is in.
-fn first_attempt(options: &ProveOptions, resumed: Option<&Progress>, tuned: u64) -> (u32, u64) {
-    match resumed {
-        Some(progress) => (progress.attempt, (options.params.pmax.unwrap_or(tuned)) << progress.attempt),
-        None => (0, options.params.pmax.unwrap_or(tuned)),
-    }
+/// The size of the pool a proof starts from: the one its journal is in,
+/// when the proof is gone on with.
+fn first_attempt(resumed: Option<&Progress>) -> u32 {
+    resumed.map_or(0, |progress| progress.attempt)
 }
 
 /// Proves that n is prime.
@@ -206,11 +166,15 @@ fn first_attempt(options: &ProveOptions, resumed: Option<&Progress>, tuned: u64)
 /// test and never returns a certificate.  Below 2^64 the certificate is
 /// empty.  The proof runs in two phases ([`crate::Descent`], then the
 /// realisation of all the steps in parallel) and the certificate is verified
-/// before it is returned.  With a progress file
-/// ([`ProveOptions::progress`]) the proof goes on with what an earlier run
-/// of the same number wrote there; if a write to the file fails, the proof
-/// is carried through and the journal given up on (the warning is in the
-/// report of a verbose proof).
+/// before it is returned.  The discriminant pool has sizes
+/// ([`scan::shape`]), made as the scans need them: a level of the descent
+/// that has no candidate in the size its scan sees goes back, and then has
+/// the scan see the next size and goes on; past the largest size no
+/// certificate is found ([`ProveError::GaveUp`]).  With a progress
+/// file ([`ProveOptions::progress`]) the proof goes on with what an earlier
+/// run of the same number wrote there; if a write to the file fails, the
+/// proof is carried through and the journal given up on (the warning is in
+/// the report of a verbose proof).
 pub fn prove(n: &UBig, options: &ProveOptions) -> Result<Certificate, ProveError> {
     // below 2^64 the test is deterministic and the certificate is empty
     if n.bit_len() <= 64 {
@@ -222,42 +186,37 @@ pub fn prove(n: &UBig, options: &ProveOptions) -> Result<Certificate, ProveError
     let (journal, mut resumed) = open_journal(n, options)?;
     let seed = seed_of(journal.as_ref(), resumed.as_ref(), options)?;
     let bits = n.bit_len();
-    let (tuned, _, _) = cst::tune(bits);
-    let (mut attempt, mut pmax) = first_attempt(options, resumed.as_ref(), tuned);
-    // when the pool is exhausted somewhere in the chain, a larger one
-    loop {
-        if pmax > PMAX_MAX {
-            return Err(ProveError::GaveUp);
-        }
-        let (pool, tdivexp) = pool_for(bits, attempt, &options.params, options.cache_dir.as_deref());
-        // the journal says which try it is in, unless the proof is gone on with it
-        if let (Some(journal), false) = (&journal, resumed.is_some()) {
-            journal.attempt(attempt, tdivexp, options.params.pmax, options.params.max_tries);
-        }
-        let run = Run { n, options, threads, seed, engine: engine.as_ref(), journal: journal.as_ref() };
-        if let Some(result) = attempt_proof(run, &pool, tdivexp, resumed.take()) {
-            if options.verbose {
-                let certificate = result.as_ref().map(|certificate| certificate.steps.len()).unwrap_or(0);
-                eprintln!("ecpp: {} bits, {certificate} steps, attempt {attempt}, {threads} threads: {:.2?}", bits, start.elapsed());
-                if let Some(failure) = journal.as_ref().and_then(Journal::failure) {
-                    eprintln!("ecpp: the progress file was given up on: {failure}");
-                }
-            }
-            return result;
-        }
-        if options.verbose {
-            eprintln!("ecpp: the pool of attempt {attempt} is exhausted");
-        }
-        pmax *= 2;
-        attempt += 1;
+    let attempt = first_attempt(resumed.as_ref());
+    // no pool of that size: the primes would pass their largest bound
+    if scan::shape(bits, attempt, options.params.pmax).is_none() {
+        return Err(ProveError::GaveUp);
     }
+    let tdivexp = options.params.tdivexp.unwrap_or(cst::tune(bits).2);
+    // the journal says which size the pool is in, unless the proof is gone
+    // with it; before anything else is done, so that a proof stopped at once
+    // goes on with that size
+    if let (Some(journal), false) = (&journal, resumed.is_some()) {
+        journal.attempt(attempt, tdivexp, options.params.pmax, options.params.max_tries);
+    }
+    let (pool, _) = pool_for(bits, attempt, &options.params, options.cache_dir.as_deref());
+    let run = Run { n, options, threads, seed, engine: engine.as_ref(), journal: journal.as_ref() };
+    let result = proof(run, &pool, tdivexp, resumed.take());
+    if options.verbose {
+        let certificate = result.as_ref().map(|certificate| certificate.steps.len()).unwrap_or(0);
+        eprintln!("ecpp: {} bits, {certificate} steps, attempt {}, {threads} threads: {:.2?}", bits, pool.attempt(), start.elapsed());
+        if let Some(failure) = journal.as_ref().and_then(Journal::failure) {
+            eprintln!("ecpp: the progress file was given up on: {failure}");
+        }
+    }
+    result
 }
 
 /// Phase 1 of the proof of n alone ([`prove`]): the descent, kept in the
 /// progress file of the options ([`ProveOptions::progress`]), which
 /// [`prove`] then goes on with.  Returns what the journal says when the
 /// descent is through; a descent that is through already is returned at
-/// once.  A number below 2^64 needs no proof: that is an error here.
+/// once.  A number below 2^64 needs no proof: that is an error here, as is
+/// a pool at its largest size in which no chain can be built.
 pub fn descend(n: &UBig, options: &ProveOptions) -> Result<Progress, ProveError> {
     let path = options.progress.as_deref().ok_or_else(|| ProveError::Progress("phase 1 alone needs a progress file".into()))?;
     if n.bit_len() <= 64 {
@@ -269,38 +228,31 @@ pub fn descend(n: &UBig, options: &ProveOptions) -> Result<Progress, ProveError>
     let (journal, resumed) = open_journal(n, options)?;
     let journal = journal.expect("a progress file");
     let bits = n.bit_len();
-    let (tuned, _, _) = cst::tune(bits);
-    let (mut attempt, mut pmax) = first_attempt(options, resumed.as_ref(), tuned);
-    // the try of the journal is not written again
-    let (mut carried, mut resumed) = (resumed.is_some(), resumed);
-    loop {
-        if pmax > PMAX_MAX {
-            return Err(ProveError::GaveUp);
-        }
-        let (pool, tdivexp) = pool_for(bits, attempt, &options.params, options.cache_dir.as_deref());
-        if !carried {
-            journal.attempt(attempt, tdivexp, options.params.pmax, options.params.max_tries);
-        }
-        carried = false;
-        match descend_with(n, options, threads, Some(&journal), &pool, tdivexp, resumed.take()) {
-            Err(error) => return Err(error),
-            Ok(None) => (),
-            Ok(Some(Through { descent, .. })) => {
-                let progress = Progress::load(path, n).map_err(|message| progress_error(path, message))?.expect("the journal of the descent");
-                if options.verbose {
-                    eprintln!("ecpp: {} bits, {} levels, attempt {attempt}, {threads} threads: {:.2?}", bits, descent.levels.len(), start.elapsed());
-                    if let Some(failure) = journal.failure() {
-                        eprintln!("ecpp: the progress file was given up on: {failure}");
-                    }
+    let attempt = first_attempt(resumed.as_ref());
+    if scan::shape(bits, attempt, options.params.pmax).is_none() {
+        return Err(ProveError::GaveUp);
+    }
+    let tdivexp = options.params.tdivexp.unwrap_or(cst::tune(bits).2);
+    // the size the journal is in is not written again; the line comes before
+    // anything else is done
+    if resumed.is_none() {
+        journal.attempt(attempt, tdivexp, options.params.pmax, options.params.max_tries);
+    }
+    let (pool, _) = pool_for(bits, attempt, &options.params, options.cache_dir.as_deref());
+    match descend_with(n, options, threads, Some(&journal), &pool, tdivexp, resumed) {
+        Err(error) => Err(error),
+        // the pool is at its largest size, and its first level has nothing left
+        Ok(None) => Err(ProveError::GaveUp),
+        Ok(Some(Through { descent, .. })) => {
+            let progress = Progress::load(path, n).map_err(|message| progress_error(path, message))?.expect("the journal of the descent");
+            if options.verbose {
+                eprintln!("ecpp: {} bits, {} levels, attempt {}, {threads} threads: {:.2?}", bits, descent.levels.len(), pool.attempt(), start.elapsed());
+                if let Some(failure) = journal.failure() {
+                    eprintln!("ecpp: the progress file was given up on: {failure}");
                 }
-                return Ok(progress);
             }
+            Ok(progress)
         }
-        if options.verbose {
-            eprintln!("ecpp: the pool of attempt {attempt} is exhausted");
-        }
-        pmax *= 2;
-        attempt += 1;
     }
 }
 
@@ -341,9 +293,9 @@ struct Through<'a, 'j> {
     done: HashMap<usize, Step>,
 }
 
-/// The descent of a try, through `pool`: from what the journal of an earlier
-/// run says when there is one (`resumed`).  `Ok(None)` when the pool is
-/// exhausted.
+/// The descent through `pool`: from what the journal of an earlier run
+/// says when there is one (`resumed`).  `Ok(None)` when the pool is
+/// exhausted, at its largest size.
 fn descend_with<'a>(
     n: &UBig,
     options: &'a ProveOptions,
@@ -355,15 +307,18 @@ fn descend_with<'a>(
 ) -> Result<Option<Through<'a, 'a>>, ProveError> {
     let mut descent = Descent::new(n, pool, tdivexp, threads, options.params.max_tries);
     descent.journal(journal);
+    descent.verbose(options.verbose);
     let (mut complete, mut done) = (false, HashMap::new());
     if let Some(progress) = resumed {
         descent.resume(&progress.levels).map_err(|message| progress_error(options.progress.as_deref().expect("the journal of a resumed descent"), message))?;
         done = progress.steps;
-        complete = progress.complete || (progress.open && descent.open_below());
+        // a journal that has no level yet: the descent starts from the first one
+        complete = progress.complete || (!progress.levels.is_empty() && progress.open && descent.open_below());
     }
     // Phase 1: the chain from the last level on.  A level without a
-    // candidate left is popped, and the level above tries its next one; the
-    // first level popped, the pool is exhausted.
+    // candidate left has the pool enlarged while it can be; then it is
+    // popped, and the level above tries its next one; the first level
+    // popped, the pool is exhausted.
     while !complete {
         match descent.continue_from_last() {
             Ok(()) => complete = true,
@@ -374,21 +329,21 @@ fn descend_with<'a>(
     Ok(Some(Through { descent, complete, done }))
 }
 
-/// One proof through `pool`: `None` when the pool is exhausted somewhere in
-/// the chain.
-fn attempt_proof(run: Run<'_>, pool: &Pool, tdivexp: u32, resumed: Option<Progress>) -> Option<Result<Certificate, ProveError>> {
+/// The proof through `pool`.
+fn proof(run: Run<'_>, pool: &Pool, tdivexp: u32, resumed: Option<Progress>) -> Result<Certificate, ProveError> {
     let Run { n, options, threads, seed, engine, journal } = run;
     let start = Instant::now();
     let Through { mut descent, mut complete, mut done } = match descend_with(n, options, threads, journal, pool, tdivexp, resumed) {
         Ok(Some(found)) => found,
-        Ok(None) => return None,
-        Err(error) => return Some(Err(error)),
+        // the pool is at its largest size, and its first level has nothing left
+        Ok(None) => return Err(ProveError::GaveUp),
+        Err(error) => return Err(error),
     };
     loop {
         if !complete {
             match descent.continue_from_last() {
                 Ok(()) => (),
-                Err(GaveUp) if descent.levels.is_empty() => return None,
+                Err(GaveUp) if descent.levels.is_empty() => return Err(ProveError::GaveUp),
                 Err(GaveUp) => continue,
             }
         }
@@ -405,7 +360,7 @@ fn attempt_proof(run: Run<'_>, pool: &Pool, tdivexp: u32, resumed: Option<Progre
                 Some(result) => result,
                 None => Ok(Realised {
                     step: done.remove(&level).expect("a step of the journal"),
-                    discriminant: pool.discs[descent.levels[level].candidate.as_ref().expect("a settled level").disc].d,
+                    discriminant: pool.data().discs[descent.levels[level].candidate.as_ref().expect("a settled level").disc].d,
                     time: std::time::Duration::ZERO,
                 }),
             })
@@ -417,11 +372,10 @@ fn attempt_proof(run: Run<'_>, pool: &Pool, tdivexp: u32, resumed: Option<Progre
         let Some(level) = results.iter().position(Result::is_err) else {
             let steps = results.into_iter().map(|result| result.expect("realised").step).collect();
             let discriminants =
-                descent.levels.iter().map(|level| pool.discs[level.candidate.as_ref().expect("a settled level").disc].d).collect();
+                descent.levels.iter().map(|level| pool.data().discs[level.candidate.as_ref().expect("a settled level").disc].d).collect();
             let certificate = Certificate { n: n.clone(), steps, discriminants };
             // never return a certificate that does not verify
-            let verified = verify_with_threads(n, &certificate, threads).map(|()| certificate).map_err(ProveError::VerificationFailed);
-            return Some(verified);
+            return verify_with_threads(n, &certificate, threads).map(|()| certificate).map_err(ProveError::VerificationFailed);
         };
         let error = match &results[level] {
             Err(error) => error,
@@ -433,7 +387,7 @@ fn attempt_proof(run: Run<'_>, pool: &Pool, tdivexp: u32, resumed: Option<Progre
             // the number of the level is composite, so the q of the level above is not prime
             RealiseError::Composite(factor) => {
                 if level == 0 {
-                    return Some(Err(ProveError::Composite(factor.clone())));
+                    return Err(ProveError::Composite(factor.clone()));
                 }
                 descent.retry_above(level);
                 done.retain(|&below, _| below < level);
@@ -443,7 +397,7 @@ fn attempt_proof(run: Run<'_>, pool: &Pool, tdivexp: u32, resumed: Option<Progre
                 descent.retry_at(level);
                 done.retain(|&below, _| below <= level);
             }
-            RealiseError::Engine(error) => return Some(Err(ProveError::Engine(error.clone()))),
+            RealiseError::Engine(error) => return Err(ProveError::Engine(error.clone())),
         }
     }
 }
@@ -454,7 +408,7 @@ fn report(pool: &Pool, descent: &Descent<'_, '_>, results: &[Result<crate::reali
     for (level, result) in results.iter().enumerate() {
         let current = &descent.levels[level];
         let candidate = current.candidate.as_ref().expect("a settled level");
-        let disc = &descent.pool.discs[candidate.disc];
+        let disc = &pool.data().discs[candidate.disc];
         match result {
             Ok(realised) => eprintln!(
                 "ecpp: step {}: {} bits -> {} bits, D = {} (h = {}), tower {:?}: {:.2?}",
@@ -602,6 +556,16 @@ mod tests {
         let whole_lines = lines[..cut].iter().map(|line| format!("{line}\n")).collect::<String>();
         std::fs::write(&path, format!("{whole_lines}{}", &lines[cut][..lines[cut].len() / 2])).unwrap();
         assert_eq!(Progress::load(&path, &n).unwrap(), Some(Progress::read(&whole_lines, &n).unwrap()));
+        // Gone on with before any level was settled: with the head of the
+        // journal alone, or with what it says of the pool too.  The descent
+        // starts from the first level; the proof is a proof all the same.
+        let sized = lines.iter().position(|line| line.starts_with("attempt ")).expect("the size of the pool");
+        for kept in [sized, sized + 1] {
+            std::fs::write(&path, lines[..kept].iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+            let certificate = prove(&n, &with).unwrap();
+            crate::verify::verify(&n, &certificate).unwrap();
+            assert_eq!(Progress::load(&path, &n).unwrap().unwrap().levels.len(), certificate.steps.len());
+        }
         // Not used: the journal of another number, another tuning, another
         // seed than the file's (the first proof writes it), or a damaged
         // line.
@@ -658,7 +622,68 @@ mod tests {
         let n: UBig = "88363814595325262951445720094930589777897145434462564937225488250994905022645222622725601396515582699063218221298025377608393118898106025205715037109591592612870685613877007100075133857203704904169022111933792777110350644611870624711587786863084348383335529279048305428172521478762017194976755312496362372974683031007992968097665280297619129559210622475419066399613556576823984180069109344036197352261142667486746457452339168941999567662039924945596078213579199882014901965117705901630993160274997938406439568014705038962747091037015881295787311820800467719372094876330311922693956283303".parse().unwrap();
         assert_eq!(n.bit_len(), 1950);
         assert_eq!(crate::scan::mod_small(&n, 8), 7);
-        check(&n, &options(4));
+        // the pool is enlarged where the first level is stuck, twice: the one
+        // cofactor of the second size is dear and waits for the third; no
+        // level is given up on the way, and the descent does not start over
+        let dir = std::env::temp_dir().join(format!("dashu-ecpp-regression-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("progress");
+        let with = ProveOptions { progress: Some(path.clone()), ..options(4) };
+        let steps = check(&n, &with);
+        let journal = std::fs::read_to_string(&path).unwrap();
+        let sizes: Vec<String> = journal.lines().filter_map(|line| line.strip_prefix("attempt ")).map(|rest| rest.split(' ').next().unwrap().to_string()).collect();
+        assert_eq!(sizes, ["0", "1", "2"]);
+        let progress = Progress::load(&path, &n).unwrap().unwrap();
+        assert!(progress.complete && progress.attempt == 2 && progress.levels.len() == steps);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_proof_is_gone_on_with_in_a_larger_pool() {
+        // A pool of one odd prime for a 300-bit prime: the first level is
+        // stuck and the pool grows there, before the first candidate is
+        // taken.  A proof stopped right after that is gone on with from the
+        // first level, with the pool of that size.
+        let mut rng = Rng::from_seed(17);
+        let params = Params { pmax: Some(3), ..Default::default() };
+        let dir = std::env::temp_dir().join(format!("dashu-ecpp-progress-larger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("progress");
+        let with = ProveOptions { progress: Some(path.clone()), params: params.clone(), ..options(2) };
+        // a number for which it is the first level that is stuck (the first
+        // few are not all like that)
+        let mut tried = 0;
+        let (n, descent, text) = loop {
+            tried += 1;
+            assert!(tried < 50, "no number whose first level is stuck");
+            let n = crate::scan::tests::random_prime(&mut rng, 300);
+            // the journal is of one number: a new file for the next
+            let _ = std::fs::remove_file(&path);
+            let descent = descend(&n, &with).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.iter().position(|line| line.starts_with("attempt 1 ")).is_some_and(|grown| lines[..grown].iter().all(|line| !line.starts_with("down "))) {
+                break (n, descent, text);
+            }
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        // stopped right after the pool grew
+        let grown = lines.iter().position(|line| line.starts_with("attempt 1 ")).unwrap();
+        std::fs::write(&path, lines[..=grown].iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+        let stopped = Progress::load(&path, &n).unwrap().unwrap();
+        assert!(stopped.levels.is_empty() && stopped.attempt == 1 && stopped.open && !stopped.complete);
+        let gone = prove(&n, &with).unwrap();
+        crate::verify::verify(&n, &gone).unwrap();
+        assert_eq!(Progress::load(&path, &n).unwrap().unwrap().attempt, descent.attempt);
+        // the descent alone, then its realisation: the certificate of the descent that was through
+        assert!(descent.complete && descent.attempt >= 1);
+        let end = lines.iter().position(|line| line.starts_with("end ")).expect("through");
+        std::fs::write(&path, lines[..=end].iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+        assert_eq!(prove(&n, &with).unwrap().steps.len(), descent.levels.len());
+        assert_eq!(prove(&n, &with).unwrap(), gone, "{lines:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
