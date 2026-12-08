@@ -1,9 +1,10 @@
 [package]
 name = "dashu-ecpp"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.85"
-license = "GPL-3.0-or-later"
+license.workspace = true
+repository.workspace = true
 description = "Elliptic curve primality proving (ECPP) with certificates in Primo's format, on dashu-int"
 keywords = ["primality", "ecpp", "elliptic-curve", "arbitrary-precision", "dashu"]
 categories = ["mathematics", "cryptography"]
@@ -15,9 +16,8 @@ default = []
 gpu = ["dep:dashu-monty-cuda"]
 
 [dependencies]
-# 0.6.3: Montgomery::sqrt, the inherent is_zero, ModularSymbols; dashu-poly's is_zero relies on it
-dashu-int = "0.6.3"
-dashu-base = "0.6"
+dashu-int.workspace = true
+dashu-base.workspace = true
 # Ball's midpoint is Repr<2>: building balls and taking midpoints needs these types
 dashu-float = "0.6"
 dashu-ball = "0.1"
@@ -27,7 +27,4 @@ dashu-ntheory = "0.1"
 num-modular = "0.6"
 # the Xoshiro256PlusPlus generator and a system entropy source, nothing else
 rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
-dashu-monty-cuda = { path = "../dashu-monty-cuda", optional = true }
-
-[profile.release]
-debug = false
+dashu-monty-cuda = { workspace = true, optional = true }

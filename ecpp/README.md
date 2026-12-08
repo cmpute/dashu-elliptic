@@ -201,5 +201,5 @@ milestone, the measurements and the open points.
 
 ## License
 
-GPL-3.0-or-later; see [COPYING](COPYING) and [NOTICE](NOTICE) for the
+GPL-3.0-or-later; see [COPYING](../COPYING) and [NOTICE](NOTICE) for the
 origin of the parts translated from FLINT and from CM.

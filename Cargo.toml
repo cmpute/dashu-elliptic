@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["ecpp", "monty-cuda"]
+default-members = ["ecpp"]
+
+[workspace.package]
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/cmpute/dashu-elliptic"
+
+[workspace.dependencies]
+# 0.6.3: Montgomery::sqrt, the inherent is_zero, ModularSymbols; dashu-poly's is_zero relies on it
+dashu-int = "0.6.3"
+dashu-base = "0.6"
+dashu-monty-cuda = { path = "monty-cuda" }
+
+[profile.release]
+debug = false
