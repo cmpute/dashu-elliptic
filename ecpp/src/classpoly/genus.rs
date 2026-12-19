@@ -29,11 +29,14 @@ use std::f64::consts::{LOG2_E, PI};
 use dashu_ball::{Ball, CBall};
 use dashu_int::IBig;
 use dashu_int::monty::{Montgomery, MontgomeryRepr};
+use num_modular::ModularSymbols as _;
 
 
 use super::numeric::{self as num};
 use super::store::{Decoder, Encoder};
-use crate::qfb::reduced_forms;
+use dashu_quadratic::{QuadraticForm, reduced_forms};
+
+use super::tower::parts;
 
 /// The genus data of a discriminant: the part of the factor of H_D over the
 /// genus field that depends on D only.
@@ -70,7 +73,7 @@ fn kronecker(p: i64, x: i64) -> i8 {
             // (8 / x) = (2 / x)^2, (-8 / x) = (-2 / x) = 1 for x = 1, 3 (mod 8)
             8 => 1,
             -8 => if x % 8 == 1 || x % 8 == 3 { 1 } else { -1 },
-            _ => crate::nt::jacobi_i64(p, &crate::UBig::from(x.unsigned_abs())),
+            _ => crate::IBig::from(p).kronecker(&crate::UBig::from(x.unsigned_abs())),
         }
 }
 
@@ -103,7 +106,7 @@ impl Genus {
             return None;
         }
         let forms = reduced_forms(d);
-        let genera: Vec<usize> = forms.iter().map(|form| genus(form.a, form.c, pstar)).collect();
+        let genera: Vec<usize> = forms.iter().map(|form| { let (a, _, c) = parts(form); genus(a, c, pstar) }).collect();
         // the genera in the order of the forms: the principal form comes first
         let mut code_of = Vec::new();
         let mut index_of = vec![usize::MAX; 1 << g];
@@ -120,7 +123,7 @@ impl Genus {
         let class_of: Vec<usize> = genera.iter().map(|&code| index_of[code]).collect();
         // the precision follows the height of the largest of the factors
         let lgmax = (0..ngenus)
-            .map(|gamma| forms.iter().zip(&class_of).filter(|&(_, c)| *c == gamma).map(|(form, _)| 1.0 / form.a as f64).sum::<f64>())
+            .map(|gamma| forms.iter().zip(&class_of).filter(|&(_, c)| *c == gamma).map(|(form, _)| 1.0 / parts(form).0 as f64).sum::<f64>())
             .fold(0.0, f64::max);
         let bound = PI * (d.unsigned_abs() as f64).sqrt() * lgmax * LOG2_E;
         let mut prec = (bound * 1.01) as usize + 40 + 2 * g;
@@ -219,7 +222,7 @@ impl Genus {
 
 /// The genus data at the precision `prec`: the factors F_gamma as products
 /// of real linear and quadratic factors, and the kappa_S rounded.
-fn build(d: i64, forms: &[crate::qfb::Form], class_of: &[usize], code_of: &[usize], ngenus: usize, pstar: &[i64], prec: usize) -> Option<Genus> {
+fn build(d: i64, forms: &[QuadraticForm], class_of: &[usize], code_of: &[usize], ngenus: usize, pstar: &[i64], prec: usize) -> Option<Genus> {
     let g = pstar.len();
     let mut factors: Vec<Vec<Vec<Ball>>> = vec![Vec::new(); ngenus];
     super::hilbert::real_factors(d, forms, prec, |i, factor| factors[class_of[i]].push(factor));
@@ -277,7 +280,6 @@ mod tests {
     use super::*;
     use dashu_poly::PolyInCtx;
 
-    use crate::rng::Rng;
     use crate::testutil::{evaluate, pstar, splitting_prime};
 
     /// F divides H_D modulo a prime that splits completely in the Hilbert
@@ -296,9 +298,9 @@ mod tests {
         let remainder = hilbert.rem(&factor).expect("a monic divisor");
         assert!(remainder.coeffs().iter().all(Montgomery::is_zero), "D = {d}");
         assert_eq!(factor.degree(), Some(genus.degree()));
-        let mut rng = Rng::from_seed(1);
         for _ in 0..3 {
-            let root = crate::poly::roots::poly_root(&ring, factor.coeffs(), &mut rng).unwrap();
+            let fp = crate::poly::roots::fp_ring(&ring).unwrap();
+            let root = crate::poly::roots::root_of(&fp, factor.coeffs()).unwrap();
             assert!(evaluate(&ring, hilbert.coeffs(), &ring.reduce(root)).is_zero(), "D = {d}");
         }
     }

@@ -20,8 +20,7 @@ dependencies = [
 [[package]]
 name = "dashu-ball"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "754e78f4d828e2737e324e24f4123aff3c056353ff93e4f9001db78a879b81f5"
+source = "git+https://github.com/cmpute/dashu-extras?rev=645f50ffe77be95c0c0b65b4583667dc044467ce#645f50ffe77be95c0c0b65b4583667dc044467ce"
 dependencies = [
  "dashu-base",
  "dashu-float",
@@ -33,8 +32,7 @@ dependencies = [
 [[package]]
 name = "dashu-base"
 version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b6683aa09e806b01f80e106d54304e6e2cfa8d435761765ee6bedbf4f1c0d38"
+source = "git+https://github.com/cmpute/dashu?rev=37d170822525557c978b65628e08fbc7d63c9c63#37d170822525557c978b65628e08fbc7d63c9c63"
 dependencies = [
  "num-modular",
 ]
@@ -61,6 +59,7 @@ dependencies = [
  "dashu-monty-cuda",
  "dashu-ntheory",
  "dashu-poly",
+ "dashu-quadratic",
  "num-modular",
  "rand",
 ]
@@ -80,9 +79,8 @@ dependencies = [
 
 [[package]]
 name = "dashu-int"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f109e2392e342d227cb95ff9120ccaef8ce8d93c8f98587fa22dd3a9b7c770a4"
+version = "0.6.4"
+source = "git+https://github.com/cmpute/dashu?rev=37d170822525557c978b65628e08fbc7d63c9c63#37d170822525557c978b65628e08fbc7d63c9c63"
 dependencies = [
  "cfg-if",
  "dashu-base",
@@ -114,13 +112,14 @@ dependencies = [
  "cudarc",
  "dashu-base",
  "dashu-int",
+ "dashu-ntheory",
+ "dashu-quadratic",
 ]
 
 [[package]]
 name = "dashu-ntheory"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8c2e7c965ab93167fa73e7720b5bddbdf4c7af224685b903fa0873186f23466"
+source = "git+https://github.com/cmpute/dashu-extras?rev=645f50ffe77be95c0c0b65b4583667dc044467ce#645f50ffe77be95c0c0b65b4583667dc044467ce"
 dependencies = [
  "dashu-base",
  "dashu-int",
@@ -131,8 +130,7 @@ dependencies = [
 [[package]]
 name = "dashu-poly"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb81aa79d0b7d56758f95506ff7b801cf06246533e0dde860a4df2929349682a"
+source = "git+https://github.com/cmpute/dashu-extras?rev=645f50ffe77be95c0c0b65b4583667dc044467ce#645f50ffe77be95c0c0b65b4583667dc044467ce"
 dependencies = [
  "dashu-ball",
  "dashu-base",
@@ -140,6 +138,18 @@ dependencies = [
  "dashu-float",
  "dashu-int",
  "dashu-macros",
+ "dashu-ntheory",
+ "dashu-ratio",
+ "smallvec",
+]
+
+[[package]]
+name = "dashu-quadratic"
+version = "0.1.0"
+source = "git+https://github.com/cmpute/dashu-extras?rev=645f50ffe77be95c0c0b65b4583667dc044467ce#645f50ffe77be95c0c0b65b4583667dc044467ce"
+dependencies = [
+ "dashu-base",
+ "dashu-int",
  "dashu-ntheory",
  "dashu-ratio",
  "smallvec",

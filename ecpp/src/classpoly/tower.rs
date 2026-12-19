@@ -35,13 +35,14 @@ use std::f64::consts::{LOG2_E, PI};
 use dashu_ball::{Ball, CBall, Radius};
 use dashu_int::monty::MontgomeryRepr;
 use dashu_int::{IBig, UBig};
+use dashu_poly::fp::FpMontyRing;
 
 use super::kummer::{self, Kummer, KPoly, Site};
 use super::numeric::{self as num};
 use super::store::{Decoder, Encoder};
 use super::weber;
 use crate::poly::{self, roots::RootError};
-use crate::qfb::{composition_series, reduced_forms, Form};
+use dashu_quadratic::{QuadraticForm, reduced_forms};
 use crate::rng::Rng;
 
 /// The class field tower of a discriminant: the data that depends on D only.
@@ -88,8 +89,109 @@ pub(super) fn height(d: i64, lgh: f64) -> f64 {
 }
 
 /// The sum of 1/a over the reduced forms.
-pub(super) fn lgh(forms: &[Form]) -> f64 {
-    forms.iter().map(|form| 1.0 / form.a as f64).sum()
+pub(super) fn lgh(forms: &[QuadraticForm]) -> f64 {
+    forms.iter().map(|form| 1.0 / parts(form).0 as f64).sum()
+}
+
+/// The coefficients `(a, b, c)` of a reduced form: below `sqrt(|D| / 3)` for
+/// every discriminant that fits an `i64`, far inside the range.
+pub(crate) fn parts(form: &QuadraticForm) -> (i64, i64, i64) {
+    let (a, b, c) = form.to_parts();
+    (
+        i64::try_from(a).expect("a reduced coefficient"),
+        i64::try_from(b).expect("a reduced coefficient"),
+        i64::try_from(c).expect("a reduced coefficient"),
+    )
+}
+
+/// The composition series of the class group of the reduced `forms` of one
+/// fundamental discriminant, in the order the class field tower needs.
+///
+/// Returns the classes in the order `perm` (consecutive blocks of size |S_i|
+/// are cosets of the subgroups 1 = S_0 < S_1 < ... < S_L = Cl of prime index)
+/// and the relative degrees `degs` from the bottom of the tower up (so the
+/// product is h).  FLINT's `_classgroup_series`.
+pub(crate) fn composition_series(forms: &[QuadraticForm]) -> Option<(Vec<usize>, Vec<usize>)> {
+    let h = forms.len();
+    // the principal form
+    let identity = (0..h).find(|&i| forms[i].is_principal())?;
+    let mut perm = Vec::with_capacity(h);
+    perm.push(identity);
+    let mut in_subgroup = vec![false; h];
+    in_subgroup[identity] = true;
+    // degs from the top (S_1 first)
+    let mut degs = Vec::new();
+    // the (a, b) of the forms, which identify them: a reduced form is the
+    // only one of its (a, b) at a discriminant
+    let keys: Vec<(i64, i64)> = forms.iter().map(|form| { let (a, b, _) = parts(form); (a, b) }).collect();
+    let index_of = |form: &QuadraticForm| -> Option<usize> {
+        let (a, b, _) = parts(form);
+        keys.binary_search(&(a, b)).ok()
+    };
+    while perm.len() < h {
+        // An element x outside the current subgroup S, of prime order p
+        // modulo S, among the first few candidates: p the largest prime
+        // factor of the order of x modulo S, so that the large primes are
+        // the top levels of the tower and 2 and 3 the bottom.
+        let mut best: Option<(usize, usize, usize)> = None; // (p, index, order)
+        let mut candidates = 0;
+        for cand in 0..h {
+            if in_subgroup[cand] {
+                continue;
+            }
+            candidates += 1;
+            if candidates > 16 {
+                break;
+            }
+            let x = &forms[cand];
+            let mut t = x.clone();
+            let mut order = 1;
+            // t = x^order; order >= 2 since x is outside the subgroup
+            loop {
+                t = t.compose(x);
+                order += 1;
+                let i = index_of(&t)?;
+                if in_subgroup[i] {
+                    break;
+                }
+                if order > h {
+                    return None;
+                }
+            }
+            let mut rest = order;
+            let mut p = 1;
+            for q in 2..=order {
+                if rest % q == 0 {
+                    p = q;
+                    while rest % q == 0 {
+                        rest /= q;
+                    }
+                }
+            }
+            if best.is_none_or(|(bp, _, _)| p > bp) {
+                best = Some((p, cand, order));
+            }
+        }
+        let (p, idx, order) = best?;
+        // x^(order / p) has the order p modulo the subgroup
+        let x = if order != p { forms[idx].powi(order / p) } else { forms[idx].clone() };
+        let size = perm.len();
+        for k in 1..p {
+            for i in 0..size {
+                let t = x.compose(&forms[perm[(k - 1) * size + i]]);
+                let pos = index_of(&t)?;
+                if in_subgroup[pos] {
+                    return None;
+                }
+                perm.push(pos);
+                in_subgroup[pos] = true;
+            }
+        }
+        degs.push(p);
+    }
+    degs.reverse();
+    debug_assert_eq!(degs.iter().product::<usize>(), h);
+    Some((perm, degs))
 }
 
 /// The precision for the tower of the fundamental discriminant `d` of class
@@ -167,7 +269,7 @@ impl Tower {
             // j itself: the polynomial of a single class
             return Some(Tower { d, weber: false, with_kummer: false, bottom: super::hilbert::hilbert(d, &forms)?, levels: Vec::new() });
         }
-        let (perm, degs) = composition_series(&forms, d)?;
+        let (perm, degs) = composition_series(&forms)?;
         // the Kummer data only where the numerics are cheap: with the Weber
         // invariant, or for a small class number; and only at the degrees 5 to 13
         let h = forms.len();
@@ -182,7 +284,7 @@ impl Tower {
     /// [`Tower::with_invariant`] at `prec` bits first: a coefficient that is
     /// not identified, and the Kummer data whose numerators are taller than
     /// `prec`, are tried again at a higher precision.
-    fn built(d: i64, forms: &[Form], perm: &[usize], degs: &[usize], weber: bool, kummer: bool, mut prec: usize) -> Option<Tower> {
+    fn built(d: i64, forms: &[QuadraticForm], perm: &[usize], degs: &[usize], weber: bool, kummer: bool, mut prec: usize) -> Option<Tower> {
         let mut retries = 0;
         let mut kummer_retries = 0;
         loop {
@@ -271,13 +373,14 @@ impl Tower {
     /// [`Tower::descend`] instead, to know what the Kummer data did.)
     #[cfg(test)]
     pub(crate) fn root(&self, ring: &MontgomeryRepr, rng: &mut Rng) -> Result<UBig, RootError> {
-        self.descend(ring, rng, &mut Descents::default())
+        self.descend(&poly::roots::fp_ring(ring).ok_or(RootError::NotInvertible)?, rng, &mut Descents::default())
     }
 
     /// [`Tower::root`], telling how the levels were descended.
-    pub(crate) fn descend(&self, ring: &MontgomeryRepr, rng: &mut Rng, descents: &mut Descents) -> Result<UBig, RootError> {
+    pub(crate) fn descend<'a>(&self, fp: &FpMontyRing<'a>, rng: &mut Rng, descents: &mut Descents) -> Result<UBig, RootError> {
+        let ring: &'a MontgomeryRepr = fp.ctx();
         let bottom = poly::monic_mod(ring, &self.bottom).map_err(|_| RootError::NotInvertible)?;
-        let mut r = poly::roots::poly_root(ring, &bottom, rng)?;
+        let mut r = poly::roots::root_of(fp, &bottom)?;
         // sqrt(D) mod n, which the Kummer data need: either sign goes with one
         // of the two conjugate data sets, both are tried.  A tower is asked
         // for a prime, so D is a square unless n is composite, in which case
@@ -298,7 +401,7 @@ impl Tower {
             r = match level.kummer.as_ref().zip(sqrt_d.as_ref()) {
                 // by the Kummer data when n = +-1 (mod p); else, or when they do not fit n, by the polynomial
                 Some((kummer, sqrt_d)) => {
-                    let site = Site { ring, n: &n, value, denominator, f };
+                    let site = Site { ring, n: n.clone(), value, denominator, f };
                     match kummer.descent(&site, &ring.reduce(sqrt_d.clone()), rng) {
                         Some((root, in_f2)) => {
                             if in_f2 {
@@ -308,10 +411,10 @@ impl Tower {
                             }
                             root
                         }
-                        None => poly::roots::poly_root(ring, &site.f, rng)?,
+                        None => poly::roots::root_of(fp, &site.f)?,
                     }
                 }
-                None => poly::roots::poly_root(ring, &f, rng)?,
+                None => poly::roots::root_of(fp, &f)?,
             };
         }
         Ok(if self.weber { weber::to_j(ring, &ring.reduce(r), self.d) } else { r })
@@ -320,22 +423,27 @@ impl Tower {
 
 /// The values of the invariant at the classes, in class group order; the
 /// conjugate classes share one evaluation.
-fn values(d: i64, forms: &[Form], perm: &[usize], weber: bool, sqrt: &Ball, prec: usize) -> Vec<CBall> {
-    let one = |form: &Form| {
-        if weber { weber::value(form.a, form.b, d, prec) } else { num::j(&num::tau(form.a, form.b, sqrt, prec), prec) }
+fn values(d: i64, forms: &[QuadraticForm], perm: &[usize], weber: bool, sqrt: &Ball, prec: usize) -> Vec<CBall> {
+    let one = |form: &QuadraticForm| {
+        let (a, b, _) = parts(form);
+        if weber { weber::value(a, b, d, prec) } else { num::j(&num::tau(a, b, sqrt, prec), prec) }
     };
     let mut by_form: Vec<Option<CBall>> = vec![None; forms.len()];
     for &i in perm {
         if by_form[i].is_some() {
             continue;
         }
-        let form = forms[i];
-        let value = one(&form);
+        let form = &forms[i];
+        let (a, b, c) = parts(form);
+        let value = one(form);
         by_form[i] = Some(value.clone());
-        let ambiguous = form.b == 0 || form.a == form.c || form.a == form.b.abs();
+        let ambiguous = b == 0 || a == c || a == b.abs();
         if !ambiguous {
             // the conjugate class has the conjugate value
-            if let Ok(twin) = forms.binary_search_by(|other| (other.a, other.b).cmp(&(form.a, -form.b))) {
+            if let Ok(twin) = forms.binary_search_by(|other| {
+                let (other_a, other_b, _) = parts(other);
+                (other_a, other_b).cmp(&(a, -b))
+            }) {
                 by_form[twin] = Some(value.conj());
             }
         }
@@ -350,7 +458,7 @@ fn values(d: i64, forms: &[Form], perm: &[usize], weber: bool, sqrt: &Ball, prec
 /// when one of them could not be rounded to the order of K (the tower then
 /// has the polynomials only, and the numerics are tried again at a
 /// precision above that size, see [`Tower::built`]).
-fn build(d: i64, forms: &[Form], perm: &[usize], degs: &[usize], weber: bool, kummer: bool, prec: usize) -> Option<(Tower, Option<usize>)> {
+fn build(d: i64, forms: &[QuadraticForm], perm: &[usize], degs: &[usize], weber: bool, kummer: bool, prec: usize) -> Option<(Tower, Option<usize>)> {
     let mut kummer_failed = None;
 
     let h = forms.len();
@@ -458,7 +566,7 @@ mod tests {
             for seed in 0..3u64 {
                 let mut rng = Rng::from_seed(seed);
                 let mut descents = Descents::default();
-                let root = tower.descend(&ring, &mut rng, &mut descents).unwrap_or_else(|error| panic!("D = {d}: {error:?}"));
+                let root = tower.descend(&poly::roots::fp_ring(&ring).unwrap(), &mut rng, &mut descents).unwrap_or_else(|error| panic!("D = {d}: {error:?}"));
                 assert!(evaluate(&ring, &hilbert, &ring.reduce(root)).is_zero(), "D = {d}, seed {seed}");
             }
             let degrees: Vec<usize> = tower.levels.iter().map(|level| level.m).collect();
@@ -499,7 +607,7 @@ mod tests {
         for seed in 0..3u64 {
             let mut rng = Rng::from_seed(seed);
             let mut descents = Descents::default();
-            let root = tower.descend(&ring, &mut rng, &mut descents).unwrap_or_else(|error| panic!("D = {d}: {error:?}"));
+            let root = tower.descend(&poly::roots::fp_ring(&ring).unwrap(), &mut rng, &mut descents).unwrap_or_else(|error| panic!("D = {d}: {error:?}"));
             assert!(evaluate(&ring, &hilbert, &ring.reduce(root)).is_zero(), "D = {d}, seed {seed}: n = {} mod {}", class.1, class.0);
             let found = (descents.kummer, descents.kummer_f2);
             assert_eq!(
@@ -574,7 +682,7 @@ mod tests {
         // size, [`kummer_precision`], gives the same tower at once.
         let d = -1996332;
         let forms = reduced_forms(d);
-        let (perm, degs) = composition_series(&forms, d).unwrap();
+        let (perm, degs) = composition_series(&forms).unwrap();
         let plain = precision(d, forms.len(), lgh(&forms));
         let planned = kummer_precision(d, forms.len(), plain, true);
         assert!((planned as f64 / plain as f64 - 1.2).abs() < 0.01, "{planned} for {plain}");
@@ -604,11 +712,61 @@ mod tests {
         // the fundamental discriminants of tests/data/class-numbers.txt with 2 <= h <= 24; the balls are
         // slow in a debug build, which stops at h = 8
         let max = if cfg!(debug_assertions) { 8 } else { 24 };
-        for (d, h) in crate::qfb::tests::class_numbers() {
+        for (d, h) in class_numbers() {
             if !(2..=max).contains(&h) {
                 continue;
             }
             check(d, 2, 3);
+        }
+    }
+
+    /// The fundamental discriminants and class numbers of
+    /// tests/data/class-numbers.txt.
+    pub(crate) fn class_numbers() -> Vec<(i64, u32)> {
+        include_str!("../../tests/data/class-numbers.txt")
+            .lines()
+            .take_while(|line| !line.starts_with('#'))
+            .map(|line| line.split_once(' ').unwrap())
+            .map(|(d, h)| (d.parse().unwrap(), h.parse().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn the_forms_match_the_class_numbers() {
+        for (d, h) in class_numbers() {
+            assert_eq!(reduced_forms(d).len(), h as usize, "D = {d}");
+        }
+        assert_eq!(reduced_forms(-23).len(), 3);
+        // not fundamental: the primitive forms only
+        let forms = reduced_forms(-20);
+        assert_eq!(
+            forms,
+            vec![QuadraticForm::new(1, 0, 5), QuadraticForm::new(2, 2, 3)],
+        );
+    }
+
+    #[test]
+    fn the_composition_series_of_the_class_group() {
+        // D = -56: cyclic of order 4, two levels of degree 2
+        let forms = reduced_forms(-56);
+        assert_eq!(forms.len(), 4);
+        let (perm, degs) = composition_series(&forms).unwrap();
+        assert_eq!(degs, vec![2, 2]);
+        assert!(forms[perm[0]].is_principal());
+        // D = -47: cyclic of order 5
+        let forms = reduced_forms(-47);
+        assert_eq!(composition_series(&forms).unwrap().1, vec![5]);
+        // every fundamental discriminant below 10^4 in the test data
+        for (d, h) in class_numbers() {
+            if h == 1 {
+                continue;
+            }
+            let forms = reduced_forms(d);
+            let (perm, degs) = composition_series(&forms).unwrap_or_else(|| panic!("D = {d}"));
+            assert_eq!(degs.iter().product::<usize>(), h as usize, "D = {d}");
+            let mut sorted = perm.clone();
+            sorted.sort_unstable();
+            assert!(sorted.into_iter().eq(0..h as usize), "D = {d}");
         }
     }
 }

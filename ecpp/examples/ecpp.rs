@@ -170,7 +170,7 @@ fn main() {
             let mut number = n.clone();
             for (level, saved) in progress.levels.iter().enumerate() {
                 if let Some(choice) = &saved.choice {
-                    let classes = dashu_ecpp::qfb::reduced_forms(choice.d).len();
+                    let classes = dashu_quadratic::reduced_forms(choice.d).len();
                     eprintln!(
                         "ecpp: {}: {} bits -> {} bits, D = {} (h = {classes}), v {}",
                         level + 1,

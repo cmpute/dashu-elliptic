@@ -25,6 +25,7 @@ use std::cmp::Reverse;
 use dashu_base::{BitTest as _, Gcd};
 use dashu_int::monty::{Montgomery, MontgomeryRepr};
 use dashu_int::{IBig, UBig};
+use num_modular::ModularSymbols as _;
 
 use crate::cert::{Curve, Step};
 use crate::classpoly::ClassData;
@@ -32,7 +33,6 @@ use crate::disc::Disc;
 use crate::downrun::Descent;
 use crate::engine::{Engine, PointJob, PointOutcome, Twist};
 use crate::error::EngineError;
-use crate::nt;
 use crate::progress::Journal;
 use crate::rng::Rng;
 use crate::scan::Candidate;
@@ -113,7 +113,7 @@ fn generator(ring: &MontgomeryRepr, d: i64, rng: &mut Rng) -> IBig {
     let one = ring.reduce(1u8);
     loop {
         let g = rng.next_below(&n);
-        if nt::jacobi_ibig(g.as_ibig(), &n) != Some(-1) {
+        if g.as_ibig().checked_jacobi(&n) != Some(-1) {
             continue;
         }
         // g^((n-1)/3) = 1 for a cube; n = 1 (mod 3) since -3 is a square modulo n
@@ -157,7 +157,7 @@ fn abscissa(ring: &MontgomeryRepr, a: &IBig, b: &IBig, character: i8, rng: &mut 
     loop {
         let t = ring.reduce(rng.next_below(&n));
         let l = &(t.sqr() * &t) + &(a.clone() * &t) + &b;
-        match nt::jacobi_ibig(l.residue().as_ibig(), &n) {
+        match l.residue().as_ibig().checked_jacobi(&n) {
             Some(symbol) if symbol == character => return Ok(t.residue()),
             // l = 0, or the other character
             Some(1) | Some(-1) => {}

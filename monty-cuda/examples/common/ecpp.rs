@@ -57,7 +57,7 @@ impl Rng {
     pub fn prime(&mut self, bits: usize) -> UBig {
         loop {
             let n = self.odd(bits);
-            if host::is_probable_prime(&n) {
+            if dashu_ntheory::is_probable_prime(&n) {
                 return n;
             }
         }
@@ -76,136 +76,39 @@ impl Rng {
 // ---- the number theory of the step ----------------------------------------
 
 /// A square root of a mod the odd prime p, when a is a square there
-/// (Tonelli–Shanks).
+/// (dashu-int's Tonelli–Shanks, the smaller of the two roots).
 pub fn sqrt_mod(a: &UBig, p: &UBig) -> Option<UBig> {
-    let one = UBig::ONE;
-    if a.is_zero() {
-        return Some(a.clone());
-    }
-    let minus_one = p - &one;
-    if host::pow_mod(a, &(&minus_one >> 1), p) != one {
-        return None;
-    }
-    // p − 1 = q · 2^s
-    let (mut q, mut s) = (minus_one.clone(), 0usize);
-    while !q.bit(0) {
-        q >>= 1;
-        s += 1;
-    }
-    // a quadratic non-residue
-    let mut z = UBig::from(2u8);
-    while host::pow_mod(&z, &(&minus_one >> 1), p) != minus_one {
-        z += &one;
-    }
-    let (mut m, mut c) = (s, host::pow_mod(&z, &q, p));
-    let mut t = host::pow_mod(a, &q, p);
-    let half = &q + &one;
-    let mut r = host::pow_mod(a, &(half >> 1), p);
-    while t != one {
-        // the least i > 0 with t^(2^i) = 1
-        let (mut i, mut t2) = (0usize, t.clone());
-        while t2 != one {
-            t2 = &t2 * &t2 % p;
-            i += 1;
-        }
-        let mut b = c;
-        for _ in 0..m - i - 1 {
-            b = &b * &b % p;
-        }
-        m = i;
-        c = &b * &b % p;
-        t = &t * &c % p;
-        r = &r * &b % p;
-    }
-    Some(r)
+    let ring = dashu_int::monty::MontgomeryRepr::new(p.clone());
+    ring.reduce(a.clone()).sqrt().map(|root| root.residue())
 }
 
 /// The trace of a curve with complex multiplication by the order of
 /// discriminant −d over the field of p primes, when (−d/p) = 1: a t with
 /// t² − 4p = −d·B² for some B, so |t| ≤ 2√p.  The sign is not fixed here.
 ///
-/// Cornacchia's algorithm as a lattice reduction.  With r² = −d (mod p),
-/// the (x, y) with x ≡ r·y (mod p) make a lattice, and x² + dy² is a
-/// multiple of p on it.  A solution has its vector there: 4p = A² + dB²
-/// gives the norm 4p (and t = A), p = A² + dB² the norm p (and t = 2A).
-/// Gauss reduction leaves a pair b1, b2 for which every vector of norm at
-/// most 4p is b1, b2 or b1 ± b2.
+/// Cornacchia's equation t² + d·v² = 4p
+/// ([`cornacchia`](dashu_quadratic::cornacchia)), from a square root of the
+/// discriminant −d modulo p.
 pub fn cm_trace(d: &UBig, p: &UBig) -> Option<UBig> {
-    use dashu_int::IBig;
-    use dashu_int::Sign;
-    let r = sqrt_mod(&(p - d % p), p)?;
-    let d = IBig::from(d.clone());
-    let (mut b1, mut b2) = (
-        (IBig::from(p.clone()), IBig::from(0u8)),
-        (IBig::from(r), IBig::from(1u8)),
-    );
-    let norm = |v: &(IBig, IBig)| -> IBig { &v.0 * &v.0 + &d * &v.1 * &v.1 };
-    let dot = |a: &(IBig, IBig), b: &(IBig, IBig)| -> IBig { &a.0 * &b.0 + &d * &a.1 * &b.1 };
-    let two = IBig::from(2u8);
-    loop {
-        // b2 -= mu · b1, mu the integer nearest to <b1, b2> / |b1|²
-        let (len, d12) = (norm(&b1), dot(&b1, &b2));
-        let (mu, rem) = d12.div_rem(&len);
-        let far = &rem * &two;
-        let mu = if far >= len {
-            mu + 1
-        } else if -far >= len {
-            mu - 1
-        } else {
-            mu
-        };
-        b2 = (&b2.0 - &mu * &b1.0, &b2.1 - &mu * &b1.1);
-        if norm(&b2) < norm(&b1) {
-            std::mem::swap(&mut b1, &mut b2);
-        } else {
-            break;
-        }
-    }
-    let (p_i, four_p) = (IBig::from(p.clone()), IBig::from(p.clone()) * 4);
-    [
-        b1.clone(),
-        b2.clone(),
-        (&b1.0 + &b2.0, &b1.1 + &b2.1),
-        (&b1.0 - &b2.0, &b1.1 - &b2.1),
-    ]
-    .into_iter()
-    .find_map(|v| {
-        let t = if v.0.sign() == Sign::Negative {
-            -&v.0
-        } else {
-            v.0.clone()
-        };
-        match norm(&v) {
-            n if n == four_p => Some(UBig::try_from(t).expect("positive")),
-            n if n == p_i => Some(UBig::try_from(t * &two).expect("positive")),
-            _ => None,
-        }
-    })
+    let d = i64::try_from(d).ok()?;
+    let r = sqrt_mod(&(p - UBig::from(d.unsigned_abs()) % p), p)?;
+    dashu_quadratic::cornacchia(p, -d, &r).map(|(t, _)| t)
 }
 
 /// m divided by its powers of the primes below 10⁵: the cofactor and what
 /// was taken out.
 pub fn strip_small_primes(m: &UBig) -> (UBig, UBig) {
-    const LIMIT: u64 = 100_000;
-    let mut sieve = vec![true; LIMIT as usize];
     let mut q = m.clone();
     let mut s = UBig::ONE;
-    for p in 2..LIMIT {
-        if sieve[p as usize] {
-            let mut multiple = p * p;
-            while multiple < LIMIT {
-                sieve[multiple as usize] = false;
-                multiple += p;
+    for p in dashu_ntheory::primes_up_to(100_000) {
+        let p = UBig::from(p);
+        loop {
+            let (d, r) = (&q).div_rem(&p);
+            if !r.is_zero() {
+                break;
             }
-            let p = UBig::from(p);
-            loop {
-                let (d, r) = (&q).div_rem(&p);
-                if !r.is_zero() {
-                    break;
-                }
-                q = d;
-                s = &s * &p;
-            }
+            q = d;
+            s = &s * &p;
         }
     }
     (q, s)
@@ -325,7 +228,7 @@ pub fn candidates_of(n: &UBig, rng: &mut Rng) -> Vec<Candidate> {
                 n + &one + &big_a
             };
             let (q, s) = strip_small_primes(&order);
-            if q > bound && host::is_probable_prime(&q) {
+            if q > bound && dashu_ntheory::is_probable_prime(&q) {
                 out.push(Candidate {
                     d,
                     minus,
@@ -354,7 +257,7 @@ mod tests {
         let mut found = 0;
         for p in 3u64..20_000 {
             let p = UBig::from(p);
-            if !host::is_probable_prime(&p) {
+            if !dashu_ntheory::is_probable_prime(&p) {
                 continue;
             }
             for &(d, _) in &DISCRIMINANTS {

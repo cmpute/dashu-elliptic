@@ -181,8 +181,8 @@ src/
   point.rs     scalar multiplication in Jacobian coordinates, the order check
   classpoly/   H_D, the genus factors, the class field towers; numeric.rs is all the ball arithmetic
                kummer.rs the Kummer data and the descents through them; store.rs the disk cache
-  poly/        what dashu-poly lacks for the descent: evaluation, roots
-  qfb.rs       binary quadratic forms, the composition series of the class group
+  poly/        the bridge from the integer coefficients to the ring, and
+               the root finding through dashu-poly's certified rings
   disc.rs      the discriminant pool and the cost model
   scan.rs      one step of the descent: square roots, Cornacchia, batch trial division, tests
   downrun.rs   phase 1
@@ -190,7 +190,9 @@ src/
   progress.rs  the progress file
   engine/      the Engine trait and the CPU engine
   prove.rs     prove, is_prime and descend
-  nt/          sieves, product and remainder trees, Lucas sequences
+  nt/          the modular inverse (measured faster than the library
+               paths), Lucas sequences, and the parallel tree drivers of
+               the batch factoring (dashu-ntheory has the trees themselves)
 examples/
   ecpp.rs      the command line
   timing.rs    the timings above

@@ -8,8 +8,9 @@ the two-phase scheduling of Enge's CM library.  The parts taken from each are
 listed here with their origin and license.
 
 1. src/ecpp/ of FLINT 3 (the ecpp module: ecpp.h, prove.c, disc.c,
-   cornacchia.c, point.c, point_gr.c, roots.c, genus_poly.c, tower.c,
-   cert.c, verify.c, and their tests).
+   point.c, point_gr.c, genus_poly.c, tower.c, cert.c, verify.c, and their
+   tests; the translations of cornacchia.c and roots.c were retired in
+   favour of the dashu crates that grew their own).
    Copyright (C) 2026 Fredrik Johansson.  Developed using Claude Fable 5.1.
    From https://github.com/flintlib/flint, branch main, commit
    5b0b5bef3f04e624da914704a287c7279e526773 (2026-12-03); the module is not
@@ -39,8 +40,9 @@ listed here with their origin and license.
 2. CM 0.4.3 (Andreas Enge, Morain, et al.), https://www.multiprecision.org/cm/
    lib/ecpp.c: the two phases (the descent that fixes the parameters of
    every step, then the realisation of all of them, independent of each
-   other).  lib/classgroup.c: the composition and reduction of binary
-   quadratic forms.
+   other).  (The composition and reduction of binary quadratic forms was
+   taken from lib/classgroup.c originally; the dashu-quadratic crate carries
+   them now.)
    License: GNU General Public License, version 3 or later.
 
 3. ecpp-verifier (Hubert Kario, Stefan Dordevic),
@@ -60,5 +62,5 @@ listed here with their origin and license.
    No code.
 
 Dependencies (not included): dashu-int, dashu-base, dashu-float,
-dashu-ball, dashu-poly, dashu-ntheory (MIT OR Apache-2.0), num-modular
-(Apache-2.0), rand (MIT OR Apache-2.0).
+dashu-ball, dashu-poly, dashu-ntheory, dashu-quadratic (MIT OR Apache-2.0),
+num-modular (Apache-2.0), rand (MIT OR Apache-2.0).

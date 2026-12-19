@@ -48,6 +48,7 @@
 use dashu_base::{BitTest as _, DivRem as _, Gcd, SquareRoot as _, UnsignedAbs as _};
 use dashu_int::monty::MontgomeryRepr;
 use dashu_int::{IBig, UBig};
+use num_modular::ModularSymbols as _;
 
 use crate::cert::{Certificate, Curve, Step};
 use crate::error::VerifyError;
@@ -220,7 +221,7 @@ fn n_plus_1(index: usize, n: &UBig, s: &UBig, q: &UBig) -> Result<UBig, VerifyEr
     check(Gcd::gcd(&(q * UBig::from(small_p)), n).is_one(), "P.Q is not coprime to n")?;
     // (P^2 - 4Q / n) = -1
     let discriminant = IBig::from(small_p) * IBig::from(small_p) - IBig::from(4) * q.as_ibig();
-    check(crate::nt::jacobi_ibig(&discriminant, n) == Some(-1), "(P^2 - 4Q / n) is not -1")?;
+    check(discriminant.checked_jacobi(n) == Some(-1), "(P^2 - 4Q / n) is not -1")?;
 
     let ring = MontgomeryRepr::new(n.clone());
     let (p, qq) = (ring.reduce(small_p), ring.reduce(q.clone()));
@@ -237,7 +238,6 @@ mod tests {
     use crate::cert::PrimoInfo;
     use crate::testutil::{centred, data};
     use dashu_int::monty::MontgomeryRepr;
-    use num_modular::ModularSymbols as _;
 
     const IKE_768: &str = include_str!("../tests/data/primo-768bit-ike-format4.out");
     const SMALL_256: &str = include_str!("../tests/data/primo-4.2.1-256bit-format4.out");

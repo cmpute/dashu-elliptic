@@ -42,7 +42,7 @@ fn main() {
         let (mut largest, mut classes) = (0i64, 0usize);
         for d in &certificate.discriminants {
             largest = largest.max(d.unsigned_abs() as i64);
-            classes = classes.max(dashu_ecpp::qfb::reduced_forms(*d).len());
+            classes = classes.max(dashu_quadratic::reduced_forms(*d).len());
         }
         eprintln!(
             "{bits} bits (seed {seed}) on {} thread(s): proved in {proved:.2?}, verified in {verified:.2?}; {} steps, largest |D| {largest}, largest class number {classes}",

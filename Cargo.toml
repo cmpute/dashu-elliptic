@@ -9,10 +9,31 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/cmpute/dashu-elliptic"
 
 [workspace.dependencies]
-# 0.6.3: Montgomery::sqrt, the inherent is_zero, ModularSymbols; dashu-poly's is_zero relies on it
-dashu-int = "0.6.3"
+# 0.6.4: lucas_uv, ModularSymbols for IBig, the primitive-Rem word kernels;
+# the git pin below adds the unreleased SqrtPlan and PartialEuclid on top
+dashu-int = "0.6.4"
 dashu-base = "0.6"
+dashu-ntheory = "0.1"
+dashu-poly = "0.1"
+dashu-ball = "0.1"
+dashu-quadratic = "0.1"
 dashu-monty-cuda = { path = "monty-cuda" }
+
+# Until the next releases, the crates resolve against the upstream master
+# commits: dashu-int beyond 0.6.4 (the amortized SqrtPlan, PartialEuclid for
+# Cornacchia) and dashu-extras beyond 0.1.0 (the sieve, the product and
+# remainder trees, the batch inversion, next_prime, Cornacchia, the radical
+# root finding, dashu-quadratic itself).  Drop this section and raise the
+# versions in [workspace.dependencies] when they are published.
+#  - dashu 37d170822525557c978b65628e08fbc7d63c9c63 (master, 2026-12-18)
+#  - dashu-extras 645f50ffe77be95c0c0b65b4583667dc044467ce (master, 2026-12-19)
+[patch.crates-io]
+dashu-base = { git = "https://github.com/cmpute/dashu", rev = "37d170822525557c978b65628e08fbc7d63c9c63" }
+dashu-int = { git = "https://github.com/cmpute/dashu", rev = "37d170822525557c978b65628e08fbc7d63c9c63" }
+dashu-ntheory = { git = "https://github.com/cmpute/dashu-extras", rev = "645f50ffe77be95c0c0b65b4583667dc044467ce" }
+dashu-poly = { git = "https://github.com/cmpute/dashu-extras", rev = "645f50ffe77be95c0c0b65b4583667dc044467ce" }
+dashu-ball = { git = "https://github.com/cmpute/dashu-extras", rev = "645f50ffe77be95c0c0b65b4583667dc044467ce" }
+dashu-quadratic = { git = "https://github.com/cmpute/dashu-extras", rev = "645f50ffe77be95c0c0b65b4583667dc044467ce" }
 
 [profile.release]
 debug = false

@@ -44,7 +44,6 @@ mod point;
 mod poly;
 mod progress;
 mod prove;
-pub mod qfb;
 mod realise;
 mod rng;
 #[cfg(test)]

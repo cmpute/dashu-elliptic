@@ -4,11 +4,11 @@
 //! affine coordinates and names the factors that stop it.  [`gcd`],
 //! [`invert_mod`] and [`pow_mod`] are the primitives to use around them.
 
-use std::ops::Range;
 
-use dashu_base::{ExtendedGcd, Gcd};
+use dashu_base::Gcd;
+use dashu_ntheory::Inversion;
 use dashu_int::ops::BitTest;
-use dashu_int::{Sign, UBig};
+use dashu_int::UBig;
 
 /// A projective point (x : z) mod N after [`recover`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,16 +32,8 @@ pub fn invert_mod(a: &UBig, n: &UBig) -> Option<UBig> {
     if *n <= UBig::ONE {
         return None;
     }
-    // a·x + n·y = g
-    let (g, x, _) = a.gcd_ext(n);
-    if g != UBig::ONE {
-        return None;
-    }
-    Some(if x.sign() == Sign::Negative {
-        n - UBig::try_from(-x).expect("a magnitude") % n
-    } else {
-        UBig::try_from(x).expect("a magnitude") % n
-    })
+    let ring = dashu_int::fast_div::ConstDivisor::new(n.clone());
+    ring.reduce(a.clone()).inv().map(|inverse| inverse.residue())
 }
 
 /// base^exp mod n.  An odd n above 1 goes through dashu's Montgomery ring,
@@ -67,58 +59,29 @@ pub fn pow_mod(base: &UBig, exp: &UBig, n: &UBig) -> UBig {
     }
 }
 
-/// The first 64 primes: the bases of [`is_probable_prime`].
-const BASES: [u32; 64] = [
-    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
-    101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193,
-    197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307,
-    311,
-];
-
-/// Miller-Rabin on the first 64 primes as bases: a prime always passes, a
-/// composite of more than 64 bits passes with a probability below 4⁻⁶⁴,
-/// and below that size the test is known to be exact.
-pub fn is_probable_prime(n: &UBig) -> bool {
-    if *n < UBig::from(2u8) || !n.bit(0) {
-        return n == &UBig::from(2u8) || n == &UBig::from(3u8);
-    }
-    let minus_one = n - UBig::ONE;
-    let s = minus_one.trailing_zeros().unwrap();
-    let d = &minus_one >> s;
-    BASES.iter().all(|&b| {
-        let a = UBig::from(b);
-        if &a >= n {
-            return true;
-        }
-        let mut x = pow_mod(&a, &d, n);
-        let mut passed = x == UBig::ONE || x == minus_one;
-        for _ in 1..s {
-            x = &x * &x % n;
-            if x == minus_one {
-                passed = true;
-            }
-            if x == UBig::ONE {
-                break;
-            }
-        }
-        passed
-    })
-}
-
 /// Brings the projective points `(xs[i] : zs[i])` mod n back to affine
 /// coordinates: x · z⁻¹ mod n where z is invertible, the point at infinity
 /// where z ≡ 0 mod n, and gcd(z, n) where z is neither.
 ///
-/// One modular inverse serves the whole batch (running products); when
-/// their product is not coprime to n, the batch is bisected until the
-/// instances that are not are found.  `xs` and `zs` must have the same
-/// length; the values may be of any size, they are taken mod n.
+/// One modular inverse serves the whole batch (dashu-ntheory's
+/// `invert_batch`); when their product is not coprime to n, the batch is
+/// bisected until the instances that are not are found, the non-invertible
+/// ones carrying their gcd.  `xs` and `zs` must have the same length; the
+/// values may be of any size, they are taken mod n.
 pub fn recover(xs: &[UBig], zs: &[UBig], n: &UBig) -> Vec<Point> {
     assert_eq!(xs.len(), zs.len(), "recover: one z for every x");
-    let zs: Vec<UBig> = zs.iter().map(|z| z % n).collect();
-    let mut out = vec![Point::Zero; xs.len()];
-    recover_range(xs, &zs, n, 0..xs.len(), &mut out);
-    out
+    if *n <= UBig::ONE {
+        return vec![Point::Zero; xs.len()];
+    }
+    let inversions = dashu_ntheory::invert_batch(zs, n);
+    xs.iter()
+        .zip(&inversions)
+        .map(|(x, inversion)| match inversion {
+            Inversion::Inverse(z_inverse) => Point::Affine(x * z_inverse % n),
+            Inversion::NonInvertible(g) if g == n => Point::Zero,
+            Inversion::NonInvertible(g) => Point::Factor(g.clone()),
+        })
+        .collect()
 }
 
 /// [`recover`] for a batch whose instances have a modulus each: instance i
@@ -143,49 +106,6 @@ pub fn recover_per_modulus(xs: &[UBig], zs: &[UBig], moduli: &[UBig]) -> Vec<Poi
         }
     }
     out
-}
-
-/// [`recover`] on the instances of `range`, whose running product is
-/// inverted in one go.
-fn recover_range(xs: &[UBig], zs: &[UBig], n: &UBig, range: Range<usize>, out: &mut [Point]) {
-    if range.is_empty() {
-        return;
-    }
-    // prefix[j] = z[first] · … · z[first + j] mod n
-    let mut prefix = Vec::with_capacity(range.len());
-    for i in range.clone() {
-        let p = match prefix.last() {
-            Some(p) => p * &zs[i] % n,
-            None => zs[i].clone(),
-        };
-        prefix.push(p);
-    }
-    let Some(mut inv) = invert_mod(prefix.last().expect("not empty"), n) else {
-        // some z of the range shares a factor with n: narrow it down
-        if range.len() == 1 {
-            out[range.start] = match gcd(&zs[range.start], n) {
-                g if g == *n => Point::Zero,
-                g => Point::Factor(g),
-            };
-        } else {
-            let mid = range.start + range.len() / 2;
-            recover_range(xs, zs, n, range.start..mid, out);
-            recover_range(xs, zs, n, mid..range.end, out);
-        }
-        return;
-    };
-    // z[first + j]^-1 = inv · prefix[j - 1], with inv becoming the inverse
-    // of the product of the z above as j goes down
-    for j in (0..range.len()).rev() {
-        let i = range.start + j;
-        let z_inv = if j > 0 {
-            &inv * &prefix[j - 1] % n
-        } else {
-            inv.clone()
-        };
-        out[i] = Point::Affine(&xs[i] * &z_inv % n);
-        inv = &inv * &zs[i] % n;
-    }
 }
 
 #[cfg(test)]

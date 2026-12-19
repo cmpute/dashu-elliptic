@@ -13,6 +13,8 @@ categories = ["cryptography", "mathematics", "hardware-support", "api-bindings"]
 [dependencies]
 dashu-base.workspace = true
 dashu-int.workspace = true
+# the batch modular inversion behind recover
+dashu-ntheory.workspace = true
 cudarc = { version = "0.19", default-features = false, features = [
     "std",
     "driver",
@@ -21,3 +23,7 @@ cudarc = { version = "0.19", default-features = false, features = [
     "cuda-version-from-build-system",
     "fallback-latest",
 ] }
+
+[dev-dependencies]
+# Cornacchia in the examples
+dashu-quadratic.workspace = true

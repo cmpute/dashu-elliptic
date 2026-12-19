@@ -70,7 +70,7 @@ impl Rng {
 pub(crate) fn prime(rng: &mut Rng, bits: usize) -> UBig {
     loop {
         let n = rng.odd_ubig(bits);
-        if crate::host::is_probable_prime(&n) {
+        if dashu_ntheory::is_probable_prime(&n) {
             return n;
         }
     }

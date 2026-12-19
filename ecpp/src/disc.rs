@@ -53,7 +53,7 @@ impl Disc {
     #[cfg(test)]
     pub(crate) fn describe(d: i64) -> Disc {
         let abs = d.unsigned_abs();
-        let h = crate::qfb::reduced_forms(d).len() as u32;
+        let h = dashu_quadratic::reduced_forms(d).len() as u32;
         // D = q0 . prod p^*, the product over the odd primes dividing D
         let mut rest = abs >> abs.trailing_zeros();
         let mut prodstar: i64 = 1;
@@ -83,7 +83,12 @@ impl Disc {
             tower_precision: [0; 2],
             hilbert_precision: 0,
         };
-        let lgh = |disc: i64| crate::qfb::reduced_forms(disc).iter().map(|form| 1.0 / form.a as f64).sum();
+        let lgh = |disc: i64| {
+        dashu_quadratic::reduced_forms(disc)
+            .iter()
+            .map(|form| { let (a, _, _) = form.to_parts(); 1.0 / i64::try_from(a).unwrap() as f64 })
+            .sum()
+    };
         disc.set_precisions(lgh(d), (d & 1 == 1).then(|| lgh(4 * d)));
         disc
     }
@@ -698,7 +703,7 @@ mod tests {
 
     #[test]
     fn pool_structure() {
-        let primes = crate::nt::sieve::primes_up_to(100);
+        let primes = dashu_ntheory::primes_up_to(100);
         let odd: Vec<u64> = primes.iter().skip(1).map(|&p| p as u64).collect();
         let pool = table(&odd, 10_000, 100, 16, 0.0);
         assert!(!pool.is_empty());
@@ -811,7 +816,7 @@ mod tests {
         // the same as the pool says; the cost too, the sums of 1/a coming
         // from the sieve here and from the forms there (4D is estimated by
         // the pool when 4|D| > 10^4: to a factor of 2 then)
-        let odd = crate::nt::sieve::primes_up_to(500).into_iter().skip(1).map(u64::from).collect::<Vec<_>>();
+        let odd = dashu_ntheory::primes_up_to(500).into_iter().skip(1).map(u64::from).collect::<Vec<_>>();
         for d in table(&odd, 10_000, 100, 16, 1e9).iter().filter(|d| d.d.unsigned_abs() & 1 == 1) {
             let described = Disc::describe(d.d);
             assert_eq!((&described.h, described.g, described.o, described.q0), (&d.h, d.g, d.o, d.q0), "D = {}", d.d);
@@ -827,11 +832,16 @@ mod tests {
     #[test]
     fn sums_of_reciprocal_a() {
         let (h, lgh) = class_data(1 << 20);
-        let sum = |disc: i64| crate::qfb::reduced_forms(disc).iter().map(|form| 1.0 / form.a as f64).sum::<f64>();
+        let sum = |disc: i64| {
+            dashu_quadratic::reduced_forms(disc)
+                .iter()
+                .map(|form| { let (a, _, _) = form.to_parts(); 1.0 / i64::try_from(a).unwrap() as f64 })
+                .sum::<f64>()
+        };
         for (d, classes) in pari().into_iter().chain([(-1003, 0), (-509_096, 0)]) {
             let (count, all) = (h[d.unsigned_abs() as usize], lgh[d.unsigned_abs() as usize] as f64);
             // a fundamental discriminant has no imprimitive forms
-            assert_eq!(count as usize, crate::qfb::reduced_forms(d).len(), "D = {d}");
+            assert_eq!(count as usize, dashu_quadratic::reduced_forms(d).len(), "D = {d}");
             if classes != 0 {
                 assert_eq!(count as u32, classes, "D = {d}");
             }
@@ -843,7 +853,7 @@ mod tests {
         // where the pool starts estimating, the estimate of the sum over the
         // proper forms agrees to 25 per cent either way
         let mut squarefree = vec![true; 1 << 18];
-        for p in crate::nt::sieve::primes_up_to(512) {
+        for p in dashu_ntheory::primes_up_to(512) {
             let p2 = p as usize * p as usize;
             for m in squarefree.iter_mut().skip(p2).step_by(p2) {
                 *m = false;

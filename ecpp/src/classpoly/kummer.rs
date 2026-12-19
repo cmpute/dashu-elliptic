@@ -29,13 +29,11 @@ use dashu_base::Sign;
 use dashu_ball::{Ball, CBall};
 use dashu_int::monty::{Montgomery, MontgomeryRepr};
 use dashu_int::{IBig, UBig};
+use dashu_poly::{nth_root, QuadraticExt, QuadraticExtElem};
+use num_modular::ModularSymbols as _;
 
 use super::store::{Decoder, Encoder};
-use crate::nt;
-use crate::poly::{
-    self,
-    roots::{self, Extension, F2},
-};
+use crate::poly::{self, roots};
 use crate::rng::Rng;
 use crate::scan::mod_small;
 
@@ -157,7 +155,7 @@ pub(super) fn round(poly: &[CBall], sqrt: &Ball, prec: usize) -> Option<KPoly> {
 /// taken, and the relative polynomial U of the level follows.
 pub(super) struct Site<'a> {
     pub(super) ring: &'a MontgomeryRepr,
-    pub(super) n: &'a UBig,
+    pub(super) n: UBig,
     /// The root r of V.
     pub(super) value: Montgomery<'a>,
     /// The inverse of V'(r): the Hecke numerators are divided by it.
@@ -207,7 +205,7 @@ impl Kummer {
     pub(super) fn descent(&self, site: &Site<'_>, sqrt_d: &Montgomery<'_>, rng: &mut Rng) -> Option<(UBig, bool)> {
         let p = self.p();
         let minus = &site.ring.reduce(0u8) - sqrt_d;
-        match mod_small(site.n, p as u64) {
+        match mod_small(&site.n, p as u64) {
             1 => self.in_fn(site, sqrt_d, rng).or_else(|| self.in_fn(site, &minus, rng)).map(|root| (root, false)),
             residue if residue as usize == p - 1 => {
                 self.in_f2(site, sqrt_d, rng).or_else(|| self.in_f2(site, &minus, rng)).map(|root| (root, true))
@@ -245,10 +243,10 @@ impl Kummer {
         let one = ring.reduce(1u8);
         // a primitive p-th root of unity zeta = g^((n-1)/p), for a g that is
         // not a p-th power
-        let e = (site.n - UBig::ONE) / UBig::from(p as u64);
+        let e = (&site.n - UBig::ONE) / UBig::from(p as u64);
         let mut zeta = None;
         for _ in 0..100 {
-            let candidate = ring.reduce(rng.next_below(site.n)).pow(&e);
+            let candidate = ring.reduce(rng.next_below(&site.n)).pow(&e);
             if !candidate.is_zero() && candidate != one {
                 zeta = Some(candidate);
                 break;
@@ -263,8 +261,9 @@ impl Kummer {
         if a.is_zero() {
             return None;
         }
-        // any p-th root of A is one of the resolvents theta_(zeta^u)
-        let theta = roots::prime_root(ring, &a, p as u64, rng, site.n)?;
+        // any p-th root of A is one of the resolvents theta_(zeta^u): the
+        // Adleman–Manders–Miller extraction of dashu-poly
+        let theta = nth_root(&a, p, ring)?;
         let inverse_a = a.inv()?;
         // x = (tr + theta + sum_(s >= 2) b_s theta^s / A) / p, tr = -c_(p-1)
         let mut x = &(ring.reduce(0u8) - &site.f[p - 1]) + &theta;
@@ -285,7 +284,7 @@ impl Kummer {
     /// in F_n.
     fn in_f2(&self, site: &Site<'_>, sqrt_d: &Montgomery<'_>, rng: &mut Rng) -> Option<UBig> {
         let p = self.p();
-        let (ring, n) = (site.ring, site.n);
+        let (ring, n) = (site.ring, &site.n);
         let big = UBig::from(p as u64);
         // p must divide n + 1 exactly once
         let rest = (n + UBig::ONE) / &big;
@@ -295,16 +294,19 @@ impl Kummer {
         // a non-residue c
         let c = (0..100).find_map(|_| {
             let c = rng.next_below(n);
-            (nt::jacobi_ibig(c.as_ibig(), n) == Some(-1)).then_some(c)
+            (c.as_ibig().checked_jacobi(n) == Some(-1)).then_some(c)
         })?;
-        let field = Extension::new(ring, ring.reduce(c));
+        let field = QuadraticExt::new(ring, ring.reduce(c))?;
         // a primitive p-th root of unity zeta = g^((n^2 - 1) / p)
         let e = &(n * n - UBig::ONE) / &big;
+        let is_one = |x: &QuadraticExtElem<_>| x.sub(&field.one()).is_zero();
         let mut zeta = None;
         for _ in 0..100 {
-            let g = (ring.reduce(rng.next_below(n)), ring.reduce(rng.next_below(n)));
+            // a random element of F_(n^2): both coordinates, an element of F_n alone
+            // has an order dividing n - 1 and is killed by the exponent
+            let g = field.elem(ring.reduce(rng.next_below(n)), ring.reduce(rng.next_below(n)));
             let candidate = field.pow(&g, &e);
-            if !field.is_zero(&candidate) && !field.is_one(&candidate) {
+            if !candidate.is_zero() && !is_one(&candidate) {
                 zeta = Some(candidate);
                 break;
             }
@@ -314,39 +316,39 @@ impl Kummer {
         let scale = ring.reduce(big.pow(p - 1) << 1usize).inv()?;
         // sum_j c_j(r) / V'(r) zeta^j for the coordinates of a Kummer value,
         // scaled by `scale`, as [`Self::resolve`] in F_n
-        let resolve = |coordinates: &[KPoly]| -> F2<'_> {
-            let mut sum = field.embed(ring.reduce(0u8));
-            let mut power = field.embed(ring.reduce(1u8));
+        let resolve = |coordinates: &[KPoly]| -> QuadraticExtElem<_> {
+            let mut sum = field.from_base(ring.reduce(0u8));
+            let mut power = field.from_base(ring.reduce(1u8));
             for c in coordinates {
                 let c = poly::eval_mod(ring, &c.u, &site.value) + &(poly::eval_mod(ring, &c.v, &site.value) * sqrt_d);
-                sum = field.add(&sum, &field.mul(&field.embed(&(c * &site.denominator) * &scale), &power));
+                sum = sum.add(&field.mul(&field.from_base(&(c * &site.denominator) * &scale), &power));
                 power = field.mul(&power, &zeta);
             }
             sum
         };
         // A = sum_j A_j(r) / V'(r) zeta^j
         let a = resolve(&self.a);
-        if field.is_zero(&a) {
+        if a.is_zero() {
             return None;
         }
         // theta^p = A
-        let theta = roots::prime_root_f2(&field, &a, p as u64, n)?;
+        let theta = field.nth_root(&a, p)?;
         let inverse_a = field.inv(&a)?;
         // x = (tr + theta + sum_(s >= 2) beta_s theta^s / A) / p
-        let tr = &(ring.reduce(0u8) - &site.f[p - 1]) + &theta.0;
-        let mut x = (tr, theta.1.clone());
+        let tr = &(ring.reduce(0u8) - &site.f[p - 1]) + theta.re();
+        let mut x = field.elem(tr, theta.im().clone());
         let mut theta_s = theta.clone();
         for coordinates in &self.b {
             theta_s = field.mul(&theta_s, &theta);
             let b = resolve(coordinates);
             let term = field.mul(&field.mul(&b, &theta_s), &inverse_a);
-            x = field.add(&x, &term);
+            x = x.add(&term);
         }
         // not in F_n: the data do not fit this n
-        if !x.1.is_zero() {
+        if !x.im().is_zero() {
             return None;
         }
-        let x = &x.0 * &ring.reduce(p as u64).inv()?;
+        let x = x.re() * &ring.reduce(p as u64).inv()?;
         roots::is_root(ring, &site.f, &x).then(|| x.residue())
     }
 }

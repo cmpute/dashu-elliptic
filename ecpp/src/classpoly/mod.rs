@@ -44,7 +44,7 @@ use dashu_int::{IBig, UBig};
 
 use crate::disc::{self, Disc};
 use crate::poly::{self, roots::RootError};
-use crate::qfb::reduced_forms;
+use dashu_quadratic::reduced_forms;
 use crate::rng::Rng;
 use store::{Decoder, Encoder};
 
@@ -331,6 +331,9 @@ impl ClassData {
         sqrts: &[Montgomery<'a>],
         rng: &mut Rng,
     ) -> Result<UBig, RootError> {
+        // the certified ring: one primality test per step, every root finding
+        // of it infallible
+        let fp = poly::roots::fp_ring(ring).ok_or(RootError::NotInvertible)?;
         let d = disc.d;
         let n = ring.reduce(1u8).modulus();
         let nmodp = crate::classpoly::kummer::DEGREES.map(|p| crate::scan::mod_small(&n, p as u64));
@@ -343,7 +346,7 @@ impl ClassData {
         // its polynomials, or a coefficient was not identified
         if let Some(tower) = tower.and_then(|tower| self.tower(tower, kummer)) {
             let mut descents = tower::Descents::default();
-            if let Ok(j) = tower.descend(ring, rng, &mut descents) {
+            if let Ok(j) = tower.descend(&fp, rng, &mut descents) {
                 self.kummer.fetch_add(descents.kummer + descents.kummer_f2, Ordering::Relaxed);
                 return Ok(j);
             }
@@ -360,7 +363,7 @@ impl ClassData {
                 poly::monic_mod(ring, &hilbert).map_err(|_| RootError::NotInvertible)?
             }
         };
-        poly::roots::poly_root(ring, &poly, rng)
+        poly::roots::root_of(&fp, &poly)
     }
 }
 
@@ -387,7 +390,7 @@ mod tests {
         let data = ClassData::new();
         let mut coefficients = 0;
         for (d, expected) in polynomials(text) {
-            let forms = crate::qfb::reduced_forms(d);
+            let forms = reduced_forms(d);
             assert_eq!(forms.len() + 1, expected.len(), "D = {d}");
             let found = data.hilbert(d).unwrap_or_else(|| panic!("D = {d}: coefficients not identified"));
             assert_eq!(*found, expected, "D = {d}");
@@ -429,7 +432,7 @@ mod tests {
     fn the_precision_bound() {
         // the bound is close to the height
         for d in [-23i64, -239, -1003, -30488] {
-            let forms = crate::qfb::reduced_forms(d);
+            let forms = reduced_forms(d);
             let poly = ClassData::new().hilbert(d).unwrap();
             let height = poly.iter().map(|c| c.clone().unsigned_abs().bit_len()).max().unwrap();
             let bound = precision(d, &forms) - 64;
@@ -442,7 +445,7 @@ mod tests {
         // the height and the class number give the exact bound to a few bits
         // per form (the 2114.567 the bound adds to every exponential)
         for d in [-23i64, -239, -1003, -30488, -91448, -383980] {
-            let forms = crate::qfb::reduced_forms(d);
+            let forms = reduced_forms(d);
             let exact = precision(d, &forms);
             let estimated = hilbert_precision(d, forms.len() as u32, tower::lgh(&forms));
             assert!(exact >= estimated && exact - estimated <= 4 * forms.len() + 1, "D = {d}: {exact} vs {estimated}");
@@ -506,7 +509,7 @@ mod tests {
     fn too_little_precision_is_reported() {
         // at a fraction of the needed precision some coefficient is not identified
         for d in [-239i64, -30488] {
-            let forms = crate::qfb::reduced_forms(d);
+            let forms = reduced_forms(d);
             let low = precision(d, &forms) / 3;
             assert!(super::numeric::round_real(&hilbert::build(d, &forms, low)).is_none(), "D = {d}");
         }

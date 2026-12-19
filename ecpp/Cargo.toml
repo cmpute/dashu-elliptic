@@ -18,12 +18,14 @@ gpu = ["dep:dashu-monty-cuda"]
 [dependencies]
 dashu-int.workspace = true
 dashu-base.workspace = true
+dashu-ntheory.workspace = true
+dashu-poly.workspace = true
+dashu-ball.workspace = true
+# Cornacchia's equation
+dashu-quadratic.workspace = true
 # Ball's midpoint is Repr<2>: building balls and taking midpoints needs these types
 dashu-float = "0.6"
-dashu-ball = "0.1"
-dashu-poly = "0.1"
-dashu-ntheory = "0.1"
-# ModularSymbols: UBig implements the trait, dashu-int does not re-export it
+# ModularSymbols: UBig and IBig implement the trait, dashu-int does not re-export it
 num-modular = "0.6"
 # the Xoshiro256PlusPlus generator and a system entropy source, nothing else
 rand = { version = "0.10", default-features = false, features = ["sys_rng"] }

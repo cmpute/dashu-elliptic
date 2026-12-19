@@ -47,7 +47,7 @@ impl Rng {
             n &= (UBig::from(1u8) << bits) - UBig::from(1u8);
             n.set_bit(bits - 1);
             n.set_bit(0);
-            if host::is_probable_prime(&n) {
+            if dashu_ntheory::is_probable_prime(&n) {
                 return n;
             }
         }
@@ -56,22 +56,14 @@ impl Rng {
 
 /// The stage 1 exponent: every prime power up to `b1`.
 fn stage1_exponent(b1: u64) -> UBig {
-    let mut sieve = vec![true; b1 as usize + 1];
     let mut k = UBig::from(1u8);
-    for p in 2..=b1 {
-        if sieve[p as usize] {
-            let mut m = p * p;
-            while m <= b1 {
-                sieve[m as usize] = false;
-                m += p;
-            }
-            let (mut e, mut q) = (0usize, p);
-            while q <= b1 {
-                e += 1;
-                q *= p;
-            }
-            k *= UBig::from(p).pow(e);
+    for p in dashu_ntheory::primes_up_to(b1) {
+        let (mut e, mut q) = (0usize, p as u64);
+        while q <= b1 {
+            e += 1;
+            q *= p as u64;
         }
+        k *= UBig::from(p).pow(e);
     }
     k
 }

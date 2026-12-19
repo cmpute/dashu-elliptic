@@ -673,7 +673,7 @@ fn weierstrass_ladder_point_at_infinity() {
         let bits = shape.max_bits().min(300);
         let p = loop {
             let c = rng.odd_ubig(bits);
-            if &c % &four == small(3) && crate::host::is_probable_prime(&c) {
+            if &c % &four == small(3) && dashu_ntheory::is_probable_prime(&c) {
                 break c;
             }
         };

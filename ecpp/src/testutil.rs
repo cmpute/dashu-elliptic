@@ -128,7 +128,7 @@ pub(crate) fn small_step(rng: &mut Rng) -> SmallStep {
     use dashu_base::SquareRoot as _;
     use crate::scan::jacobi_u64;
 
-    let primes: Vec<u64> = crate::nt::sieve::primes_up_to(8192).into_iter().filter(|&p| p >= 4099).map(u64::from).collect();
+    let primes: Vec<u64> = dashu_ntheory::primes_up_to(8192).into_iter().filter(|&p| p >= 4099).map(u64::from).collect();
     loop {
         let n = primes[(rng.next_u64() % primes.len() as u64) as usize];
         let a = rng.next_u64() % n;
