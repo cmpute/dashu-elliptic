@@ -4,16 +4,25 @@
 //!
 //! ```text
 //! cargo run --release --example timing -- [threads] [bits...]
+//! cargo run --release --example timing -- [threads] --engine cpu|gpu[N]|auto [bits...]
 //! ```
 
 use std::time::Instant;
 
 use dashu_base::BitTest as _;
-use dashu_ecpp::{prove, verify_with_threads, ProveOptions, Rng};
+use dashu_ecpp::{prove, verify_with_threads, EngineChoice, ProveOptions, Rng};
 use dashu_int::UBig;
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    // --engine cpu|gpu[N]|auto comes out of the arguments; then the first
+    // number is the thread count, the others the sizes
+    let mut engine = EngineChoice::Auto;
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(at) = args.iter().position(|arg| arg == "--engine") {
+        engine = EngineChoice::parse(args.get(at + 1).expect("--engine needs a name")).expect("--engine needs cpu, gpuN or auto");
+        args.drain(at..=at + 1);
+    }
+    let mut args = args.into_iter();
     let threads: Option<usize> = args.next().map(|arg| arg.parse().expect("a number of threads")).filter(|&threads| threads > 0);
     let verbose = std::env::var_os("ECPP_TIMING_VERBOSE").is_some();
     let sizes: Vec<usize> = args.map(|arg| arg.parse().expect("a size in bits")).collect();
@@ -31,7 +40,11 @@ fn main() {
         };
         // ECPP_TIMING_CACHE names a directory for the class data (the cache)
         let cache_dir = std::env::var_os("ECPP_TIMING_CACHE").map(std::path::PathBuf::from);
-        let options = ProveOptions { threads, seed: Some(1), verbose, params, cache_dir, ..Default::default() };
+        let options = ProveOptions { threads, seed: Some(1), verbose, params, cache_dir, engine: engine.clone(), ..Default::default() };
+        if verbose {
+            // the number, to prove it with something else
+            eprintln!("ecpp: {bits} bits: n = {n}");
+        }
         let start = Instant::now();
         let certificate = prove(&n, &options).unwrap_or_else(|error| panic!("{bits} bits: {error}"));
         let proved = start.elapsed();
@@ -45,7 +58,7 @@ fn main() {
             classes = classes.max(dashu_quadratic::reduced_forms(*d).len());
         }
         eprintln!(
-            "{bits} bits (seed {seed}) on {} thread(s): proved in {proved:.2?}, verified in {verified:.2?}; {} steps, largest |D| {largest}, largest class number {classes}",
+            "{bits} bits (seed {seed}) on {} thread(s) with the {engine} engine: proved in {proved:.2?}, verified in {verified:.2?}; {} steps, largest |D| {largest}, largest class number {classes}",
             threads.unwrap_or_else(all),
             certificate.steps.len()
         );

@@ -1,10 +1,10 @@
 //! Prove and verify on the command line.
 //!
 //! ```text
-//! cargo run --release --example ecpp -- prove [--threads N] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--out FILE] NUMBER
+//! cargo run --release --example ecpp -- prove [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--out FILE] NUMBER
 //! cargo run --release --example ecpp -- descend [--threads N] [--tdivexp E] [--cache-dir DIR] --progress FILE NUMBER
 //! cargo run --release --example ecpp -- verify [--threads N] FILE
-//! cargo run --release --example ecpp -- is-prime [--threads N] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
+//! cargo run --release --example ecpp -- is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
 //! ```
 //!
 //! A number is decimal, or hexadecimal with a `0x` prefix.  `prove` writes
@@ -13,6 +13,12 @@
 //! file can be verified again with `verify`, or in Primo (`Menu > Verify`).
 //! With `--cache-dir DIR` the class polynomial data are kept in `DIR`
 //! between the proofs, where the next ones find them.
+//!
+//! `--engine` picks what multiplies the points of the steps: `cpu`;
+//! `gpu` or `gpuN`, the GPU number N, with a build that has the `gpu`
+//! feature; `auto` (the default), the first GPU for a number of 8192 bits
+//! or more when the build has the feature and there is a GPU, and the CPU
+//! otherwise.
 //!
 //! With `--progress FILE` a proof keeps its progress in `FILE`: started
 //! again on the same number, it goes on with the descent and with the steps
@@ -28,20 +34,21 @@
 use std::time::Instant;
 
 use dashu_base::BitTest as _;
-use dashu_ecpp::{descend, prove, verify_with_threads, Certificate, Params, ProveOptions};
+use dashu_ecpp::{descend, prove, verify_with_threads, Certificate, EngineChoice, Params, ProveOptions};
 use dashu_int::UBig;
 
 const USAGE: &str = "usage:
-  ecpp prove [--threads N] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--out FILE] NUMBER
+  ecpp prove [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--out FILE] NUMBER
   ecpp descend [--threads N] [--tdivexp E] [--cache-dir DIR] --progress FILE NUMBER
   ecpp verify [--threads N] FILE
-  ecpp is-prime [--threads N] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
+  ecpp is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
 numbers are decimal, or hexadecimal with a 0x prefix";
 
 /// What the command line says besides the command.
 #[derive(Default)]
 struct Options {
     threads: Option<usize>,
+    engine: EngineChoice,
     seed: Option<u64>,
     tdivexp: Option<u32>,
     cache_dir: Option<std::path::PathBuf>,
@@ -65,6 +72,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
         match args[i].as_str() {
             "--threads" => {
                 options.threads = Some(value()?.parse().ok().filter(|&n| n > 0).ok_or("--threads needs a positive number")?);
+                i += 2;
+            }
+            "--engine" => {
+                options.engine = EngineChoice::parse(value()?).ok_or("--engine needs auto, cpu, gpu or gpuN")?;
                 i += 2;
             }
             "--seed" => {
@@ -115,12 +126,12 @@ fn main() {
             let start = Instant::now();
             let prove_options = ProveOptions {
                 threads: options.threads,
+                engine: options.engine.clone(),
                 seed: options.seed,
                 verbose: true,
                 params: Params { tdivexp: options.tdivexp, ..Default::default() },
                 cache_dir: options.cache_dir.clone(),
                 progress: options.progress.clone(),
-                ..Default::default()
             };
             let certificate = match prove(&n, &prove_options) {
                 Ok(certificate) => certificate,
@@ -135,7 +146,7 @@ fn main() {
                 eprintln!("ecpp: the certificate does not verify: {error}");
                 std::process::exit(1);
             }
-            eprintln!("ecpp: {} bits, {} steps, proved in {proved:.2?}, verified in {:.2?}", n.bit_len(), certificate.steps.len(), start.elapsed());
+            eprintln!("ecpp: {} bits, {} steps, proved in {proved:.2?} with the {} engine, verified in {:.2?}", n.bit_len(), certificate.steps.len(), options.engine, start.elapsed());
             let certificate = certificate.to_primo();
             match options.out.as_deref().filter(|out| *out != "-") {
                 Some(path) => {
@@ -217,6 +228,7 @@ fn main() {
             let start = Instant::now();
             let prove_options = ProveOptions {
                 threads: options.threads,
+                engine: options.engine.clone(),
                 seed: options.seed,
                 params: Params { tdivexp: options.tdivexp, ..Default::default() },
                 cache_dir: options.cache_dir,

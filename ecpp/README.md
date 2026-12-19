@@ -32,17 +32,32 @@ Done:
   (`progress`), and `descend` for the first phase alone;
 - enlarging the discriminant pool in place when a level runs out of
   candidates, instead of restarting the descent from scratch;
+- the GPU engine (the `gpu` feature): the order checks of all the base
+  curves of a step in one batch, on the Weierstrass ladders of
+  [dashu-monty-cuda](../monty-cuda);
 - the command line.
 
 Not done:
 
-- the GPU engine (`EngineChoice::Gpu` is an error).
+- the probable prime tests of the descent on the GPU (dashu-monty-cuda has
+  the power kernel; the scan does not use it yet), the overlap of the
+  descent with the realisation, and a scheduling that gives some steps to
+  the GPU and the others to the CPU threads (the timings below say what it
+  would gain: little on this machine).
 
 Whether Primo itself accepts the certificates this crate writes has not
 been tried (they carry no `[Signature]`): please try one with
 `Menu > Verify` and report.
 
 ## Usage
+
+The prover runs in release mode; the GPU engine is behind the `gpu`
+feature, which needs nvcc when the crate is built and an NVIDIA driver at
+run time (see the README of dashu-monty-cuda):
+
+```text
+cargo run --release --features gpu --example ecpp -- prove --engine gpu NUMBER
+```
 
 From Rust:
 
@@ -59,6 +74,14 @@ print!("{}", certificate.to_primo());
 
 `ProveOptions` has the number of threads (all the cores by default), a seed,
 the engine, three tuning parameters, `verbose`, and:
+
+- the engine ([`EngineChoice`]) is what multiplies the points of the steps:
+  `Cpu`; `Gpu { ordinal }`, one GPU, with the `gpu` feature; or `Auto` (the
+  default), which takes the first GPU for a number of
+  [`AUTO_GPU_BITS`](engine::AUTO_GPU_BITS) bits or more when the feature is
+  built in and there is a GPU, and the CPU otherwise.  The GPU engine gives
+  the certificate of the CPU engine: the curves and the checks are the
+  same, only where they run differs.
 
 - `cache_dir`: the class polynomial data are kept there between the proofs,
   a file per discriminant and kind of data, and found there by the next
@@ -83,10 +106,10 @@ as lower when there are more threads.
 From the command line:
 
 ```text
-cargo run --release --example ecpp -- prove [--threads N] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--out FILE] NUMBER
+cargo run --release --example ecpp -- prove [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--out FILE] NUMBER
 cargo run --release --example ecpp -- descend [--threads N] [--tdivexp E] [--cache-dir DIR] --progress FILE NUMBER
 cargo run --release --example ecpp -- verify [--threads N] FILE
-cargo run --release --example ecpp -- is-prime [--threads N] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
+cargo run --release --example ecpp -- is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
 ```
 
 Numbers are decimal, or hexadecimal with a `0x` prefix.  `prove` writes the
@@ -102,7 +125,8 @@ realises it in a few seconds.  The descent does not depend on the seed:
 runs after it take the seed from the file.  The file has to be removed for
 a proof from scratch.
 
-For timings: `cargo run --release --example timing -- [threads] [bits...]`.
+For timings: `cargo run --release --example timing -- [threads] [bits...]`,
+or `-- [threads] --engine cpu|gpu[N] [bits...]` to time an engine.
 
 ## Timings
 
@@ -130,6 +154,30 @@ in-place pool enlargement and the patience cap on unparking).  The tuning
 table above 8000 bits is FLINT's estimate, and the size of the pool there is
 the first thing to revisit.
 
+The GPU engine (the `gpu` feature, one L20) was timed on three random
+primes of 1000, 2000 and 5000 bits against the CPU backend, on 24 threads
+both, next to the same primes on one thread and to CM 0.4.3 (its `ecpp`,
+built here without FLINT, one thread).  The time is the shortest to the
+longest of the three, the verification included (6 ms, 37 ms, 0.7 to 0.9 s):
+
+| bits | CPU, 24 threads | GPU + 24 threads | CPU, 1 thread | CM 0.4.3, 1 thread |
+|---|---|---|---|---|
+| 1000 | 0.34 - 0.54 s | 0.49 - 0.60 s | 0.62 - 1.05 s | 0.55 - 0.89 s |
+| 2000 | 1.56 - 1.85 s | 1.56 - 1.95 s | 7.5 - 9.3 s | 6.5 - 8.6 s |
+| 5000 | 31.0 - 37.0 s | 30.4 - 36.1 s | 334 - 455 s | 185 - 236 s |
+
+The GPU engine gives the certificates of the CPU backend and is as fast as
+it is, not faster: the order checks are a small part of a proof on 24
+threads.  At 5000 bits the descent takes 19 to 25 s and the realisation
+6.4 to 8.0 s, of which the largest level's order checks are 0.44 to 0.88 s
+on the CPU threads and 0.60 s on the GPU; at 1000 bits opening the GPU
+costs more than all the checks, so `auto` stays on the CPU below
+`AUTO_GPU_BITS` (8192 bits, from where one ladder is shorter than on a
+core).  On one thread the GPU takes 7 to 9 % off at 2000 and 5000 bits,
+so `--engine gpu` is worth asking for there.  Thread for thread this is on
+a par with CM at 1000 and 2000 bits, and 1.8 to 2.1 times slower at 5000
+bits.
+
 For comparison, the single-core times FLINT's documentation gives for the
 two small numbers: 10^100 + 267 in 17 ms (here 18 ms, 8 steps), 2^521 - 1 in
 84 ms (here 102 ms, 18 steps).  FLINT was not run here: the module is not in
@@ -142,9 +190,10 @@ Verification: the 4096-bit certificates above in 0.4 to 0.5 s on 24 threads
 ## Tests
 
 ```text
-cargo test              # about a minute and a half
 cargo test --release    # about a minute
 cargo clippy --all-targets
+# the GPU engine's tests, with the feature and the GPU switched on (DASHU_ECPP_TEST_DEVICE picks it)
+DASHU_ECPP_TEST_GPU=1 cargo test --release --features gpu
 ```
 
 The vectors: class polynomials against PARI (`tests/data/hilbert-*.txt`,
@@ -188,7 +237,7 @@ src/
   downrun.rs   phase 1
   realise.rs   phase 2
   progress.rs  the progress file
-  engine/      the Engine trait and the CPU engine
+  engine/      the Engine trait, the CPU engine and (feature gpu) the GPU engine
   prove.rs     prove, is_prime and descend
   nt/          the modular inverse (measured faster than the library
                paths), Lucas sequences, and the parallel tree drivers of

@@ -182,7 +182,7 @@ pub fn prove(n: &UBig, options: &ProveOptions) -> Result<Certificate, ProveError
     }
     check(n, options)?;
     let start = Instant::now();
-    let (threads, engine) = (options.threads(), engine(&options.engine)?);
+    let (threads, engine) = (options.threads(), engine(&options.engine, n.bit_len())?);
     let (journal, mut resumed) = open_journal(n, options)?;
     let seed = seed_of(journal.as_ref(), resumed.as_ref(), options)?;
     let bits = n.bit_len();
@@ -362,6 +362,7 @@ fn proof(run: Run<'_>, pool: &Pool, tdivexp: u32, resumed: Option<Progress>) -> 
                     step: done.remove(&level).expect("a step of the journal"),
                     discriminant: pool.data().discs[descent.levels[level].candidate.as_ref().expect("a settled level").disc].d,
                     time: std::time::Duration::ZERO,
+                    checks: std::time::Duration::ZERO,
                 }),
             })
             .collect();
@@ -423,6 +424,20 @@ fn report(pool: &Pool, descent: &Descent<'_, '_>, results: &[Result<crate::reali
             Err(error) => eprintln!("ecpp: step {}: {} bits, D = {}: {error:?}", level + 1, current.n.bit_len(), disc.d),
         }
     }
+    // what the order checks cost: at the largest level
+    if let Some((level, realised)) = results
+        .iter()
+        .enumerate()
+        .filter_map(|(level, result)| result.as_ref().ok().map(|realised| (level, realised)))
+        .max_by_key(|(level, _)| descent.levels[*level].n.bit_len())
+    {
+        eprintln!(
+            "ecpp: the order checks of the largest level ({} bits) took {:.2?} of its {:.2?}",
+            descent.levels[level].n.bit_len(),
+            realised.checks,
+            realised.time
+        );
+    }
     eprintln!(
         "ecpp: descent {descended:.2?}, realisation {:.2?}, {} levels by Kummer descent",
         total - descended,
@@ -478,6 +493,32 @@ mod tests {
             let n = crate::scan::tests::random_prime(&mut rng, digits * 10 / 3 + 8);
             let steps = check(&n, &options(1));
             assert!(steps >= 1);
+        }
+    }
+
+    /// With a GPU to test on (`DASHU_ECPP_TEST_GPU=1`), the GPU engine
+    /// gives the certificate of the CPU engine: the same choices, checked
+    /// another way.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn the_gpu_engine_gives_the_cpu_certificate() {
+        if std::env::var_os("DASHU_ECPP_TEST_GPU").is_none() {
+            eprintln!("GPU engine test skipped: set DASHU_ECPP_TEST_GPU=1 to run it");
+            return;
+        }
+        let ordinal: usize = std::env::var("DASHU_ECPP_TEST_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let mut rng = Rng::from_seed(43);
+        for bits in [300usize, 600, 1040] {
+            let n = crate::scan::tests::random_prime(&mut rng, bits);
+            for threads in [1usize, 2] {
+                let cpu = prove(&n, &options(threads)).expect("the CPU engine");
+                let gpu = ProveOptions { engine: EngineChoice::Gpu { ordinal }, ..options(threads) };
+                let gpu = prove(&n, &gpu).unwrap_or_else(|error| panic!("{bits} bits on {threads} thread(s): {error}"));
+                assert_eq!(gpu, cpu, "{bits} bits on {threads} thread(s)");
+                // the auto choice is the CPU's at these sizes
+                let auto = prove(&n, &ProveOptions { engine: EngineChoice::Auto, ..options(threads) }).expect("auto");
+                assert_eq!(auto, cpu, "{bits} bits on {threads} thread(s), auto");
+            }
         }
     }
 

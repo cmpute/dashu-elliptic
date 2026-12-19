@@ -18,7 +18,8 @@
 //! twist.
 //!
 //! The steps depend on their level only, so they are realised in parallel,
-//! the largest numbers first.
+//! the largest numbers first; and the order checks of all of them can go to
+//! the engine together (a GPU takes them in one batch).
 
 use std::cmp::Reverse;
 
@@ -44,8 +45,10 @@ pub(crate) struct Realised {
     pub step: Step,
     /// The discriminant, for information.
     pub discriminant: i64,
-    /// How long the realisation took.
+    /// How long the realisation took, from its start to the level's result.
     pub time: std::time::Duration,
+    /// Of which the order checks of the rounds the level was in.
+    pub checks: std::time::Duration,
 }
 
 /// Why a step could not be realised.
@@ -61,17 +64,22 @@ pub(crate) enum RealiseError {
     Engine(EngineError),
 }
 
-/// Realises the candidate of the discriminant `disc` for `n`: the step that
-/// proves n, provided its q is prime.
-pub(crate) fn realise(
-    n: &UBig,
-    disc: &Disc,
-    candidate: &Candidate,
-    class: &ClassData,
-    engine: &dyn Engine,
-    rng: &mut Rng,
-) -> Result<Realised, RealiseError> {
-    let start = std::time::Instant::now();
+/// A base curve of a level with its twists: what the engine is asked about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Curves {
+    /// The coefficients of the base curve.
+    pub a: IBig,
+    pub b: IBig,
+    /// The base curve as the certificate names it.
+    pub curve: Curve,
+    /// The twists, by the abscissa of a point on each: l a square modulo n
+    /// for the first, a non-square for the second.
+    pub twists: Vec<Twist>,
+}
+
+/// What a level needs before its order checks ([`realise_chain`]): its base
+/// curves in the order to try them, D = -3 and D = -4 having several.
+pub(crate) fn prepare(n: &UBig, disc: &Disc, candidate: &Candidate, class: &ClassData, rng: &mut Rng) -> Result<Vec<Curves>, RealiseError> {
     let d = disc.d;
     let ring = MontgomeryRepr::new(n.clone());
     // the base curves and what the certificate says of them
@@ -94,13 +102,34 @@ pub(crate) fn realise(
             vec![(IBig::from(3) * &j * &factor, IBig::from(2) * &j * &factor * &factor, Curve::J(j.as_ibig().clone()))]
         }
     };
-    for base in &bases {
-        match realise_on(n, base, &candidate.m, &candidate.q, engine, rng) {
-            Ok(step) => {
-                return Ok(Realised { step, discriminant: d, time: start.elapsed() });
+    bases
+        .into_iter()
+        .map(|(a, b, curve)| Ok(Curves { twists: twists_of(&ring, &a, &b, rng)?, a, b, curve }))
+        .collect()
+}
+
+/// The two twists of the base curve (a, b): through a square l and a
+/// non-square one.
+fn twists_of(ring: &MontgomeryRepr, a: &IBig, b: &IBig, rng: &mut Rng) -> Result<Vec<Twist>, RealiseError> {
+    let mut twists = Vec::with_capacity(2);
+    for character in [1, -1] {
+        twists.push(Twist { a: a.clone(), b: b.clone(), t: abscissa(ring, a, b, character, rng)? });
+    }
+    Ok(twists)
+}
+
+/// The step that the outcomes of the order checks give for the base curves
+/// of a level, tried in order: that of the first twist, in order, that has
+/// the order m; no step when none has; composite when a check says so.
+pub(crate) fn step_of(n: &UBig, m: &UBig, q: &UBig, curves: &[Curves], outcomes: &[PointOutcome]) -> Result<Step, RealiseError> {
+    for (curve, outcome) in curves.iter().zip(outcomes) {
+        match outcome {
+            PointOutcome::Found(index) => {
+                return Ok(Step::Ec { s: m / q, w: n.as_ibig() + IBig::ONE - m.as_ibig(), curve: curve.curve.clone(), t: curve.twists[*index].t.clone() });
             }
-            Err(RealiseError::Failed) => {}
-            Err(error) => return Err(error),
+            // the order of this twist is not m: the next one
+            PointOutcome::WrongOrder => {}
+            PointOutcome::Composite(factor) => return Err(RealiseError::Composite(factor.clone())),
         }
     }
     Err(RealiseError::Failed)
@@ -127,27 +156,6 @@ fn generator(ring: &MontgomeryRepr, d: i64, rng: &mut Rng) -> IBig {
     }
 }
 
-/// The step from the base curve (a, b, curve): its two twists, through a
-/// square l and a non-square one, go to the engine.
-fn realise_on(n: &UBig, base: &(IBig, IBig, Curve), m: &UBig, q: &UBig, engine: &dyn Engine, rng: &mut Rng) -> Result<Step, RealiseError> {
-    let (a, b, curve) = base;
-    let ring = MontgomeryRepr::new(n.clone());
-    let mut twists = Vec::with_capacity(2);
-    for character in [1, -1] {
-        twists.push(Twist { a: a.clone(), b: b.clone(), t: abscissa(&ring, a, b, character, rng)? });
-    }
-    let job = PointJob { modulus: n, twists, m, q };
-    match engine.check_order(&job, rng) {
-        Ok(PointOutcome::Found(index)) => {
-            let t = job.twists[index].t.clone();
-            Ok(Step::Ec { s: m / q, w: n.as_ibig() + IBig::ONE - m.as_ibig(), curve: curve.clone(), t })
-        }
-        Ok(PointOutcome::WrongOrder) => Err(RealiseError::Failed),
-        Ok(PointOutcome::Composite(factor)) => Err(RealiseError::Composite(factor)),
-        Err(error) => Err(RealiseError::Engine(error)),
-    }
-}
-
 /// A random abscissa t with l = t^3 + a t + b of the quadratic character
 /// `character` (1 or -1) modulo the odd `n`; a proper factor of n when
 /// l has one.
@@ -169,7 +177,7 @@ fn abscissa(ring: &MontgomeryRepr, a: &IBig, b: &IBig, character: i8, rng: &mut 
 }
 
 /// The random choices of a level depend on the level and the seed only, not
-/// on the thread that realises it or on the retries above.
+/// on the thread that prepares it or on the retries above.
 fn level_rng(seed: u64, level: usize) -> Rng {
     Rng::from_seed(seed.wrapping_add((level as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
 }
@@ -178,8 +186,16 @@ fn level_rng(seed: u64, level: usize) -> Rng {
 /// [`Descent::continue_from_last`] succeeded, every level has its
 /// candidate): the result for each level, on `threads` threads; `None` for
 /// the levels whose step is done already (`done`: a proof gone on with a
-/// journal, [`crate::Progress`]).  Each step is written to the journal as
-/// soon as it is realised.
+/// journal, [`crate::Progress`]).
+///
+/// What a level needs before its order checks (the root of its class
+/// polynomial, its curves and abscissas) is done for all the levels in
+/// parallel, the largest first.  Then the checks go to the engine: for an
+/// engine that does them one by one ([`Engine::check_order`]) base curve by
+/// base curve, a level's next curve only when the one before did not do; for
+/// one that batches them ([`Engine::check_orders`]`), all the curves of all
+/// the levels at once.  The outcomes are the same.  The steps realised are
+/// written to the journal at the end.
 pub(crate) fn realise_chain(
     descent: &Descent<'_, '_>,
     class: &ClassData,
@@ -189,24 +205,128 @@ pub(crate) fn realise_chain(
     done: &[bool],
     journal: Option<&Journal>,
 ) -> Vec<Option<Result<Realised, RealiseError>>> {
+    use std::time::{Duration, Instant};
     let count = descent.levels.len();
     // the largest numbers first: they take the longest
     let mut order: Vec<usize> = (0..count).filter(|&level| !done[level]).collect();
     order.sort_unstable_by_key(|&level| Reverse(descent.levels[level].n.bit_len()));
-    let realised = crate::par::map(order.len(), threads, |position| {
+    let candidate_of = |level: usize| descent.levels[level].candidate.as_ref().expect("a settled level");
+
+    // 1. what every level needs before the engine is asked, on the threads
+    let prepared: Vec<(Result<Vec<Curves>, RealiseError>, Duration)> = crate::par::map(order.len(), threads, |position| {
         let level = order[position];
         let current = &descent.levels[level];
-        let candidate = current.candidate.as_ref().expect("a settled level");
+        let candidate = candidate_of(level);
         let disc = &descent.pool.data().discs[candidate.disc];
-        let result = realise(&current.n, disc, candidate, class, engine, &mut level_rng(seed, level));
-        if let (Some(journal), Ok(realised)) = (journal, &result) {
-            journal.step(level, &realised.step);
-        }
-        result
+        let start = Instant::now();
+        let prepared = match prepare(&current.n, disc, candidate, class, &mut level_rng(seed, level)) {
+            Ok(curves) => Ok(curves),
+            Err(RealiseError::Failed) => Ok(Vec::new()),
+            Err(error) => Err(error),
+        };
+        (prepared, start.elapsed())
     });
+    // by position: the step or the error once the level is settled, how long its checks took, and the base curve the next round's job is about
+    let mut settled: Vec<Option<Result<Step, RealiseError>>> = prepared.iter().map(|(prepared, _)| prepared.as_ref().err().map(|error| Err(error.clone()))).collect();
+    let mut checks: Vec<Duration> = vec![Duration::ZERO; order.len()];
+    let mut next = vec![0usize; order.len()];
+    let at_once = engine.batches();
+
+    // 2. the order checks, round by round until every level is settled
+    while settled.iter().any(Option::is_none) {
+        let mut round: Vec<(usize, usize)> = Vec::new();
+        let mut jobs: Vec<PointJob> = Vec::new();
+        for (position, &level) in order.iter().enumerate() {
+            if settled[position].is_some() {
+                continue;
+            }
+            let curves = prepared[position].0.as_ref().expect("a level with curves is not settled before its checks");
+            if next[position] == curves.len() {
+                // every base curve was tried: none has the order m
+                settled[position] = Some(Err(RealiseError::Failed));
+                continue;
+            }
+            // all the curves at once for an engine that batches, else one
+            let stop = if at_once { curves.len() } else { next[position] + 1 };
+            let candidate = candidate_of(level);
+            for (base, curve) in curves.iter().enumerate().skip(next[position]).take(stop - next[position]) {
+                round.push((position, base));
+                jobs.push(PointJob { modulus: &descent.levels[level].n, twists: curve.twists.clone(), m: &candidate.m, q: &candidate.q });
+            }
+            next[position] = stop;
+        }
+        let start = Instant::now();
+        // the outcome of every job of the round, with when it ran.  An
+        // engine that batches runs the round in one call, whose time is
+        // what every level of it waited; else a level's checks take from
+        // the start of its first twist's to the end of its last one's (the
+        // twists may run on several threads)
+        let checked = if at_once {
+            let mut rngs: Vec<Rng> = round.iter().map(|&(position, _)| level_rng(seed, order[position])).collect();
+            let outcomes: Vec<Result<PointOutcome, EngineError>> = match engine.check_orders(&jobs, &mut rngs) {
+                Ok(outcomes) => outcomes.into_iter().map(Ok).collect(),
+                Err(error) => vec![Err(error); jobs.len()],
+            };
+            outcomes.into_iter().map(|outcome| ((start, start), outcome)).collect()
+        } else {
+            crate::par::map(jobs.len(), threads, |i| {
+                let level = order[round[i].0];
+                let from = Instant::now();
+                let outcome = engine.check_order(&jobs[i], &mut level_rng(seed, level));
+                ((from, Instant::now()), outcome)
+            })
+        };
+        let took = start.elapsed();
+        let (spans, outcomes): (Vec<(Instant, Instant)>, Vec<_>) = checked.into_iter().unzip();
+        // what the round said of each level, in the order of its curves
+        let mut tried: Vec<Vec<Result<PointOutcome, EngineError>>> = vec![Vec::new(); order.len()];
+        for (&(position, _), outcome) in round.iter().zip(&outcomes) {
+            tried[position].push(outcome.clone());
+        }
+        for (position, outcomes) in tried.iter().enumerate() {
+            if outcomes.is_empty() || settled[position].is_some() {
+                continue;
+            }
+            checks[position] += if at_once {
+                took
+            } else {
+                let of_the_level = round.iter().zip(&spans).filter_map(|(&(at, _), &span)| (at == position).then_some(span));
+                let first = of_the_level.clone().map(|(from, _)| from).min().expect("a job of the level");
+                let last = of_the_level.map(|(_, to)| to).max().expect("a job of the level");
+                last - first
+            };
+            let level = order[position];
+            let candidate = candidate_of(level);
+            let curves = prepared[position].0.as_ref().expect("curves");
+            // the curves this round tried follow the ones tried before
+            let from = next[position] - outcomes.len();
+            let decision = match outcomes.iter().cloned().collect::<Result<Vec<_>, _>>() {
+                Err(error) => Some(Err(RealiseError::Engine(error))),
+                Ok(outcomes) => match step_of(&descent.levels[level].n, &candidate.m, &candidate.q, &curves[from..], &outcomes) {
+                    Ok(step) => Some(Ok(step)),
+                    // none of these curves has the order m: the level goes on
+                    Err(RealiseError::Failed) => None,
+                    Err(error) => Some(Err(error)),
+                },
+            };
+            settled[position] = decision;
+        }
+    }
+
+    // 3. the results by level; the steps realised go to the journal
     let mut results = vec![None; count];
-    for (position, result) in realised.into_iter().enumerate() {
-        results[order[position]] = Some(result);
+    for (position, &level) in order.iter().enumerate() {
+        let discriminant = descent.pool.data().discs[candidate_of(level).disc].d;
+        results[level] = Some(match settled[position].take().expect("every level is settled") {
+            Ok(step) => {
+                let realised = Realised { step, discriminant, time: prepared[position].1 + checks[position], checks: checks[position] };
+                if let Some(journal) = journal {
+                    journal.step(level, &realised.step);
+                }
+                Ok(realised)
+            }
+            Err(error) => Err(error),
+        });
     }
     results
 }
@@ -227,21 +347,22 @@ pub(crate) mod tests {
     fn the_twists_of_a_small_step() {
         let mut rng = Rng::from_seed(23);
         for _ in 0..200 {
-            // the random abscissas of the realisation have the characters asked for,
-            // and the step verifies: its point has the order m
+            // the random abscissas have the characters asked for (the first
+            // twist is the curve, the second its quadratic twist), and the
+            // step verifies: its point has the order m
             let step = small_step(&mut rng);
             let n = UBig::from(step.n);
-            let curve = Curve::Ab { a: IBig::from(step.a as i64), b: IBig::from(step.b as i64) };
-            let base = (IBig::from(step.a as i64), IBig::from(step.b as i64), curve);
-            let realised = realise_on(
-                &n,
-                &base,
-                &UBig::from(step.order),
-                &UBig::from(step.q),
-                &crate::engine::CpuEngine,
-                &mut rng,
-            )
-            .expect("one twist has the order");
+            let (a, b) = (IBig::from(step.a as i64), IBig::from(step.b as i64));
+            let ring = MontgomeryRepr::new(n.clone());
+            let twists = twists_of(&ring, &a, &b, &mut rng).expect("abscissas");
+            let (m, q) = (UBig::from(step.order), UBig::from(step.q));
+            let outcomes: Vec<PointOutcome> = twists.iter().map(|twist| {
+                let job = PointJob { modulus: &n, twists: vec![twist.clone()], m: &m, q: &q };
+                crate::engine::CpuEngine.check_order(&job, &mut rng).expect("the engine")
+            }).collect();
+            assert_eq!(outcomes, vec![PointOutcome::Found(0), PointOutcome::WrongOrder], "n = {n}");
+            let curves = [Curves { a, b, curve: Curve::Ab { a: IBig::from(step.a as i64), b: IBig::from(step.b as i64) }, twists }];
+            let realised = step_of(&n, &m, &q, &curves, &outcomes).expect("one twist has the order");
             let Step::Ec { s, w, t, .. } = &realised else { panic!("not an elliptic curve step") };
             assert_eq!(s, &UBig::from(step.order / step.q));
             assert_eq!(w, &(IBig::from(step.n as i64) + IBig::ONE - IBig::from(step.order as i64)));
@@ -249,6 +370,34 @@ pub(crate) mod tests {
             let certificate = crate::Certificate { n: n.clone(), steps: vec![realised], discriminants: vec![0] };
             crate::verify::verify(&n, &certificate).unwrap();
         }
+    }
+
+    #[test]
+    fn the_base_curves_are_tried_in_order() {
+        // the first curve with a twist of the order m, or that finds the
+        // modulus composite, decides; nothing before it does
+        let mut rng = Rng::from_seed(27);
+        let step = small_step(&mut rng);
+        let n = UBig::from(step.n);
+        let (a, b) = (IBig::from(step.a as i64), IBig::from(step.b as i64));
+        let ring = MontgomeryRepr::new(n.clone());
+        let curves: Vec<Curves> = (0..3)
+            .map(|_| Curves { a: a.clone(), b: b.clone(), curve: Curve::Ab { a: a.clone(), b: b.clone() }, twists: twists_of(&ring, &a, &b, &mut rng).expect("abscissas") })
+            .collect();
+        let (m, q) = (UBig::from(step.order), UBig::from(step.q));
+        let found = |base: usize, outcomes: &[PointOutcome]| match step_of(&n, &m, &q, &curves, outcomes) {
+            Ok(Step::Ec { t, .. }) => {
+                assert_eq!(&t, &curves[base].twists[1].t, "{outcomes:?}");
+                true
+            }
+            _ => false,
+        };
+        assert!(found(0, &[PointOutcome::Found(1), PointOutcome::Composite(None)]));
+        assert!(found(1, &[PointOutcome::WrongOrder, PointOutcome::Found(1), PointOutcome::Found(0)]));
+        assert!(found(2, &[PointOutcome::WrongOrder, PointOutcome::WrongOrder, PointOutcome::Found(1)]));
+        assert_eq!(step_of(&n, &m, &q, &curves, &vec![PointOutcome::WrongOrder; 3]), Err(RealiseError::Failed));
+        let factor = Some(UBig::from(step.n / 5));
+        assert_eq!(step_of(&n, &m, &q, &curves, &[PointOutcome::WrongOrder, PointOutcome::Composite(factor.clone()), PointOutcome::Found(0)]), Err(RealiseError::Composite(factor)));
     }
 
     #[test]
@@ -288,22 +437,46 @@ pub(crate) mod tests {
         }
     }
 
+    /// The CPU engine, saying that it batches: its checks then come all at
+    /// once, and every curve of a level is prepared at the start.
+    struct AllAtOnce(crate::engine::CpuEngine);
+
+    impl Engine for AllAtOnce {
+        fn check_order(&self, job: &PointJob<'_>, rng: &mut Rng) -> Result<PointOutcome, EngineError> {
+            self.0.check_order(job, rng)
+        }
+
+        fn batches(&self) -> bool {
+            true
+        }
+    }
+
     #[test]
     fn levels_are_independent() {
         // the chain of a small prime: every level is realised, and the steps
-        // verify together
+        // verify together; the same steps whether the engine takes the
+        // checks one by one or all at once, whatever the threads
         let n = UBig::from(10u8).pow(100) + UBig::from(267u32);
         let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &crate::ProveOptions::default().params, None);
         let mut descent = Descent::new(&n, &pool, tdivexp, 1, crate::params::MAX_TRIES);
         descent.continue_from_last().unwrap();
         let count = descent.levels.len();
         let class = ClassData::new();
+        let mut reference: Option<Vec<Step>> = None;
+        let engines: [&dyn Engine; 2] = [&crate::engine::CpuEngine, &AllAtOnce(crate::engine::CpuEngine)];
         for threads in [1usize, 3, 64] {
-            let results = realise_chain(&descent, &class, &crate::engine::CpuEngine, 5, threads, &vec![false; descent.levels.len()], None);
-            assert_eq!(results.len(), count);
-            let steps: Vec<Step> = results.into_iter().map(|result| result.expect("realised on the threads").expect("realised").step).collect();
-            let certificate = crate::Certificate { n: n.clone(), steps, discriminants: Vec::new() };
-            crate::verify::verify(&n, &certificate).unwrap();
+            for engine in engines {
+                let results = realise_chain(&descent, &class, engine, 5, threads, &vec![false; descent.levels.len()], None);
+                assert_eq!(results.len(), count);
+                let steps: Vec<Step> = results.into_iter().map(|result| result.expect("realised").expect("realised").step).collect();
+                if let Some(expected) = &reference {
+                    assert_eq!(&steps, expected, "{threads} threads, batches {}", engine.batches());
+                } else {
+                    reference = Some(steps.clone());
+                }
+                let certificate = crate::Certificate { n: n.clone(), steps, discriminants: Vec::new() };
+                crate::verify::verify(&n, &certificate).unwrap();
+            }
         }
     }
 }

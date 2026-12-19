@@ -1,6 +1,7 @@
 # dashu-ecpp 设计文档
 
-> 状态：v0.6，2026-12-08。M0 到 M3、M5 实现完了，M6 也做完了（命令行、类数据的磁盘缓存、断点续算）；M4（GPU）没有做，10 节有逐项的状态。v0.6 写进来的是 M5（Kummer 数据按代价取舍、精度按分子的大小定，5.4）、重新标定的代价模型（5.1）、磁盘缓存（6.3）、断点续算（6.1）、扫描的改动（5.2：批试除的剩余树、平方根、候选的测试顺序）、池按档建、卡住的层就地放大而不从头下行（5.1、5.2、6.1）和实测的数。
+> 状态：v0.7，2026-12-20。M0 到 M3、M5、M6 实现完了，M4 做了第一步（GPU 引擎，`engine/gpu.rs`），CPU 和 GPU 的混合调度没有做，10 节有逐项的状态。v0.7 写进来的是 GPU 引擎（6.4、6.5、7、8，实测在 10 的"GPU 引擎"里）：trait 多了批量入口，阶段 2 改成三段，twist 按模数的大小分给 ring，梯乘的形状怎么取，`Auto` 的位数阈值；1000、2000、5000 位上 CPU 后端、GPU 后端和 CM 0.4.3 的三方实测，结论是点乘在证明的时间里占得少，GPU 引擎和 24 线程的 CPU 后端一样快、没有更快。
+> v0.6（2026-12-08）：M0 到 M3、M5 实现完了，M6 也做完了（命令行、类数据的磁盘缓存、断点续算）；M4（GPU）没有做。v0.6 写进来的是 M5（Kummer 数据按代价取舍、精度按分子的大小定，5.4）、重新标定的代价模型（5.1）、磁盘缓存（6.3）、断点续算（6.1）、扫描的改动（5.2：批试除的剩余树、平方根、候选的测试顺序）、池按档建、卡住的层就地放大而不从头下行（5.1、5.2、6.1）和实测的数。
 > v0.5 记的是实现中和 v0.4 不一样的地方、实测的数和没做的事（5.1、5.2、5.4 到 5.6、6.1 到 6.3、6.9、6.10、8、10 到 13）。
 > v0.4（2026-12-07）是动工前的设计：第 2 节的决策都定了：证书用 Primo 的格式，其余照建议。v0.3 按 dashu-extras 和核心 dashu 的新版重评过（3.3、3.7）。
 > 算法以 FLINT 的 ecpp 模块为准（上游 main 的提交 `5b0b5bef`，2026-12-03；它还没进发布版，`~/flint-3.6.0` 里没有），调度参照 CM 0.4.3。
@@ -375,7 +376,7 @@ dashu-int 0.6.3 对 GMP 6.3，在树够得着的规模上（各一次）：
 
 - 需要模多项式数据的类不变量：双重和多重 η 商、Atkin 函数（CM 有）。只做 FLINT 的集合：j 和 Weber 的 f、f1。
 - GPU 上的模幂、gcd、模逆、多项式运算。GPU 只做点乘。
-- 跨模数合批（等 dashu-monty-cuda 的 `ring_per_modulus`）。
+- 跨模数合批（等 dashu-monty-cuda 的 `ring_per_modulus`）。v0.7 做了：GPU 引擎的一个 ring 里可以跨模数（6.5）。
 - 多机（MPI）、`no_std`。
 - APR-CL。
 - PARI 的 `primecert` 格式、FLINT 的文本格式、CM 的 `.cert1` 和 `.cert2`。
@@ -585,14 +586,25 @@ FLINT 这一半靠 Arb。本库用 `dashu-ball`（3.7），做法一样：在球
 pub trait Engine: Send + Sync {
     /// 对一组同模数的 twist 各检验 mP = O 且 (m/q)P ≠ O，P 由基曲线和 T 定出（5.5）。
     fn check_order(&self, job: &PointJob<'_>, rng: &mut Rng) -> Result<PointOutcome, EngineError>;
+    /// 一批任务的 `check_order`，各层的任务可以混在一起，模数不必相同。默认是一个一个来。
+    fn check_orders(&self, jobs: &[PointJob<'_>], rngs: &mut [Rng]) -> Result<Vec<PointOutcome>, EngineError>;
+    /// 一次给许多任务合算吗。是的话，调度把一层的基曲线一次全交给它；默认不是。
+    fn batches(&self) -> bool;
 }
 ```
 
-- **CPU 引擎**：`point.rs`，点乘照 `point_gr.c` 移植，雅可比坐标加 acc；找点按 5.5 的 Primo 记法，不用 `_ecpp_find_point` 里的开平方。多线程时各条 twist 同时算。它同时是验证器的算术核。
+- **CPU 引擎**：`point.rs`，点乘照 `point_gr.c` 移植，雅可比坐标加 acc；找点按 5.5 的 Primo 记法，不用 `_ecpp_find_point` 里的开平方。多线程时各层同时算，一层里的 twist 逐条试。它同时是验证器的算术核。
 - **GPU 引擎**：`dashu-monty-cuda` 的 x-only 梯乘（6.5），feature `gpu`。
-- **调度**：阶段 2 的每一步是一个任务。GPU 一次拿一步（一个模数一个 ring），CPU 的线程池拿其余的，从一个按位数降序的队列里取：大的给 GPU，小的给 CPU，阈值先定一个值，M4 实测后再调。`ProveOptions::engine` 可以强制只用 CPU 或只用 GPU。每步让 n 缩小大约 log2|D| 位（`prove.md` 的说法），也就是十到二十几位；照这个估，1024 位的证明有几十步，一万位的有几百步。实际的步数在 M3 记录。
+- **调度**：阶段 2 的每一步是一个任务。设计是 GPU 一次拿一步（一个模数一个 ring），CPU 的线程池拿其余的，从一个按位数降序的队列里取：大的给 GPU，小的给 CPU，阈值先定一个值，M4 实测后再调。`ProveOptions::engine` 可以强制只用 CPU 或只用 GPU。每步让 n 缩小大约 log2|D| 位（`prove.md` 的说法），也就是十到二十几位；照这个估，1024 位的证明有几十步，一万位的有几百步。实际的步数在 M3 记录。
 
 **要说清楚的预期。** 两阶段调度下各步的点乘是独立的，128 个核也能并行做，GPU 不一定比全核 CPU 快。GPU 的收益在单步的延迟，和把 CPU 腾出来给扫描和别的任务。划不划算要量（M4 的验收），现在不下结论。
+
+**实现情况（v0.7）。** 量下来了：点乘在证明的时间里占得少，GPU 引擎和 24 线程的 CPU 后端一样快，没有更快（10 的"GPU 引擎"）。所以没有做上面说的混合调度，只做了最简单的形态：
+
+- trait 多了 `check_orders`（一批任务，模数不必相同）和 `batches`。批量入口放在 trait 上，不让引擎自己在内部攒批：攒批就要等，什么时候放、等多久都是调度的事。
+- `realise_chain` 分三段：各层并行准备（最大的层先开工，它最慢）；引擎 `batches()` 为真时，把一个没定的层的基曲线一次全交给 `check_orders`，否则照旧一条 twist 一条 twist 地试（CPU 引擎：随机数的次序没有变；同样的 n、种子、线程数下，证书和改动前只差 `Created` 一行的时间戳，1000 和 2000 位各三个素数、1 和 24 线程都对过）；最后按层收结果、记进度。GPU 引擎因此拿到的是一层的全部 twist（2 到 6 条），层与层之间是并行的几次调用，不是整张证明一次启动（13 的第 4 条）。
+- `EngineChoice` 多了 `Display` 和 `parse`（`auto`、`cpu`、`gpu`、`gpu1`……），`Auto` 是默认值：编了 `gpu` 并且机器上有 GPU 时，从 `AUTO_GPU_BITS`（8192）位起用第一块卡，否则是 CPU；打开 GPU 失败也退回 CPU，不算错。
+- 下行里的模幂（余因子的 BPSW、平方根）没有上 GPU。dashu-monty-cuda 的模幂核（它的 13.8）算一个数不比一个核快：1024 位 1.8 毫秒对 0.36，4096 位 27 对 19；64 个一起算才是 4096 位上 24 线程的 1.9 倍（1024 位上还不到 1）。行下行时各线程各算各的，凑不成批，要接进来得先改扫描的组织。
 
 ### 6.5 GPU 上一步怎么走
 
@@ -607,13 +619,22 @@ FLINT 的次序是先算 [k]P、化成仿射、再算 [q]·(kP)；这里反过�
 
 批量很小（2 到 6 条曲线），远低于 `ladder_capacity`。按 dashu-monty-cuda 的吞吐模型，这时一步的 GPU 时间约等于一条曲线的延迟（没有实测）。GPU 在算的时候，主机的线程算下一步的类多项式根和点。
 
+**实现情况（v0.7）。** 做的和上面有四处不一样：
+
+- 次序照 FLINT：先 [k]P（短），`host::recover_per_modulus` 把 X/Z 化成仿射（一批共用一次模逆），再 [q]·([k]P)（长）。先算 [m]P 再挑 Z ≡ 0 的，候选照样要再算 [k]P 并化成仿射，总位数一样；先短的后长的，第一次下来的 Z 就认出了 [k]P = O 和因子，长的那个从仿射坐标起步。
+- 一个 ring 不限于一个模数的 twists：`Device::ring_per_modulus`（dashu-monty-cuda 的 M5 已经做了）。一批里的 twist 按模数的位数从大到小排，一个 ring 放 `ladder_capacity / 4` 条，梯乘的批量时间到这里还是平的（它的 13.6）。引擎可以收各层混在一起的批（测试里有），证明器是一层一次调用、各层并行，所以一个 ring 里是一个层的 twists（2 到 6 条）。
+- 形状：一批很小，一个 ring 的时间就是一条曲线的延迟，最短的形状是每线程 5 个 limb 上下的（32 个线程封顶），不是 `suggest_ladder` 给的、乘法吞吐最大的那个（`ladder_shape`）。最大的一层的阶检验，1024、2048、4096 位：40、129、496 毫秒；`suggest_ladder` 的形状在 2048 和 4096 位上是 183 和 641 毫秒。
+- 打开 GPU（`Device::new`）要 70 到 170 毫秒，比小证明里全部的阶检验都长，所以一块卡在一个进程里只打开一次（`GpuEngine::new` 的 `DEVICES`）。
+
+没有做的：GPU 算的时候让主机的线程准备下一层（三段是先后走的，6.4）；两块卡；一个 ring 的时间在批量超过 `ladder_capacity / 4` 以后怎么变，这里没有去用。
+
 ### 6.6 x-only 梯乘的可靠性
 
 x-only 梯乘的公式不是完备的：差分加要求 x(Q) ≠ x(R)，倍点要求 y ≠ 0。`kernels/ladder_weier.cuh` 的文件头写了，从 (P, 2P) 出发的梯乘里，这意味着纯量 m 的某个中间前缀 m' 附近有 [j]P = O（j < 2m' + 2）：从那一步起结果没有意义。P 的阶是 m 时只会出现在最后一步；阶不是 m 时（twist 不对，或者 n 是合数）就可能出现在中间。
 
 - **证明器**：n 是素数、P 的阶是 m 时不会碰到。n 是合数时梯乘的结果可能是垃圾，Z ≡ 0 不代表 mP = O。我们不要求证明器对合数严格，理由在下一条。
 - **验证器**：只在 CPU 上，用雅可比坐标加 acc（5.6），对任何 n 都严格：acc 和 n 互素保证每一次求逆在 n 的每个素因子下都合法。`prove` 返回之前一定过一遍验证器，所以不会交出错误的证书。
-- 证明器在主机上多做一个便宜的检查：第二次梯乘的 Z 要可逆（`host::recover` 给 `Affine`），这排除了 kP ≡ O mod p 的情形。
+- 证明器在主机上多做一个便宜的检查：下来的 Z 要么可逆，要么是 0（`host::recover_per_modulus` 给 `Affine` 或 `Zero`），别的一律当因子；这排除了 kP ≡ O mod p 的情形。两个梯乘的 Z 都查。
 
 ### 6.7 并行与随机数
 
@@ -710,9 +731,9 @@ dashu-ecpp/
     ├── realise.rs          阶段 2、调度
     ├── progress.rs         进度文件：日志的读写、回放
     ├── engine/
-    │   ├── mod.rs          Engine trait、PointJob、PointOutcome、Twist
-    │   └── cpu.rs          CPU 引擎
-    │   （gpu.rs            没有做）
+    │   ├── mod.rs          Engine trait、PointJob、PointOutcome、Twist、EngineChoice、按选择建引擎
+    │   ├── cpu.rs          CPU 引擎
+    │   └── gpu.rs          GPU 引擎（feature gpu）：分 ring、两次梯乘、判定
     ├── point.rs            雅可比坐标的点乘和点阶检验，验证器和 CPU 引擎共用
     ├── cert/
     │   ├── mod.rs          Certificate、Step、三类步
@@ -808,9 +829,10 @@ impl Certificate {
     pub fn chain(&self) -> Option<Vec<UBig>>;
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum EngineChoice {
-    Auto,                 // 现在等于 Cpu；有了 GPU 引擎以后按位数分
+    #[default]
+    Auto,                 // 编了 gpu 且有 GPU 时，从 AUTO_GPU_BITS（8192）位起用第一块卡；其余是 CPU
     Cpu,
     Gpu { ordinal: usize },
 }
@@ -907,20 +929,24 @@ pub enum PointOutcome {
 
 pub trait Engine: Send + Sync {
     fn check_order(&self, job: &PointJob<'_>, rng: &mut Rng) -> Result<PointOutcome, EngineError>;
+    fn check_orders(&self, jobs: &[PointJob<'_>], rngs: &mut [Rng]) -> Result<Vec<PointOutcome>, EngineError>;
+    fn batches(&self) -> bool;
 }
 
-pub struct CpuEngine;   // 验证器的算术，twists 逐条试
+pub struct CpuEngine;   // 验证器的算术，twists 逐条试，batches() 是 false
+pub struct GpuEngine;   // feature gpu；一批 twists 分给几个 ring，两次梯乘
+pub const AUTO_GPU_BITS: usize = 8192;
 ```
 
 命令行（`examples/ecpp.rs`，一个例子程序，不是单独的 crate）：
 
 ```text
-cargo run --release --example ecpp -- prove [--threads N] [--seed S] [--tdivexp E] [--out FILE] NUMBER
+cargo run --release --example ecpp -- prove [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--out FILE] NUMBER
 cargo run --release --example ecpp -- verify [--threads N] FILE
-cargo run --release --example ecpp -- is-prime NUMBER
+cargo run --release --example ecpp -- is-prime [--engine auto|cpu|gpu[N]] NUMBER
 ```
 
-数是十进制，或者带 `0x` 的十六进制。`prove` 把证书写到 `FILE`（`-` 或不给是标准输出），写之前自己验证一遍；退出码 0 是素数，1 是合数或证书无效，2 是命令行不对。计时用 `examples/timing.rs`：`cargo run --release --example timing -- [threads] [bits...]`。
+数是十进制，或者带 `0x` 的十六进制。`prove` 把证书写到 `FILE`（`-` 或不给是标准输出），写之前自己验证一遍；退出码 0 是素数，1 是合数或证书无效，2 是命令行不对。计时用 `examples/timing.rs`：`cargo run --release --example timing -- [threads] [--engine cpu|gpu[N]] [bits...]`。
 
 ## 9. 依赖与构建
 
@@ -972,11 +998,11 @@ M2 是风险最高的一步：它换掉了 FLINT 的数值基础，不过 dashu-
 | M1 | 完成 | `point.rs`、`cert/`、`verify.rs`。Primo 自己认不认我们写的证书还要你试（13 的第 1 条） |
 | M2 | 完成 | `classpoly/{numeric,hilbert,weber,tower,genus}.rs`、`poly/`、`qfb.rs`。H_−91544 和 PARI 一致，用时 3.6 秒（release；h = 500 的那个 55 秒，测试默认忽略） |
 | M3 | 完成 | `disc.rs`、`scan.rs`、`downrun.rs`、`realise.rs`、`engine/cpu.rs`、`prove.rs`；验收在 11.5，计时在下面和 README |
-| M4 | 没做 | 没有这台机器能用的 GPU；`Engine` 这个边界留好了，`EngineChoice::Gpu` 现在返回错误 |
+| M4 | 做了第一步 | `engine/gpu.rs`：阶检验走 dashu-monty-cuda 的梯乘，一层一批；`--engine gpu`，`auto` 从 8192 位起用 GPU。效果量了（下面"GPU 引擎"）：和 24 线程的 CPU 后端一样快。没做：CPU 和 GPU 的混合调度、GPU 算的时候主机准备下一层、下行的模幂上 GPU、16384 位的评估 |
 | M5 | 完成 | `classpoly/kummer.rs`。Kummer 数据只在代价上划算时建（5.4），精度按分子的大小一次定够；FLINT 的 Kummer 用例都有测试（`the_kummer_descents`）。8192 位的计时在下面 |
 | M6 | 完成 | `examples/ecpp.rs`；磁盘缓存 `classpoly/store.rs`（6.3）；断点续算 `progress.rs`（6.1），`descend` 只跑阶段 1。FactorDB 收不收我们写的证书还没试（13 的第 2 条） |
 
-每个里程碑完成时 `cargo test` 在 debug 和 release 下都通过，`cargo clippy --all-targets` 没有警告。
+每个里程碑完成时 `cargo test` 在 debug 和 release 下都通过，`cargo clippy --all-targets` 没有警告。M4 的第一步（v0.7）只在 release 下跑：96 项通过、2 项忽略，带 `gpu` feature 并开着 GPU（`DASHU_ECPP_TEST_GPU=1`）时 101 项通过、2 项忽略。
 
 **计时（release，2×Xeon Gold 6462C，`available_parallelism` 给的是 24）。** 随机素数（最高三位是 1），`examples/timing.rs` 的 `ECPP_TIMING_SEED` 取 1、2、3：24 线程每个位数三个；单线程的 1024 和 2048 位三个，3000 和 4096 位各一个（种子 1）。表里是最短到最长。
 
@@ -1009,6 +1035,33 @@ M2 是风险最高的一步：它换掉了 FLINT 的数值基础，不过 dashu-
 - 时间花在哪（4096 位）：24 线程时建池 3 秒，下行 14 到 19 秒，实现 3 到 10 秒。下行的一半上下是余因子的 BPSW，其余是平方根（2.3 秒）、剩余树连乘积树（2.7 秒）和 Cornacchia（1.3 秒）（5.2）。单个素数的实现取决于最贵的那一步（多项式幂求根），各步并行，压不平。单线程（种子 1）时下行 170 秒、实现 60 秒（档 0，和 v0.6 走的是同一条路径，总时间 243 对 272 秒的差来自宿主机负载波动）。
 - 磁盘缓存对 3000 和 4096 位的证明没有可测的提速（6.3）。
 - 测量的条件：v0.6 的对照实验期间，这个容器里另有一个约 10 核的作业，和测试共用 24 核的配额，单个的数有正负 5% 到 8% 的出入；表里的数取整了。
+
+**GPU 引擎（v0.7，2026-12-20）。** 机器同上，外加一块 L20（两张卡里的第一张，92 个 SM）。素数是 `examples/timing.rs` 的随机素数（`ECPP_TIMING_SEED` 取 2026、2027、2028），三方证明的是同一批数；表里是最短到最长。
+
+| 位数 | 步数 | CPU 后端，24 线程 | GPU 后端，24 线程 + L20 | CPU 后端，1 线程 | CM 0.4.3，1 线程 |
+|---|---|---|---|---|---|
+| 1000 | 29 到 35 | 0.34 到 0.54 秒 | 0.49 到 0.60 秒 | 0.62 到 1.05 秒 | 0.55 到 0.89 秒 |
+| 2000 | 64 到 67 | 1.56 到 1.85 秒 | 1.56 到 1.95 秒 | 7.5 到 9.3 秒 | 6.5 到 8.6 秒 |
+| 5000 | 147 到 171 | 31.0 到 37.0 秒 | 30.4 到 36.1 秒 | 334 到 455 秒 | 185 到 236 秒 |
+
+- **口径。** 我们的时间是 `prove` 的全部，返回前自己的验证算在里面（1000 位 6 毫秒，2000 位 36 到 39 毫秒，5000 位 0.7 到 0.9 秒）；`timing` 报的 `verified in` 是它又验了一遍。GPU 后端的证书和 CPU 后端的相同（同种子、同线程数）。1 线程的证书和 24 线程的不同（步数随线程数变，6.7），数是同一批。CM 是本机从源码编的 0.4.3（GMP 6.3、MPFR 4.2.1、MPC 1.3.1、mpfrcx 0.6.3、PARI 2.15.4，没带 FLINT），`ecpp -n N -v -f FILE`，单线程，时间是从头起到退出的墙钟，一个跑完再跑下一个，不含对证书的验证。它 `-f` 的文件在时会接着 `FILE.cert1`、`FILE.cert2` 往下算，重跑要先删掉这几个文件。
+- **时间花在哪**（24 线程）：
+
+| 位数 | 下行 | 实现，CPU 后端 | 实现，GPU 后端 | 最大的一层的阶检验，CPU / GPU |
+|---|---|---|---|---|
+| 1000 | 0.26 到 0.35 秒 | 0.06 到 0.18 秒 | 0.08 到 0.19 秒 | 5.6 到 11 毫秒 / 32 到 33 毫秒 |
+| 2000 | 1.07 到 1.26 秒 | 0.33 到 0.43 秒 | 0.30 到 0.46 秒 | 36 到 73 毫秒 / 95 到 96 毫秒 |
+| 5000 | 19.3 到 25.3 秒 | 7.9 到 8.0 秒 | 6.4 到 7.5 秒 | 0.44 到 0.88 秒 / 0.60 秒 |
+
+  "最大的一层的阶检验"是 `report` 里那一行：这一层从第一条 twist 开工到最后一条算完的墙钟（合批的引擎记的是那次调用的时间）。两个后端都是 24 线程，所以 CPU 这一列是该层的两三条 twist 并行的时间。同一层全部的实现在 1.35 到 2.07 秒（5000 位）。
+
+- **看出来的。**
+  1. GPU 后端和 24 线程的 CPU 后端一样快，没有更快。5000 位上实现阶段少 0.4 到 1.6 秒，占证明的 1% 到 4%；2000 位上没有差别；1000 位上慢 0.02 到 0.14 秒，是打开 GPU（70 到 170 毫秒）和每层的往返：一层 35 到 39 毫秒，CPU 是 12 到 16（一条 1000 位的梯乘就要 23 毫秒）。最大的一层单看，GPU 的 0.60 秒比三个数里两个的 CPU 还慢（0.44、0.88、0.88 秒）：L20 上一条 5000 位的梯乘不比一个核上的短多少，赚的只是"一个层的几条 twist 一起算"。
+  2. 点乘不是瓶颈。24 线程时下行占 5000 位证明的三分之二（19 到 25 秒，里面是余因子的 BPSW、平方根和剩余树，点乘没有份）；实现 8 秒里，GPU 后端省下的 0.4 到 1.6 秒就是阶检验在墙钟里的全部，其余是类多项式求根。
+  3. 单线程时阶检验的份量重一些，GPU 省的也多一些，仍在十分之一以内。同一个数、同一条链（种子 2026，1 线程），GPU 后端对 CPU 后端：5000 位 309 秒对 334（实现 71 对 95，下行一样是 219），2000 位 7.1 秒对 7.8，1000 位 0.66 秒对 0.62（开 GPU 的开销比省下的多）。`Auto` 的阈值是照多核机器定的，核少的机器从两千位起就该自己选 `--engine gpu`（13 的第 5 条）。
+  4. 和 CM 比，单线程对单线程：1000 位慢 1.1 到 1.7 倍，2000 位 1.1 到 1.2 倍，5000 位 1.8 到 2.1 倍（种子 2026 是 334 秒对 190：下行 219 对 103，实现 95 对 87）。24 线程对它的单线程，同一个数：1000 位快 1.2 到 1.6 倍，2000 位 4.2 到 4.6 倍，5000 位 5.1 到 6.5 倍。CM 的链短（5000 位 119 到 123 步，我们 144 到 171），它的池大（5000 位用到 |D| 到 2^24，类数上界也大得多；13 的第 9 条）。CM 带上 FLINT 会快多少没有量。
+  5. 所以 M4 剩下的部分（混合调度、GPU 和主机重叠）在这台机器上至多再省百分之几。GPU 要在证明里有份，一处是下行的模幂（先把扫描改成成批的，6.4），一处是核少的机器。
+- 测量时机器是空闲的（另一两个核上有单线程的作业在跑），GPU 没有别的用户。
 
 **比 FLINT 慢在哪。** 大数的乘除（dashu-int 0.6.3 已经有 NTT 乘法和分治除法，但常数比 GMP/FLINT 大几倍）、BPSW、球算术里的 `exp_pi_i`（2500 位 0.5 到 1 毫秒）。试除指数因此比 FLINT 的表低（6.9）。
 
@@ -1059,6 +1112,13 @@ M2 是风险最高的一步：它换掉了 FLINT 的数值基础，不过 dashu-
 - 同一批 (曲线, 点, m, q) 在 CPU 引擎和 GPU 引擎上的结果一致。
 - 效果评估在 GPU 空闲时做，记录总时间、每步的时间、GPU 和 CPU 各拿了多少步。
 
+**做过的（v0.7）。** 只在 release 下跑；GPU 用 `DASHU_ECPP_TEST_DEVICE` 选（默认 0）。
+
+- `engine/gpu.rs`：`the_outcomes_are_the_cpu_s`，200、330、512、1000 位的真实链上，各层全部基曲线的 twists 混成一批，结果和 CPU 引擎逐个相同（两头都找到了、都没找到、第一条和第二条、几个基曲线的层都有）；再一个 ring 只放一条 twist（每个模数自己的 ring）对一遍。`degenerate_twists`：l ≡ 0 的 twist 跳过，结果是 `WrongOrder`；合数模数（一层的 n 乘一个素数）两个引擎都给 `Composite`。`the_shapes_of_the_ladders`：形状的规则（8192 位以下是每线程 5 个 limb，32 个线程封顶；再往上等于 `suggest_ladder`；超过最大的形状是 `None`）。`auto_takes_the_gpu_from_its_size_on`：阈值上 `Auto` 和 `Gpu` 建的引擎合批，阈值下和 `Cpu` 的不合批。
+- `realise.rs`：`levels_are_independent`，一个把 `batches()` 说成真的 CPU 引擎包装（一层的基曲线一次全给它）和原来的 CPU 引擎，各层给出的步相同。
+- `prove.rs`：`the_gpu_engine_gives_the_cpu_certificate`，300、600、1040 位，1 和 2 线程，GPU 引擎的证书和 CPU 引擎的相同，`Auto` 在这些位数上等于 CPU。
+- 效果评估：GPU 空闲，1000、2000、5000 位，数在 10 的"GPU 引擎"。混合调度没有做，"GPU 和 CPU 各拿了多少步"没有可记的；1024 到 16384 位的全面比较没有做，16384 位一个证明要一个钟头上下。
+
 ### 11.7 M5、M6
 
 - Kummer 数据：坐标按逆矩阵取回原值，舍入到代数整数（`kummer.rs` 的 `the_coordinates_take_the_values_back`、`rounding_to_the_order`）；FLINT `t-class_poly_tower.c` 里的判别式上，带数据和不带数据的塔给出同样的根（`tower.rs` 的 `the_discriminants_of_flint_tests`、`the_kummer_descents`：在 F_n 里、在 F_(n²) 里、p² 整除 n − 1 时的离散对数、数据用不上的 n 和 j）；分子比类多项式高的 −1996332 一次建成（`the_kummer_data_are_built_at_their_size`，只在 release 下跑，debug 太慢）。
@@ -1093,8 +1153,8 @@ M2 是风险最高的一步：它换掉了 FLINT 的数值基础，不过 dashu-
 1. Primo 4.3.3 认不认本库写的证书；认的话 `Version`、`WebSite`、`ID`、`Created`、`[Running Times]`、`File=` 怎么写才稳妥。Primo 只有图形界面，只有 Linux x86-64，这一条要你来跑。M1 就试，不用等证明器：先用改写成 Primo 格式的 CM 示例证书（11.4）。
 2. FactorDB 的证书上传收不收没有 `[Signature]` 的 Primo 格式。
 3. twists 的选取（5.5）：D = −4、−3 时用一次模幂算剩余特征，先把该用哪条定下来，把平均 2.5 次、3.5 次全长点乘降到 1 次。没有做，现在是逐条试。
-4. 跨步合批：阶段 2 的全部点乘放进一次启动，需要 dashu-monty-cuda 的逐实例模数（它的 M5）。到那时本库的 GPU 路径只改调度，不改协议。
-5. GPU 启用的位数阈值，M4 量完再定。
+4. 跨步合批：阶段 2 的全部点乘放进一次启动，需要 dashu-monty-cuda 的逐实例模数（它的 M5）。到那时本库的 GPU 路径只改调度，不改协议。做了一半（v0.7）：逐实例模数有了，trait 加了 `check_orders`，GPU 引擎一个 ring 里放一层的 twists（可以跨模数）；整张证明一次启动没有做，层与层是并行的几次调用（6.4）。
+5. GPU 启用的位数阈值，M4 量完再定。定了（v0.7）：`AUTO_GPU_BITS = 8192`。一条梯乘的延迟到 8192 位才比一个核短（1100 对 1745 毫秒，dashu-monty-cuda 的 13.6）；多核机器上之下打开 GPU 的 70 到 170 毫秒和每层的往返都比省下的多（10）。单线程的机器上 2000 位起 GPU 后端就快 7% 到 9%，阈值没有为它下调（`Auto` 现在不看线程数），那种机器自己选 `--engine gpu`。
 6. 要不要加 γ2、γ3 和简单 η 商作为类不变量（高度因子 3、2、到 24）。奇 D 用不上 Weber 时它们比 j 便宜。v0.1 不做。
 7. FLINT 注释里"还没做"的那一项：把类数几百、素因子都很小的判别式大量放进池里（代价上界 60，更大的 Dmax）。它说这要重新调批的策略。没有动：2500 位以上的大池（代价上界 20）只比小池多百分之几的判别式（4096 位：4010 对 4209）；有了 Kummer 数据，类数大的塔在 5、7、11、13 次的层上便宜了，这一项值得再看。代价模型取 min(塔的代价, 属域因子的代价) 那一点改掉了：现在的模型照实际的路径算（5.1）。
 8. 磁盘缓存和断点续算做成了 6.3 和 6.1 说的样子。缓存对 3000 位以上的证明没有可测的提速（6.3），要不要留着由你定；没做的：缓存的清理和上限（目录只长不消，一份 4096 位的证明写 1 到 2 兆）；并发的两个证明写同一个目录是安全的（先写临时文件再改名），但会各算一遍；进度文件里没有备选表，恢复后恢复点以下的链可能不同。

@@ -15,9 +15,13 @@
 //! then has the scan see the next size, instead of the descent starting
 //! over.
 //!
-//! There is a CPU engine only ([`EngineChoice::Gpu`] is an error).  The
-//! levels of a class field tower are descended by Kummer theory where that
-//! pays, from [`params::KUMMER_BITS`] on, and by polynomial powers else.
+//! The point multiplications of the prover are done by an
+//! [`engine::Engine`]: the CPU ([`engine::CpuEngine`]), or with the `gpu`
+//! feature the GPU ([`engine::GpuEngine`]), which takes the order checks of
+//! the base curves of a step in one batch; [`EngineChoice::Auto`] picks by
+//! the size of the number.  The levels of a class field tower are descended by Kummer
+//! theory where that pays, from [`params::KUMMER_BITS`] on, and by
+//! polynomial powers else.
 //!
 //! The class polynomial data can be kept in a directory between the proofs
 //! ([`ProveOptions::cache_dir`]), and the progress of a proof in a file, so

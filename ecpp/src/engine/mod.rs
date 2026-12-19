@@ -2,15 +2,21 @@
 //! step, by multiplying points.
 //!
 //! The arithmetic of a step is the verifier's ([`crate::point`]); an engine
-//! only decides where it runs.  The certificate never depends on an engine
-//! being right: [`crate::prove`] verifies what it returns.
+//! only decides where it runs: the CPU, or with the `gpu` feature the ladders
+//! of dashu-monty-cuda ([`GpuEngine`]), which take the checks of many steps
+//! together.  The certificate never depends on an engine being right:
+//! [`crate::prove`] verifies what it returns.
 
 use crate::error::EngineError;
 use crate::rng::Rng;
 use crate::{IBig, UBig};
 
 mod cpu;
+#[cfg(feature = "gpu")]
+mod gpu;
 pub use cpu::CpuEngine;
+#[cfg(feature = "gpu")]
+pub use gpu::GpuEngine;
 
 /// A curve to try for a step, in Primo's notation: the base curve
 /// y^2 = x^3 + a x + b, and the abscissa t.  The point is (t l, l^2) on the
@@ -59,13 +65,37 @@ pub trait Engine: Send + Sync {
     /// as independent of each other.  The point of a twist with
     /// l = t^3 + a t + b = 0 modulo n is skipped.
     fn check_order(&self, job: &PointJob<'_>, rng: &mut Rng) -> Result<PointOutcome, EngineError>;
+
+    /// [`check_order`](Self::check_order) on every job of a batch, the
+    /// outcome of each in the order of the jobs.  An engine for which many
+    /// checks together cost less than one by one runs them together here
+    /// and says so by [`batches`](Self::batches).
+    fn check_orders(&self, jobs: &[PointJob<'_>], rngs: &mut [Rng]) -> Result<Vec<PointOutcome>, EngineError> {
+        assert_eq!(jobs.len(), rngs.len(), "one generator for every job");
+        jobs.iter().zip(rngs.iter_mut()).map(|(job, rng)| self.check_order(job, rng)).collect()
+    }
+
+    /// Whether [`check_orders`](Self::check_orders) is worth being given
+    /// every check there is at once: the prover then prepares all the curves
+    /// of its steps before asking for any outcome.  The jobs are independent,
+    /// so the outcomes are the same either way.
+    fn batches(&self) -> bool {
+        false
+    }
 }
 
+/// From this many bits on, [`EngineChoice::Auto`] takes the GPU: below, one
+/// order check costs more on the GPU than on a CPU core, and opening the
+/// GPU more than all the checks of a small proof (PLAN.md, the record of
+/// the GPU engine).
+pub const AUTO_GPU_BITS: usize = 8192;
+
 /// The engine of a proof.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum EngineChoice {
-    /// The CPU, and the GPU by the size of the steps when the `gpu` feature
-    /// is built in.
+    /// For a number of at least [`AUTO_GPU_BITS`] bits, the first GPU when
+    /// the `gpu` feature is built in and there is one; else the CPU.
+    #[default]
     Auto,
     /// The CPU only.
     Cpu,
@@ -73,10 +103,60 @@ pub enum EngineChoice {
     Gpu { ordinal: usize },
 }
 
-/// The engine for a proof.
-pub(crate) fn engine(choice: &EngineChoice) -> Result<Box<dyn Engine>, EngineError> {
-    match choice {
-        EngineChoice::Auto | EngineChoice::Cpu => Ok(Box::new(CpuEngine)),
-        EngineChoice::Gpu { .. } => Err(EngineError("this build has no GPU engine: the gpu feature is off".to_string())),
+impl std::fmt::Display for EngineChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EngineChoice::Auto => write!(f, "auto"),
+            EngineChoice::Cpu => write!(f, "cpu"),
+            EngineChoice::Gpu { ordinal } => write!(f, "gpu{ordinal}"),
+        }
     }
+}
+
+impl EngineChoice {
+    /// The choice named on the command line: `auto`, `cpu`, `gpu` (the
+    /// first GPU) or `gpu` followed by a number.
+    pub fn parse(name: &str) -> Option<Self> {
+        let choice = match name {
+            "auto" => EngineChoice::Auto,
+            "cpu" => EngineChoice::Cpu,
+            "gpu" => EngineChoice::Gpu { ordinal: 0 },
+            other => EngineChoice::Gpu { ordinal: other.strip_prefix("gpu")?.parse().ok()? },
+        };
+        Some(choice)
+    }
+}
+
+/// The engine for a proof of a number of `bits` bits.
+pub(crate) fn engine(choice: &EngineChoice, bits: usize) -> Result<Box<dyn Engine>, EngineError> {
+    match choice {
+        EngineChoice::Auto => Ok(auto(bits)),
+        EngineChoice::Cpu => Ok(Box::new(CpuEngine)),
+        EngineChoice::Gpu { ordinal } => gpu(*ordinal),
+    }
+}
+
+/// What [`EngineChoice::Auto`] is for a number of `bits` bits.
+#[cfg(not(feature = "gpu"))]
+fn auto(_bits: usize) -> Box<dyn Engine> {
+    Box::new(CpuEngine)
+}
+
+#[cfg(feature = "gpu")]
+fn auto(bits: usize) -> Box<dyn Engine> {
+    // a machine without a usable GPU is not an error: the CPU does
+    if bits < AUTO_GPU_BITS {
+        return Box::new(CpuEngine);
+    }
+    GpuEngine::new(0).map(|gpu| Box::new(gpu) as Box<dyn Engine>).unwrap_or_else(|_| Box::new(CpuEngine))
+}
+
+#[cfg(not(feature = "gpu"))]
+fn gpu(_ordinal: usize) -> Result<Box<dyn Engine>, EngineError> {
+    Err(EngineError("this build has no GPU engine: the gpu feature is off".to_string()))
+}
+
+#[cfg(feature = "gpu")]
+fn gpu(ordinal: usize) -> Result<Box<dyn Engine>, EngineError> {
+    Ok(Box::new(GpuEngine::new(ordinal)?))
 }
