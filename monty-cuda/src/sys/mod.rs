@@ -27,6 +27,8 @@ pub(crate) enum Op {
     MulSmall,
     /// r = a mod N, optionally out of Montgomery form, optionally zero flags.
     Reduce,
+    /// r = a^e mod N, the whole bit loop (`dmc_pow` in kernels/pow.cuh).
+    Pow,
     /// The ladder on a Montgomery curve (`dmc_ladder` in kernels/ladder.cuh).
     MLadder,
     /// The ladder on a Weierstrass curve.
@@ -35,7 +37,7 @@ pub(crate) enum Op {
 
 impl Op {
     /// The kernels every variant has.
-    const ELEMENTWISE: [Op; 4] = [Op::Mul, Op::Lin, Op::MulSmall, Op::Reduce];
+    const ALWAYS: [Op; 5] = [Op::Mul, Op::Lin, Op::MulSmall, Op::Reduce, Op::Pow];
 
     /// Whether the kernel needs [`Ladder`].
     pub(crate) fn is_ladder(self) -> bool {
@@ -44,11 +46,12 @@ impl Op {
 }
 
 /// Every operation with the part of the kernel names.
-pub(crate) const OPS: [(Op, &str); 6] = [
+pub(crate) const OPS: [(Op, &str); 7] = [
     (Op::Mul, "mul"),
     (Op::Lin, "lin"),
     (Op::MulSmall, "mul_small"),
     (Op::Reduce, "reduce"),
+    (Op::Pow, "pow"),
     (Op::MLadder, "mladder"),
     (Op::WLadder, "wladder"),
 ];
@@ -102,11 +105,26 @@ pub(crate) struct Ladder {
 // No padding where the C struct has none.
 const _: () = assert!(std::mem::size_of::<Ladder>() == 64);
 
+/// The power kernel's parameter block: `struct dmc_pow` in kernels/pow.cuh.
+/// The pointer is a device address.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Pow {
+    /// The exponents: `e_words` little-endian words per instance.
+    pub e_bits: u64,
+    pub e_words: u32,
+    /// Rounds: the bit length of the longest exponent.
+    pub b_count: u32,
+}
+
+// No padding where the C struct has none.
+const _: () = assert!(std::mem::size_of::<Pow>() == 16);
+
 /// The kernels of one (family, L), loaded.
 pub(crate) struct ModuleSet {
     shape: Shape,
-    /// The elementwise kernels, indexed by [`Op::ELEMENTWISE`].
-    funcs: [CudaFunction; 4],
+    /// The kernels every variant has, indexed by [`Op::ALWAYS`].
+    funcs: [CudaFunction; 5],
     /// The ladder kernels, when the variant was built with them.
     ladders: Option<[CudaFunction; 2]>,
 }
@@ -133,8 +151,8 @@ impl ModuleSet {
                 other => Error::Driver(DriverError(other)),
             })
         };
-        let funcs = match Op::ELEMENTWISE.map(load) {
-            [a, b, c, d] => [a?, b?, c?, d?],
+        let funcs = match Op::ALWAYS.map(load) {
+            [a, b, c, d, e] => [a?, b?, c?, d?, e?],
         };
         let ladders = if variant.ladders {
             Some([load(Op::MLadder)?, load(Op::WLadder)?])
@@ -161,10 +179,7 @@ impl ModuleSet {
                     max_l: LADDER_MAX_L,
                 })
         } else {
-            let index = Op::ELEMENTWISE
-                .iter()
-                .position(|o| *o == op)
-                .expect("an op");
+            let index = Op::ALWAYS.iter().position(|o| *o == op).expect("an op");
             Ok(&self.funcs[index])
         }
     }
@@ -195,27 +210,26 @@ pub(crate) fn driver_version() -> Result<u32, Error> {
 }
 
 /// Launches `func` for `blocks` blocks of [`TPB`] threads on `stream` with
-/// the parameters `frame`, `ladder` (if any) and the TPI.  They are copied
-/// at launch.
+/// the parameters `frame`, a parameter block (`block`, for the kernels that
+/// take one: a [`Ladder`] or a [`Pow`]) and the TPI.  They are copied at
+/// launch.
 pub(crate) fn launch(
     ctx: &Arc<CudaContext>,
     stream: &CudaStream,
     func: &CudaFunction,
     frame: &Frame,
-    ladder: Option<&Ladder>,
+    block: Option<*const c_void>,
     tpi: u32,
     blocks: u32,
 ) -> Result<(), Error> {
     ctx.bind_to_thread().map_err(Error::Driver)?;
     let mut tpi = tpi;
-    // the frame and the TPI for every kernel; the ladder block in between
+    // the frame and the TPI for every kernel; the block in between
     let frame_ptr = (frame as *const Frame).cast::<c_void>().cast_mut();
     let tpi_ptr = (&mut tpi as *mut u32).cast::<c_void>();
-    let ladder_ptr = ladder.map_or(std::ptr::null_mut(), |p| {
-        (p as *const Ladder).cast::<c_void>().cast_mut()
-    });
-    let (mut two, mut three) = ([frame_ptr, tpi_ptr], [frame_ptr, ladder_ptr, tpi_ptr]);
-    let args: &mut [*mut c_void] = match ladder {
+    let block_ptr = block.map_or(std::ptr::null_mut(), |p| p.cast_mut());
+    let (mut two, mut three) = ([frame_ptr, tpi_ptr], [frame_ptr, block_ptr, tpi_ptr]);
+    let args: &mut [*mut c_void] = match block {
         Some(_) => &mut three,
         None => &mut two,
     };

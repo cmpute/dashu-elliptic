@@ -30,8 +30,9 @@ memory access on top of gpu_mont.cuh), kernels/elementwise.cuh,
 kernels/ladder.cuh (the loop shared by the two ladders; it keeps the
 reference's conventions: the state (aX, aZ, bX, bZ) and the entry
 (P, 2P)), kernels/ladder_weier.cuh (the x-only ladder on a short
-Weierstrass curve, which GMP-ECM does not have), kernels/inst.cu, build.rs
-and everything under src/.
+Weierstrass curve, which GMP-ECM does not have), kernels/pow.cuh (the
+modular power: square and multiply, the factor chosen by a select),
+kernels/inst.cu, build.rs and everything under src/.
 
 Dependencies (not included): dashu-int and dashu-base (MIT OR Apache-2.0),
 cudarc (MIT OR Apache-2.0), the CUDA toolkit (NVIDIA license; only nvcc is

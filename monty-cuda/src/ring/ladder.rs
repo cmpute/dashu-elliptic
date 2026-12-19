@@ -200,7 +200,7 @@ impl MontgomeryRing {
         };
         let mut frame = self.frame(count);
         frame.d = curve.mode;
-        self.launch_ladder(s, op, &frame, Some(&params), padded)?;
+        self.launch_with(s, op, &frame, Some(&params), padded)?;
         drop((keep_s, keep_state, keep_d, keep_c, keep_rx, keep_rz));
         Ok((
             self.buf(rx, count, Level::Lazy2),

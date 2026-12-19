@@ -421,35 +421,10 @@ impl MontgomeryRing {
     }
 }
 
-/// Powers, inverses and gcds: on the host, with dashu.  The values come
-/// down, are taken mod N, and go up again.
+/// Inverses and gcds: on the host, with dashu.  The values come down, are
+/// taken mod N, and go up again.  (Powers are a kernel:
+/// [`MontgomeryRing::pow`].)
 impl MontgomeryRing {
-    /// a^exp mod N for every instance, each with its own exponent (of any
-    /// size); in Montgomery form at level [`Level::Lazy2`].  Operands at
-    /// any level.
-    pub fn pow<'r>(
-        &'r self,
-        s: &Arc<CudaStream>,
-        a: &MontgomeryBuf<'r>,
-        exp: &[UBig],
-    ) -> Result<MontgomeryBuf<'r>, Error> {
-        self.check(a)?;
-        if exp.len() != a.len() {
-            return Err(Error::LengthMismatch {
-                a: a.len(),
-                b: exp.len(),
-            });
-        }
-        let ys: Vec<UBig> = self
-            .to_ubig(s, a)?
-            .iter()
-            .zip(exp)
-            .enumerate()
-            .map(|(i, (x, e))| crate::host::pow_mod(x, e, self.modulus_of(i)))
-            .collect();
-        self.from_ubig(s, &ys)
-    }
-
     /// The inverse of every value mod N, in Montgomery form at level
     /// [`Level::Lazy2`]; and, per instance, whether there was none because
     /// the value and N have a common factor (the buffer holds 0 there: take

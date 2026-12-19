@@ -2,7 +2,7 @@
 
 dashu-int `monty` 模块的 CUDA 批量后端：一批数在 GPU 上同时做 Montgomery 模乘、模加这类运算，模数和数值进出库都用 `dashu_int::UBig`。设备端算术来自 GMP-ECM 的 GPU stage 1 分支（`kernels/gm/gpu_mont.cuh`，原样 vendor）。
 
-状态：M0 到 M4 完成（见 [PLAN.md](PLAN.md)）。有逐元素运算、两种曲线的梯乘（Montgomery 曲线给 ECM，短 Weierstrass 曲线给 ECPP）、主机侧的数论收尾，以及 ECM、ECPP 两个示例。M4 之后的效果评估已在空闲的 L20 上做完（[PLAN.md](PLAN.md) 的 13.6），跨模数合批也加了（13.7）；M5 的运行时选型基准还没做。
+状态：M0 到 M4 完成（见 [PLAN.md](PLAN.md)）。有逐元素运算、模幂、两种曲线的梯乘（Montgomery 曲线给 ECM，短 Weierstrass 曲线给 ECPP）、主机侧的数论收尾，以及 ECM、ECPP 两个示例。M4 之后的效果评估已在空闲的 L20 上做完（[PLAN.md](PLAN.md) 的 13.6），跨模数合批也加了（13.7）；模幂内核的测量在 13.8；M5 的运行时选型基准还没做。
 
 ## 模型
 
@@ -13,7 +13,8 @@ dashu-int `monty` 模块的 CUDA 批量后端：一批数在 GPU 上同时做 Mo
 - **结果不约减到 N 以下**，只保证低于 2N、3N 或 4N（见 `Level`）。`mul`、`sqr`、`reduce`、`is_zero` 接受任何级别；`add`、`sub`、`dbl`、`neg`、`mul_small` 要求输入低于 2N，遇到更宽的输入库会自己先约减。
 - `mul_small(a, d)` 算的是 a · d / 2³² mod N（一次行乘，便宜），不是 a · d。它是给"系数以 d / 2³² 的形式给出"的场合准备的，比如 Suyama 曲线的 a24 = σ / 2³²。
 - `ladder`：一次内核启动跑完整个纯量乘，见下。
-- `pow`、`inv`、`gcd` 在 ring 上有，但 v0.1 是在主机上算的（下载、dashu、上传）。`host` 模块直接给出这几个数论函数和 ECM、ECPP 的收尾（`recover`、`recover_per_modulus`）。
+- `pow`：一次内核启动跑完整个模幂，每个实例自己的指数，见下面的“模幂”。
+- `inv`、`gcd` 在 ring 上有，但是在主机上算的（下载、dashu、上传）。`host` 模块直接给出这几个数论函数（模幂的主机版 `pow_mod` 也在）和 ECM、ECPP 的收尾（`recover`、`recover_per_modulus`）。
 - 一个 ring 可以只有一个模数（所有实例共用），也可以有几个（每个实例自己的），见下面的“多个模数”。
 
 ## 梯乘
@@ -67,11 +68,33 @@ let points = host::recover_per_modulus(&ring.to_ubig(&stream, &x)?,
 
 `examples/ecpp_batch.rs` 是这个用法：几个 N，每个几个 D，[s]P 一批，[q]([s]P) 一批。
 
+## 模幂
+
+```rust
+use dashu_monty_cuda::{shape, Device, UBig};
+
+let dev = Device::new(0)?;
+let stream = dev.default_stream();
+
+// 素性筛的一批候选：每个候选一个模数，各算 2^(N-1) mod N
+let ring = dev.ring_per_modulus(&candidates, shape::suggest(candidates[0].bit_len()))?;
+let base = ring.from_ubig(&stream, &vec![UBig::from(2u8); candidates.len()])?;
+let exps: Vec<UBig> = candidates.iter().map(|n| n - UBig::from(1u8)).collect();
+let powers = ring.pow(&stream, &base, &exps)?;          // 一次启动
+let one = UBig::from(1u8);
+let passes: Vec<bool> = ring.to_ubig(&stream, &powers)?.iter().map(|p| *p == one).collect();
+```
+
+- `pow(a, exp)`：每个实例算 `a[i]^exp[i] mod N`，每实例一个自己的指数，长度任意。底可以是任何级别的缓冲区，结果在 Montgomery 形式、`Level::Lazy2`；指数为 0 给 1。一个模数的 ring 和多个模数的 ring 都行。
+- 一次启动跑完整个批。内核从最高位往下做固定轮数（最长指数的位数）的 square-and-multiply：r ← r² · (这一位是 1 取 a，是 0 取 1)。乘法要求一组线程步调一致，所以不按位分支，因子用 select 选；指数短的实例在自己最高位以上都是 0 位，原地不动。每轮两次大数乘。
+- 时间是一条链的延迟：批量不大时总时间和批量无关（4096 位上 1 个和 256 个实例都是 59 ms），批量上去了才按波次涨。主机版 `host::pow_mod` 还在，给单个数和收尾用。
+- **划不划算看位数和批量。** 一条链的延迟比主机单核慢（L20 对 dashu：1024 位 3.9 ms 对 0.35 ms，4096 位 59 ms 对 19 ms，20000 位 2.7 s 对 1.8 s），所以要一批里实例够多才赢。64 个一批：1024 位主机快 2 倍，4096 位持平，20000 位 GPU 快 1.8 倍。256 个一批：1024 位起 GPU 就快（1.7 倍），4096 位 3.5 倍，20000 位 7 倍。满形状时 12 到 21 倍。数和读法见 PLAN.md 的 13.8，`cargo run --release --example pow_bench` 可以重量。
+
 ## 构建
 
 需要 CUDA 工具包的 nvcc。`build.rs` 为每个（内核族，每线程 limb 数）变体编一个 fatbin，编进 crate：默认 `full` 档 69 个变体，覆盖到 98300 bit。
 
-梯乘内核占编译时间的大头：编进全部 69 个变体要两分多钟、嵌入 52.6 MB。所以默认只给 L ≤ 16 的 47 个变体编梯乘（这个范围内 ptxas 基本不溢出），full 档 41 秒、24.3 MB，`min` 档 40 秒、13.3 MB。
+梯乘内核占编译时间的大头：编进全部 69 个变体要两分多钟、嵌入 52.6 MB。所以默认只给 L ≤ 16 的 47 个变体编梯乘（这个范围内 ptxas 基本不溢出），full 档约一分钟、29.0 MB（模幂内核每个变体都有，占其中约 5 MB），`min` 档更小（加模幂内核之前量的是 40 秒、13.3 MB）。
 
 | 环境变量 | 含义 | 默认 |
 |---|---|---|
@@ -128,6 +151,7 @@ cargo run --release --example ecm_stage1        # ECM stage 1 找出一个 40 bi
 cargo run --release --example ecpp_ladder       # ECPP 的一步：一个 N、两个 D，一个成立一个不成立
 cargo run --release --example ecpp_batch        # ECPP 的几步：几个 N 放一个 ring，两批算完
 cargo run --release --example ladder_bench      # 两种梯乘对批量、对主机的计时（GPU 空闲时跑）
+cargo run --release --example pow_bench         # 模幂对批量、对主机的计时（GPU 空闲时跑）
 cargo run --release --example shape_bench       # 各形状的模乘耗时
 ```
 
@@ -139,7 +163,7 @@ DASHU_MONTY_CUDA_TEST_GPU=1 cargo test             # 加上 GPU 测试（兼容�
 DASHU_MONTY_CUDA_TEST_DEVICE=1 ...                 # 指定第几块 GPU
 ```
 
-GPU 测试对每个编出的（族，L，TPI）组合，用占满容量的模数和贴着边界的值（N−1、N、2N−1、…、4N−1）逐项对照主机。梯乘对照用 dashu 写的主机 x-only 梯乘，Weierstrass 的还对照带 y 坐标的仿射点乘法；批量大小取 1、块大小以下、非整块、超过 `ladder_capacity()` 几种。
+GPU 测试对每个编出的（族，L，TPI）组合，用占满容量的模数和贴着边界的值（N−1、N、2N−1、…、4N−1）逐项对照主机。梯乘对照用 dashu 写的主机 x-only 梯乘，Weierstrass 的还对照带 y 坐标的仿射点乘法；批量大小取 1、块大小以下、非整块、超过 `ladder_capacity()` 几种。模幂对照 dashu 的 Montgomery 幂（`host::pow_mod`）：全部编译形状、三个级别的底、跨字边界的各种指数、各种批量长度、逐实例模数，以及一批候选的费马测试。
 
 和 GMP-ECM 的交叉验证需要它的可执行文件，所以是一个默认不跑的测试：先手工跑一次参考实现得到 stage 1 残数文件，再
 

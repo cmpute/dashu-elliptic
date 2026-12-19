@@ -7,7 +7,7 @@ use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
 use super::MontgomeryRing;
 use crate::buf::{Level, MontgomeryBuf};
 use crate::error::Error;
-use crate::sys::{Frame, Ladder, Op};
+use crate::sys::{Frame, Op};
 
 impl MontgomeryRing {
     // ---- checks -----------------------------------------------------------
@@ -88,6 +88,23 @@ impl MontgomeryRing {
         }
     }
 
+    /// The frame of a batch of `count` instances with, as `b`, the R^2 mod N
+    /// that brings a number into Montgomery form: the ring's one number for
+    /// all instances, or the array of the instances' (a ring with several
+    /// moduli).
+    pub(crate) fn frame_r2(&self, count: usize) -> Frame {
+        let mut frame = self.frame(count);
+        match (&self.single, &self.per) {
+            (Some(c), None) => {
+                frame.b = c.addr;
+                frame.bcast = 1;
+            }
+            (None, Some(p)) => frame.b = p.addr_r2,
+            _ => unreachable!("a ring has one set of constants"),
+        }
+        frame
+    }
+
     /// Launches an operation for the `padded` instances of a batch.
     pub(crate) fn launch(
         &self,
@@ -96,16 +113,27 @@ impl MontgomeryRing {
         frame: &Frame,
         padded: usize,
     ) -> Result<(), Error> {
-        self.launch_ladder(s, op, frame, None, padded)
+        let blocks = (padded / self.shape.instances_per_block()) as u32;
+        crate::sys::launch(
+            &self.ctx,
+            s,
+            self.funcs.get(op)?,
+            frame,
+            None,
+            self.shape.tpi,
+            blocks,
+        )
     }
 
-    /// The same, for a ladder kernel: with its parameter block.
-    pub(crate) fn launch_ladder(
+    /// The same, for a kernel that takes a parameter block after the frame:
+    /// `block` is it, a [`Ladder`] or a [`Pow`](crate::sys::Pow) of the
+    /// batch.
+    pub(crate) fn launch_with<P: Copy>(
         &self,
         s: &CudaStream,
         op: Op,
         frame: &Frame,
-        ladder: Option<&Ladder>,
+        block: Option<&P>,
         padded: usize,
     ) -> Result<(), Error> {
         let blocks = (padded / self.shape.instances_per_block()) as u32;
@@ -114,7 +142,7 @@ impl MontgomeryRing {
             s,
             self.funcs.get(op)?,
             frame,
-            ladder,
+            block.map(|b| (b as *const P).cast()),
             self.shape.tpi,
             blocks,
         )
@@ -155,17 +183,9 @@ impl MontgomeryRing {
     ) -> Result<(), Error> {
         let (pa, keep_a) = a.data.device_ptr(s);
         let (pr, keep_r) = out.device_ptr_mut(s);
-        let mut frame = self.frame(a.len);
+        let mut frame = self.frame_r2(a.len());
         frame.a = pa;
         frame.r = pr;
-        match (&self.single, &self.per) {
-            (Some(c), None) => {
-                frame.b = c.addr;
-                frame.bcast = 1;
-            }
-            (None, Some(p)) => frame.b = p.addr_r2,
-            _ => unreachable!("a ring has one set of constants"),
-        }
         self.launch(s, Op::Mul, &frame, a.padded())?;
         drop((keep_a, keep_r));
         Ok(())

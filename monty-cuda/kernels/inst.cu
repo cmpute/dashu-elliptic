@@ -16,8 +16,8 @@ or (at your option) any later version.  See COPYING.
    argument) and 2 for wide (TPI = 64 or 128).  The kernels are extern "C"
    and named dmc_<op>_<letter><L> with the letter s, w or W: dmc_mul_s8,
    dmc_mul_w12, dmc_reduce_W16.  Every kernel takes the frame and the TPI,
-   which the solo kernels ignore; the ladders take the ladder's parameter
-   block in between.
+   which the solo kernels ignore; the power and the ladders take their
+   parameter block in between (struct dmc_pow, struct dmc_ladder).
 
    DMC_LADDERS = 0 leaves the two ladder kernels out: they hold some thirty
    products each and take most of the time of a build, so build.rs compiles
@@ -25,6 +25,7 @@ or (at your option) any later version.  See COPYING.
 
 #include "frame.h"
 #include "elementwise.cuh"
+#include "pow.cuh"
 
 #ifndef DMC_LADDERS
 #define DMC_LADDERS 1
@@ -42,9 +43,10 @@ or (at your option) any later version.  See COPYING.
 #define DMC_KERNEL(op) \
   extern "C" __global__ void __launch_bounds__ (DMC_TPB) \
   DMC_KNAME (op) (dmc_frame f, uint32_t tpi)
-#define DMC_LKERNEL(op) \
+/* A kernel that takes a parameter block `p` after the frame. */
+#define DMC_BKERNEL(op, block) \
   extern "C" __global__ void __launch_bounds__ (DMC_TPB) \
-  DMC_KNAME (op) (dmc_frame f, dmc_ladder p, uint32_t tpi)
+  DMC_KNAME (op) (dmc_frame f, block p, uint32_t tpi)
 
 #if DMC_FAMILY == 0
 
@@ -81,8 +83,8 @@ or (at your option) any later version.  See COPYING.
     fn<DMC_L, DMC_SOLO> (g, f); \
   }
 
-#define DMC_LBODY(op, fn) \
-  DMC_LKERNEL (op) \
+#define DMC_BBODY(op, fn, block) \
+  DMC_BKERNEL (op, block) \
   { \
     DMC_GROUP; \
     fn<DMC_L, DMC_SOLO> (g, f, p); \
@@ -92,8 +94,9 @@ DMC_BODY (mul, dmc_mul_body)
 DMC_BODY (lin, dmc_lin_body)
 DMC_BODY (mul_small, dmc_mul_small_body)
 DMC_BODY (reduce, dmc_reduce_body)
+DMC_BBODY (pow, dmc_pow_body, dmc_pow)
 
 #if DMC_LADDERS
-DMC_LBODY (mladder, dmc_mladder_body)
-DMC_LBODY (wladder, dmc_wladder_body)
+DMC_BBODY (mladder, dmc_mladder_body, dmc_ladder)
+DMC_BBODY (wladder, dmc_wladder_body, dmc_ladder)
 #endif

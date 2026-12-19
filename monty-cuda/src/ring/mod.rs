@@ -20,6 +20,7 @@ use crate::sys::{self, ModuleSet, Op};
 mod ladder;
 mod launch;
 mod ops;
+mod pow;
 
 pub use ladder::{LadderInput, Scalar};
 

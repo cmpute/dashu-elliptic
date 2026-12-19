@@ -39,11 +39,15 @@
 //! bit loop in one launch, on a batch of curves ([`LadderInput`],
 //! [`Scalar`]).
 //!
-//! Powers, inverses and gcds are not done on the GPU:
-//! [`MontgomeryRing::pow`], [`MontgomeryRing::inv`] and
-//! [`MontgomeryRing::gcd`] compute on the host behind the same batch
-//! interface, each instance with its own modulus, and [`host`] has the
-//! primitives themselves, with [`host::recover`] and
+//! [`MontgomeryRing::pow`] is a kernel as well: a^e mod N for every
+//! instance, each with an exponent of its own, the square-and-multiply loop
+//! in one launch.
+//!
+//! Inverses and gcds are not done on the GPU:
+//! [`MontgomeryRing::inv`] and [`MontgomeryRing::gcd`] compute on the host
+//! behind the same batch interface, each instance with its own modulus, and
+//! [`host`] has the primitives themselves (and the power, as
+//! [`host::pow_mod`]), with [`host::recover`] and
 //! [`host::recover_per_modulus`] to end a batch of ladders.
 //!
 //! # Build
@@ -98,6 +102,8 @@ mod test_util;
 mod tests_gpu;
 #[cfg(test)]
 mod tests_ladder;
+#[cfg(test)]
+mod tests_pow;
 
 pub use buf::{Level, MontgomeryBuf};
 pub use cudarc::driver::{CudaStream, DriverError};
