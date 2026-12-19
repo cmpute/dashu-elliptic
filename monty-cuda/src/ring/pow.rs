@@ -23,6 +23,10 @@ impl MontgomeryRing {
     /// idles above its own top bit, and an exponent of 0 gives 1.  All the
     /// instances run in step, so the batch takes the time of the longest,
     /// whatever its size up to [`capacity`](MontgomeryRing::capacity).
+    ///
+    /// What the batch takes is the latency of one chain of products, so a
+    /// ring of the shape [`shape::suggest_pow`](crate::shape::suggest_pow)
+    /// is the fastest for small batches.
     pub fn pow<'r>(
         &'r self,
         s: &Arc<CudaStream>,

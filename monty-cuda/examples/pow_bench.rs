@@ -2,6 +2,8 @@
 //! 2^(N-1) mod N (the test behind BPSW), a batch of 1, 64, 256, ... candidates
 //! in one power, every candidate its own modulus; next to them the same powers
 //! on the host, one core and as many cores as the quota allows (24 here).
+//! Every size has a table for the default shape and one for the shape
+//! [`shape::suggest_pow`] picks for it, when that is another.
 //!
 //! ```text
 //! cargo run --release --example pow_bench
@@ -9,6 +11,8 @@
 //! DASHU_MONTY_CUDA_BENCH_THREADS=24 cargo run --release --example pow_bench
 //! DASHU_MONTY_CUDA_BENCH_DEVICE=1 cargo run --release --example pow_bench   # the other GPU
 //! DASHU_MONTY_CUDA_BENCH_SHAPES=1 cargo run --release --example pow_bench   # and one by shape
+//! DASHU_MONTY_CUDA_BENCH_SHAPE=32,5 DASHU_MONTY_CUDA_BENCH_NOHOST=1 \
+//!   DASHU_MONTY_CUDA_BENCH_NOCAP=1 cargo run --release --example pow_bench   # one shape, GPU only
 //! ```
 //!
 //! Run it on an idle GPU.  A batch on the GPU is four steps, each timed: the
@@ -17,8 +21,8 @@
 //! estimates for the batch from one power on one core and from as many at once
 //! as there are cores, both assuming they scale linearly.  Every time is the
 //! best of a few rounds: the machine is shared, and the least disturbed round
-//! is the work's own time.  The first result of every size is checked against
-//! the host.
+//! is the work's own time.  The first result of every size and shape is
+//! checked against the host.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -78,12 +82,13 @@ fn gpu_batch(
     dev: &Device,
     s: &Arc<CudaStream>,
     ns: &[UBig],
+    shape: Option<Shape>,
     reps: usize,
 ) -> Result<(Times, UBig), Error> {
     let exps: Vec<UBig> = ns.iter().map(|n| n - UBig::from(1u8)).collect();
     let base = vec![UBig::from(2u8); ns.len()];
     // warm: loads the kernels of the shape
-    drop(dev.ring_per_modulus(ns, None)?);
+    drop(dev.ring_per_modulus(ns, shape)?);
     let mut best = Times {
         total: f64::INFINITY,
         ..Times::default()
@@ -91,7 +96,7 @@ fn gpu_batch(
     let mut first = UBig::from(0u8);
     for _ in 0..reps {
         let now = Instant::now();
-        let ring = dev.ring_per_modulus(ns, None)?;
+        let ring = dev.ring_per_modulus(ns, shape)?;
         let ring_time = now.elapsed().as_secs_f64();
         let now = Instant::now();
         let base = ring.from_ubig(s, &base)?;
@@ -187,10 +192,10 @@ macro_rules! row {
 }
 
 /// One candidate on every shape that holds it: the best by the power, and
-/// where the shape of the table stands.  Of each thread count only the two
+/// where the shapes of the tables stand.  Of each thread count only the two
 /// smallest limb counts that hold N: a larger one does the work of a larger
 /// number.
-fn shapes_table(dev: &Device, ns: &[UBig], shown: Shape, show: usize) -> Result<(), Error> {
+fn shapes_table(dev: &Device, ns: &[UBig], shown: &[Shape], show: usize) -> Result<(), Error> {
     let bits = ns[0].bit_len();
     let limbs = shape::min_limbs(bits);
     let mut rows: Vec<(Shape, f64)> = Vec::new();
@@ -200,7 +205,7 @@ fn shapes_table(dev: &Device, ns: &[UBig], shown: Shape, show: usize) -> Result<
             if !shape::is_compiled(shape) {
                 continue;
             }
-            let (times, _) = gpu_batch(dev, &dev.default_stream(), &ns[..1], 2)?;
+            let (times, _) = gpu_batch(dev, &dev.default_stream(), &ns[..1], Some(shape), 2)?;
             rows.push((shape, times.power));
         }
     }
@@ -220,19 +225,22 @@ fn shapes_table(dev: &Device, ns: &[UBig], shown: Shape, show: usize) -> Result<
             ms(*time)
         );
     }
-    let (rank, time) = rows
-        .iter()
-        .enumerate()
-        .find(|(_, r)| r.0 == shown)
-        .map(|(i, r)| (i + 1, r.1))
-        .expect("the shape of the table holds N");
-    println!(
-        "    the shape of the table, {shown} (TPI {}, L = {}), is number {rank} of {} for one candidate: {}",
-        shown.tpi,
-        shown.l,
-        rows.len(),
-        ms(time)
-    );
+    for (n, shown) in shown.iter().enumerate() {
+        let (rank, time) = rows
+            .iter()
+            .enumerate()
+            .find(|(_, r)| &r.0 == shown)
+            .map(|(i, r)| (i + 1, r.1))
+            .expect("the shapes of the tables hold N");
+        println!(
+            "    shape {} of the tables, {shown} (TPI {}, L = {}), is number {rank} of {} for one candidate: {}",
+            n + 1,
+            shown.tpi,
+            shown.l,
+            rows.len(),
+            ms(time)
+        );
+    }
     Ok(())
 }
 
@@ -243,6 +251,18 @@ fn main() -> Result<(), Error> {
     let by_shape = std::env::var_os("DASHU_MONTY_CUDA_BENCH_SHAPES").is_some();
     let threads = env("DASHU_MONTY_CUDA_BENCH_THREADS", "24").remove(0);
     let ordinal = env("DASHU_MONTY_CUDA_BENCH_DEVICE", "0").remove(0);
+    // the shape of the table instead of the default one: `TPI,L`
+    let forced = std::env::var("DASHU_MONTY_CUDA_BENCH_SHAPE").ok().map(|v| {
+        let (tpi, l) = v
+            .split_once(',')
+            .expect("DASHU_MONTY_CUDA_BENCH_SHAPE is TPI,L");
+        Shape::new(
+            tpi.trim().parse().expect("TPI"),
+            l.trim().parse().expect("L"),
+        )
+    });
+    let with_host = std::env::var_os("DASHU_MONTY_CUDA_BENCH_NOHOST").is_none();
+    let with_capacity = std::env::var_os("DASHU_MONTY_CUDA_BENCH_NOCAP").is_none();
     let dev = Device::new(ordinal)?;
     let s = dev.default_stream();
     let mut rng = Rng(2026_1219);
@@ -253,71 +273,106 @@ fn main() -> Result<(), Error> {
         // fewer rounds there
         let reps = if bits <= 4096 { 5 } else { 2 };
         let largest = batches.iter().next_back().copied().unwrap_or(1);
-        let probe = dev.ring(rng.odd(bits), None)?;
-        let shape = probe.shape();
-        let capacity = probe.capacity();
-        drop(probe);
-        let ns: Vec<UBig> = (0..capacity.max(largest).max(threads))
+        // the shapes of the tables: the one asked for, else the default one
+        // and the one for powers where that is another
+        let mut shapes: Vec<Shape> = match forced {
+            Some(s) => vec![s],
+            None => [shape::suggest(bits), shape::suggest_pow(bits)]
+                .into_iter()
+                .flatten()
+                .collect(),
+        };
+        shapes.dedup();
+        if shapes.is_empty() {
+            println!("\nN = {bits} bits: no shape of this build holds it");
+            continue;
+        }
+        let mut capacities = Vec::with_capacity(shapes.len());
+        for shape in &shapes {
+            capacities.push(dev.ring(rng.odd(bits), Some(*shape))?.capacity());
+        }
+        let full = capacities.iter().copied().max().unwrap_or(1);
+        let ns: Vec<UBig> = (0..full.max(largest).max(threads))
             .map(|_| rng.odd(bits))
             .collect();
-        println!();
-        println!(
-            "N = {bits} bits, shape {shape} (TPI {}, L = {}), {capacity} instances at once; exponent {bits} bits",
-            shape.tpi, shape.l
-        );
-        row!(
-            "batch",
-            "ring",
-            "base up",
-            "power",
-            "down",
-            "total",
-            "per inst",
-            "host 1 core",
-            &format!("host {threads}"),
-            "÷ GPU"
-        );
-        let (one, first) = host_one(&ns[0], 3 * reps);
-        let many = host_threads(&ns, threads, reps);
-        for batch in batches.iter().copied() {
-            let (times, got) = gpu_batch(&dev, &s, &ns[..batch], reps)?;
-            assert_eq!(got, first, "the GPU's power is the host's");
-            row!(
-                batch,
-                ms(times.ring),
-                ms(times.upload),
-                ms(times.power),
-                ms(times.download),
-                ms(times.total),
-                ms(times.total / batch as f64),
-                ms(batch as f64 * one),
-                ms(batch as f64 * many),
-                format!("{:.1}", batch as f64 * many / times.total),
+        let (one, first) = if with_host {
+            host_one(&ns[0], 3 * reps)
+        } else {
+            (f64::NAN, UBig::from(0u8))
+        };
+        let many = if with_host {
+            host_threads(&ns, threads, reps)
+        } else {
+            f64::NAN
+        };
+        if with_host {
+            println!();
+            println!(
+                "N = {bits} bits.  Host, one core: {} per power; {threads} at once: {} of wall time each (best of a few: the machine is shared)",
+                ms(one),
+                ms(many)
             );
         }
-        if !batches.contains(&capacity) {
-            let (times, got) = gpu_batch(&dev, &s, &ns[..capacity], reps)?;
-            assert_eq!(got, first, "the GPU's power is the host's");
-            row!(
-                capacity,
-                ms(times.ring),
-                ms(times.upload),
-                ms(times.power),
-                ms(times.download),
-                ms(times.total),
-                ms(times.total / capacity as f64),
-                ms(capacity as f64 * one),
-                ms(capacity as f64 * many),
-                format!("{:.1}", capacity as f64 * many / times.total),
+        for (shape, &capacity) in shapes.iter().zip(&capacities) {
+            println!();
+            println!(
+                "N = {bits} bits, shape {shape} (TPI {}, L = {}), {capacity} instances at once; exponent {bits} bits; power kernel: window {}",
+                shape.tpi,
+                shape.l,
+                shape::pow_window(*shape).unwrap_or(0)
             );
+            row!(
+                "batch",
+                "ring",
+                "base up",
+                "power",
+                "down",
+                "total",
+                "per inst",
+                "host 1 core",
+                &format!("host {threads}"),
+                "÷ GPU"
+            );
+            for batch in batches.iter().copied() {
+                let (times, got) = gpu_batch(&dev, &s, &ns[..batch], Some(*shape), reps)?;
+                if with_host {
+                    assert_eq!(got, first, "the GPU's power is the host's");
+                }
+                row!(
+                    batch,
+                    ms(times.ring),
+                    ms(times.upload),
+                    ms(times.power),
+                    ms(times.download),
+                    ms(times.total),
+                    ms(times.total / batch as f64),
+                    ms(batch as f64 * one),
+                    ms(batch as f64 * many),
+                    format!("{:.1}", batch as f64 * many / times.total),
+                );
+            }
+            if with_capacity && !batches.contains(&capacity) {
+                let (times, got) = gpu_batch(&dev, &s, &ns[..capacity], Some(*shape), reps)?;
+                if with_host {
+                    assert_eq!(got, first, "the GPU's power is the host's");
+                }
+                row!(
+                    capacity,
+                    ms(times.ring),
+                    ms(times.upload),
+                    ms(times.power),
+                    ms(times.download),
+                    ms(times.total),
+                    ms(times.total / capacity as f64),
+                    ms(capacity as f64 * one),
+                    ms(capacity as f64 * many),
+                    format!("{:.1}", capacity as f64 * many / times.total),
+                );
+            }
         }
-        println!(
-            "  host, one core: {} per power; {threads} at once: {} of wall time each (best of a few: the machine is shared)",
-            ms(one),
-            ms(many)
-        );
         if by_shape {
-            shapes_table(&dev, &ns, shape, 8)?;
+            println!();
+            shapes_table(&dev, &ns, &shapes, 8)?;
         }
     }
     Ok(())

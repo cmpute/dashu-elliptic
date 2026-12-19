@@ -21,7 +21,10 @@ or (at your option) any later version.  See COPYING.
 
    DMC_LADDERS = 0 leaves the two ladder kernels out: they hold some thirty
    products each and take most of the time of a build, so build.rs compiles
-   them only up to DASHU_MONTY_CUDA_LADDER_MAX_L limbs per thread. */
+   them only up to DASHU_MONTY_CUDA_LADDER_MAX_L limbs per thread.
+
+   DMC_POW_W is the window of the power kernel: the bits of the exponent a
+   round handles (kernels/pow.cuh).  build.rs picks it for the L. */
 
 #include "frame.h"
 #include "elementwise.cuh"
@@ -34,6 +37,10 @@ or (at your option) any later version.  See COPYING.
 #if DMC_LADDERS
 #include "ladder_monty.cuh"
 #include "ladder_weier.cuh"
+#endif
+
+#ifndef DMC_POW_W
+#define DMC_POW_W 4
 #endif
 
 #define DMC_CAT_(a, b) a##b
@@ -94,7 +101,12 @@ DMC_BODY (mul, dmc_mul_body)
 DMC_BODY (lin, dmc_lin_body)
 DMC_BODY (mul_small, dmc_mul_small_body)
 DMC_BODY (reduce, dmc_reduce_body)
-DMC_BBODY (pow, dmc_pow_body, dmc_pow)
+/* The power kernel, a round of DMC_POW_W bits */
+DMC_BKERNEL (pow, dmc_pow)
+{
+  DMC_GROUP;
+  dmc_pow_body<DMC_L, DMC_SOLO, DMC_POW_W> (g, f, p);
+}
 
 #if DMC_LADDERS
 DMC_BBODY (mladder, dmc_mladder_body, dmc_ladder)

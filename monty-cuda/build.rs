@@ -14,6 +14,8 @@
 //! - `DASHU_MONTY_CUDA_JOBS`: how many nvcc processes to run at once.
 //! - `DASHU_MONTY_CUDA_LADDER_MAX_L`: the largest L the ladder kernels are
 //!   built for (default 16; 0 for none).
+//! - `DASHU_MONTY_CUDA_POW_W`: the window of the power kernels, for every
+//!   variant: 1 to 4 (default: what [`pow_window`] picks for the variant).
 
 use std::collections::VecDeque;
 use std::env;
@@ -30,9 +32,25 @@ const ENV_VARS: &[&str] = &[
     "DASHU_MONTY_CUDA_NVCC",
     "DASHU_MONTY_CUDA_JOBS",
     "DASHU_MONTY_CUDA_LADDER_MAX_L",
+    "DASHU_MONTY_CUDA_POW_W",
 ];
 
 const LADDER_MAX_L: u32 = 16;
+
+/// The window of the power kernels of a variant: the bits of the exponent a
+/// round handles, with W + 1 products (kernels/pow.cuh).  A wider window is
+/// fewer products a bit, and 2^W - 1 numbers more in registers.
+///
+/// Timed on an L20, batches of one to 256 instances, 1 to 24000 bits: W = 4
+/// was the fastest of 1 to 4 for every family and L but two, where W = 3
+/// was faster: the warp family at L = 5, by 13 to 15 %, and the solo family
+/// from L = 18 on, by 4 to 7 %.
+fn pow_window(family: u8, l: u32) -> u32 {
+    match (family, l) {
+        (0, 18..) | (1, 5) => 3,
+        _ => 4,
+    }
+}
 
 /// The variants of a profile as (family, L): family 0 is solo, 1 warp, 2 wide.
 ///
@@ -194,6 +212,11 @@ fn main() {
             l
         })
         .unwrap_or(LADDER_MAX_L);
+    let pow_w: Option<u32> = env::var("DASHU_MONTY_CUDA_POW_W").ok().map(|w| {
+        let w: u32 = w.parse().expect("DASHU_MONTY_CUDA_POW_W must be a number");
+        assert!((1..=4).contains(&w), "DASHU_MONTY_CUDA_POW_W is 1 to 4");
+        w
+    });
     let jobs: usize = env::var("DASHU_MONTY_CUDA_JOBS")
         .ok()
         .map(|j| j.parse().expect("DASHU_MONTY_CUDA_JOBS must be a number"))
@@ -240,6 +263,10 @@ fn main() {
                     .arg(format!("-DDMC_FAMILY={family}"))
                     .arg(format!("-DDMC_L={l}"))
                     .arg(format!("-DDMC_LADDERS={}", u8::from(l <= ladder_max_l)))
+                    .arg(format!(
+                        "-DDMC_POW_W={}",
+                        pow_w.unwrap_or_else(|| pow_window(family, l))
+                    ))
                     .arg("-o")
                     .arg(&out_file)
                     .arg(kernels.join("inst.cu"))
@@ -275,7 +302,7 @@ fn main() {
         table.push_str(&a.to_string());
         table.push(',');
     }
-    table.push_str("];\npub struct Variant {\n    pub family: u32,\n    pub l: u32,\n    pub fatbin: &'static [u8],\n    /// whether the ladder kernels are in it\n    pub ladders: bool,\n}\n");
+    table.push_str("];\npub struct Variant {\n    pub family: u32,\n    pub l: u32,\n    pub fatbin: &'static [u8],\n    /// whether the ladder kernels are in it\n    pub ladders: bool,\n    /// the window of the power kernel: bits of the exponent a round handles\n    pub pow_w: u32,\n}\n");
     table.push_str("pub const LADDER_MAX_L: u32 = ");
     table.push_str(&ladder_max_l.to_string());
     table.push_str(";\n");
@@ -286,9 +313,10 @@ fn main() {
         let path = cubin_dir.join(&name);
         total += fs::metadata(&path).unwrap().len() as usize;
         table.push_str(&format!(
-            "    Variant {{ family: {family}, l: {l}, fatbin: include_bytes!({:?}), ladders: {} }},\n",
+            "    Variant {{ family: {family}, l: {l}, fatbin: include_bytes!({:?}), ladders: {}, pow_w: {} }},\n",
             path.to_str().unwrap(),
             l <= ladder_max_l,
+            pow_w.unwrap_or_else(|| pow_window(family, l)),
         ));
     }
     table.push_str("];\n");
@@ -296,9 +324,10 @@ fn main() {
 
     println!("cargo:rustc-env=DASHU_MONTY_CUDA_TOOLKIT={toolkit}");
     println!(
-        "cargo:warning=dashu-monty-cuda: {} kernel variants for sm {:?} (profile {profile}, ladders up to L = {ladder_max_l}, CUDA toolkit {toolkit}, {} KiB embedded) compiled in {:.1}s",
+        "cargo:warning=dashu-monty-cuda: {} kernel variants for sm {:?} (profile {profile}, ladders up to L = {ladder_max_l}, power window {}, CUDA toolkit {toolkit}, {} KiB embedded) compiled in {:.1}s",
         variants.len(),
         arches,
+        pow_w.map_or_else(|| "by L".to_string(), |w| w.to_string()),
         total / 1024,
         started.elapsed().as_secs_f64(),
     );

@@ -157,6 +157,17 @@ pub fn is_compiled(shape: Shape) -> bool {
             .any(|v| v.family == family_index(shape.family()) && v.l == shape.l)
 }
 
+/// The window of the power kernel of the shape's variant: the bits of the
+/// exponent a round of [`pow`](crate::MontgomeryRing::pow) handles.  None
+/// if the build has no kernels for the shape.
+pub fn pow_window(shape: Shape) -> Option<u32> {
+    let family = family_index(shape.family());
+    VARIANTS
+        .iter()
+        .find(|v| v.family == family && v.l == shape.l)
+        .map(|v| v.pow_w)
+}
+
 /// The family as the build's variant table numbers it (3 for none).
 pub(crate) fn family_index(family: Option<Family>) -> u32 {
     match family {
@@ -282,6 +293,47 @@ pub fn suggest(bits: usize) -> Option<Shape> {
         Shape::new(128, n.div_ceil(128) as u32)
     };
     is_compiled(shape).then_some(shape)
+}
+
+/// The shape to give [`Device::ring`](crate::Device::ring) for batches of
+/// up to a few hundred instances of `bits` bits whose work is
+/// [`pow`](crate::MontgomeryRing::pow); None if the build has no kernels
+/// that hold the modulus.
+///
+/// A small batch is one wave, and takes the latency of one chain of
+/// products to a group of threads: so few limbs to a thread, where
+/// [`suggest`] leaves up to 12 for the throughput of single products.  A
+/// rule fitted to timings of the power kernel on an L20, one instance and
+/// 256; its shape was the fastest of those timed at every size from 256 to
+/// 24000 bits, taking 28 to 29 % less time than [`suggest`] at 512 to
+/// 4096 bits:
+///
+/// - up to 8 limbs (252 bits): as [`suggest`], solo;
+/// - to 576 limbs (18428 bits): at most 7 limbs per thread, 4 to 7 beyond
+///   8 limbs: the fewest threads, a power of two, that leave as many (up
+///   to 32 threads);
+/// - beyond: 128 threads, as few limbs each.  With 32 threads a warp would
+///   need 19 or more, and timed 12 % slower at 18500 bits, 22 % at 20000.
+///
+/// Beyond 18428 bits that is for small batches: 256 instances of 20000
+/// bits timed 2.4 times faster on the shape of [`suggest`].
+pub fn suggest_pow(bits: usize) -> Option<Shape> {
+    let n = min_limbs(bits);
+    if n <= 8 {
+        return suggest(bits);
+    }
+    let shape = if n > 18 * 32 {
+        Shape::new(128, n.div_ceil(128) as u32)
+    } else {
+        let mut tpi = 1u32;
+        while tpi < 32 && n.div_ceil(tpi as usize) > 7 {
+            tpi *= 2;
+        }
+        Shape::new(tpi, n.div_ceil(tpi as usize) as u32)
+    };
+    is_compiled(shape)
+        .then_some(shape)
+        .or_else(|| suggest(bits))
 }
 
 #[cfg(test)]
@@ -413,6 +465,52 @@ mod tests {
             1, 28, 29, 60, 61, 252, 253, 284, 1000, 24572, 24573, 49148, 49149,
         ] {
             if let Some(s) = suggest(bits) {
+                assert!(is_compiled(s) && s.max_bits() >= bits, "{bits} bits: {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn pow_windows_are_the_builds_variants() {
+        for s in compiled() {
+            assert!((1..=4).contains(&pow_window(s).unwrap()), "{s}");
+        }
+        assert_eq!(pow_window(Shape::new(3, 4)), None);
+        assert_eq!(pow_window(Shape::new(1, 0)), None);
+    }
+
+    #[test]
+    fn suggest_pow_follows_the_measured_rule() {
+        // what the build has of a shape
+        let has = |tpi: u32, l: u32| is_compiled(Shape::new(tpi, l)).then_some(Shape::new(tpi, l));
+        // up to 8 limbs: the default shape, solo
+        assert_eq!(suggest_pow(252), Some(Shape::new(1, 8)));
+        // at most 7 limbs to a thread: the fewest threads that leave as many
+        assert_eq!(suggest_pow(256), has(2, 5));
+        assert_eq!(suggest_pow(32 * 14 - 4), has(2, 7));
+        assert_eq!(suggest_pow(32 * 14 - 3), has(4, 4));
+        assert_eq!(suggest_pow(512), has(4, 5));
+        assert_eq!(suggest_pow(768), has(4, 7));
+        assert_eq!(suggest_pow(1024), has(8, 5));
+        assert_eq!(suggest_pow(1536), has(8, 7));
+        assert_eq!(suggest_pow(2048), has(16, 5));
+        assert_eq!(suggest_pow(4096), has(32, 5));
+        // 32 threads at most
+        assert_eq!(suggest_pow(8192), has(32, 9));
+        assert_eq!(suggest_pow(12288), has(32, 13));
+        assert_eq!(suggest_pow(16384), has(32, 17));
+        assert_eq!(suggest_pow(32 * 576 - 4), has(32, 18));
+        // then the wide kernels, when the build has them; else what suggest has
+        assert_eq!(suggest_pow(32 * 576 - 3), has(128, 5));
+        assert_eq!(suggest_pow(20000), has(128, 5));
+        assert_eq!(suggest_pow(24000), has(128, 6));
+        assert_eq!(suggest_pow(max_bits()), has(128, 24));
+        assert_eq!(suggest_pow(max_bits() + 1), None);
+        // every suggestion is compiled and holds its modulus
+        for bits in [
+            1, 28, 252, 253, 1000, 4096, 18428, 18429, 24572, 24573, 98300, 98301,
+        ] {
+            if let Some(s) = suggest_pow(bits) {
                 assert!(is_compiled(s) && s.max_bits() >= bits, "{bits} bits: {s}");
             }
         }

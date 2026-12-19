@@ -32,7 +32,8 @@
 //! There are no scalar operations: a batch of one is a batch.  The GPU is
 //! worth its while from a few hundred instances on, depending on the size of
 //! the numbers; [`MontgomeryRing::capacity`] says how many it computes at
-//! once.
+//! once.  [`MontgomeryRing::pow`] is the exception: its batch takes the
+//! time of one chain of products, so a few dozen instances do.
 //!
 //! [`MontgomeryRing::ladder`] is the fused kernel of ECM and ECPP: a
 //! scalar multiplication on a Montgomery or a Weierstrass curve, the whole
@@ -41,7 +42,8 @@
 //!
 //! [`MontgomeryRing::pow`] is a kernel as well: a^e mod N for every
 //! instance, each with an exponent of its own, the square-and-multiply loop
-//! in one launch.
+//! in one launch, four bits of the exponent a round.  A ring made for it
+//! takes the shape [`shape::suggest_pow`] picks.
 //!
 //! Inverses and gcds are not done on the GPU:
 //! [`MontgomeryRing::inv`] and [`MontgomeryRing::gcd`] compute on the host
@@ -58,7 +60,9 @@
 //! list for development.  The ladder kernels are built only for the shapes
 //! of at most `DASHU_MONTY_CUDA_LADDER_MAX_L` limbs per thread (16 by
 //! default): they take most of the build, and [`shape::has_ladders`] says
-//! which shapes have them.  At run time the CUDA driver has to be at least
+//! which shapes have them.  `DASHU_MONTY_CUDA_POW_W` sets the window of the
+//! power kernels ([`shape::pow_window`]).  At run time the CUDA driver has
+//! to be at least
 //! of the toolkit's major release ([`Device::new`] checks).
 //!
 //! # Example

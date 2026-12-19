@@ -77,7 +77,7 @@ let dev = Device::new(0)?;
 let stream = dev.default_stream();
 
 // 素性筛的一批候选：每个候选一个模数，各算 2^(N-1) mod N
-let ring = dev.ring_per_modulus(&candidates, shape::suggest(candidates[0].bit_len()))?;
+let ring = dev.ring_per_modulus(&candidates, shape::suggest_pow(candidates[0].bit_len()))?;
 let base = ring.from_ubig(&stream, &vec![UBig::from(2u8); candidates.len()])?;
 let exps: Vec<UBig> = candidates.iter().map(|n| n - UBig::from(1u8)).collect();
 let powers = ring.pow(&stream, &base, &exps)?;          // 一次启动
@@ -86,15 +86,15 @@ let passes: Vec<bool> = ring.to_ubig(&stream, &powers)?.iter().map(|p| *p == one
 ```
 
 - `pow(a, exp)`：每个实例算 `a[i]^exp[i] mod N`，每实例一个自己的指数，长度任意。底可以是任何级别的缓冲区，结果在 Montgomery 形式、`Level::Lazy2`；指数为 0 给 1。一个模数的 ring 和多个模数的 ring 都行。
-- 一次启动跑完整个批。内核从最高位往下做固定轮数（最长指数的位数）的 square-and-multiply：r ← r² · (这一位是 1 取 a，是 0 取 1)。乘法要求一组线程步调一致，所以不按位分支，因子用 select 选；指数短的实例在自己最高位以上都是 0 位，原地不动。每轮两次大数乘。
-- 时间是一条链的延迟：批量不大时总时间和批量无关（4096 位上 1 个和 256 个实例都是 59 ms），批量上去了才按波次涨。主机版 `host::pow_mod` 还在，给单个数和收尾用。
-- **划不划算看位数和批量。** 一条链的延迟比主机单核慢（L20 对 dashu：1024 位 3.9 ms 对 0.35 ms，4096 位 59 ms 对 19 ms，20000 位 2.7 s 对 1.8 s），所以要一批里实例够多才赢。64 个一批：1024 位主机快 2 倍，4096 位持平，20000 位 GPU 快 1.8 倍。256 个一批：1024 位起 GPU 就快（1.7 倍），4096 位 3.5 倍，20000 位 7 倍。满形状时 12 到 21 倍。数和读法见 PLAN.md 的 13.8，`cargo run --release --example pow_bench` 可以重量。
+- 一次启动跑完整个批。内核按窗口从最高的窗口往下做固定轮数（最长指数的位数除以窗口宽度，向上取整）的 square-and-multiply，一轮 W 位：r ← r^(2^W) · a^digit，W 次平方加一次乘法。乘法要求一组线程步调一致，所以不按数据分支：digit 用 select 在内核开头算好的 a¹ … a^(2^W−1) 里选；指数短的实例在自己最高位以上 digit 都是 0，乘的是 1，原地不动。窗口在构建时按变体定，`shape::pow_window(shape)` 查：默认 4 位，warp 族 L = 5 和 solo 族 L ≥ 18 的形状是 3 位（量出来的，见 PLAN.md 的 13.8）；`DASHU_MONTY_CUDA_POW_W` 可以改。
+- 时间是一条链的延迟：批量不大时总时间和批量无关（4096 位上 1 个和 256 个实例都是 27 ms），批量上去了才涨。形状要按延迟选，和按单次乘法的吞吐选（`shape::suggest`）不一样：只做模幂的 ring 用 `shape::suggest_pow(位数)`（每线程最多 7 个 limb），1024 位 1.8 ms 对默认形状的 2.5 ms，4096 位 27 ms 对 37 ms，20000 位 1.29 s 对 1.58 s。主机版 `host::pow_mod` 还在，给单个数和收尾用。
+- **划不划算看位数和批量。** 一条链的延迟在 1024 位和 4096 位还比主机单核慢（L20 对 dashu：1.8 ms 对 0.36 ms，27 ms 对 19 ms），20000 位起比单核快（1.29 s 对 1.8 s）；所以小位数要一批里实例够多，才赢过整台主机。64 个一批：1024 位 24 核的主机快 1.2 倍，4096 位 GPU 快 1.9 倍，20000 位 GPU 快 3.7 倍。256 个一批：3.2 倍、7.4 倍、12 倍。满形状时 15 到 25 倍。超过 18428 位时 `suggest_pow` 的形状只适合一百多个实例以内的批量，再大用 `shape::suggest` 的。数和读法见 PLAN.md 的 13.8，`cargo run --release --example pow_bench` 可以重量。
 
 ## 构建
 
 需要 CUDA 工具包的 nvcc。`build.rs` 为每个（内核族，每线程 limb 数）变体编一个 fatbin，编进 crate：默认 `full` 档 69 个变体，覆盖到 98300 bit。
 
-梯乘内核占编译时间的大头：编进全部 69 个变体要两分多钟、嵌入 52.6 MB。所以默认只给 L ≤ 16 的 47 个变体编梯乘（这个范围内 ptxas 基本不溢出），full 档约一分钟、29.0 MB（模幂内核每个变体都有，占其中约 5 MB），`min` 档更小（加模幂内核之前量的是 40 秒、13.3 MB）。
+梯乘内核占编译时间的大头：编进全部 69 个变体要两分多钟、嵌入 79.9 MB。所以默认只给 L ≤ 16 的 47 个变体编梯乘（这个范围内 ptxas 基本不溢出），full 档约 70 秒、51.1 MB（模幂内核每个变体都有，按窗口展开，占其中约 27 MB），`min` 档更小（加模幂内核之前量的是 40 秒、13.3 MB）。
 
 | 环境变量 | 含义 | 默认 |
 |---|---|---|
@@ -103,6 +103,7 @@ let passes: Vec<bool> = ring.to_ubig(&stream, &powers)?.iter().map(|p| *p == one
 | `DASHU_MONTY_CUDA_NVCC` | nvcc 的路径 | 在 `PATH`、`CUDA_HOME`、`/usr/local/cuda` 里找 |
 | `DASHU_MONTY_CUDA_JOBS` | 并行的 nvcc 进程数 | CPU 数 |
 | `DASHU_MONTY_CUDA_LADDER_MAX_L` | 梯乘内核编到 L 为多少（最多 28；0 表示不编） | `16` |
+| `DASHU_MONTY_CUDA_POW_W` | 模幂内核的窗口：一轮处理指数的多少位，所有变体同一个，1 到 4 | 按变体：4，warp 族 L = 5 和 solo 族 L ≥ 18 是 3 |
 
 **驱动版本。** 驱动必须不低于编内核用的工具链的大版本。`Device::new` 先比较版本，驱动太旧就返回 `Error::DriverTooOld`，不加载任何内核：旧的驱动加载这些镜像会直接让进程崩溃，而不是返回错误。新机器上可以把 compat 包的目录放到 `LD_LIBRARY_PATH` 最前面，例如：
 
