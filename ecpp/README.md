@@ -108,6 +108,11 @@ verify(&n, &certificate)?;
 print!("{}", certificate.to_primo());
 ```
 
+`to_primo()` writes the `Format=4` of Primo; `to_pari()` gives the vector
+of a `primecert` of PARI/GP instead, for `primecertisvalid` of PARI/GP and
+for the `ecpp-check` of CM (`None` for an N-1 or an N+1 step, which the
+vector has no place for).
+
 `ProveOptions` has the number of threads (all the cores by default), a seed,
 the engine, the schedule, three tuning parameters, and what the proof
 reports of itself (`progress_bar`, `log`, `verbose`):
@@ -171,8 +176,10 @@ cargo run --release --example ecpp -- is-prime [--threads N] [--engine auto|cpu|
 
 Numbers are decimal, or hexadecimal with a `0x` prefix.  `prove` writes the
 certificate to `FILE` (or the standard output) after checking it with this
-crate's verifier; the exit code is 0 for a prime, 1 for a composite or an
-invalid certificate, 2 for a wrong command line.
+crate's verifier, and to `FILE` with the extension `gp` instead as the
+vector of a `primecert` of PARI/GP, which `primecertisvalid` of PARI/GP and
+the `ecpp-check` of CM verify as well; the exit code is 0 for a prime, 1
+for a composite or an invalid certificate, 2 for a wrong command line.
 
 With `--progress FILE`, a proof that is killed is gone on with by running
 the same command again.  `descend` runs the first phase alone, the search

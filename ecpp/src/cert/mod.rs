@@ -10,7 +10,7 @@ mod primo;
 
 pub use primo::PrimoInfo;
 
-use dashu_base::{DivRem as _, UnsignedAbs as _};
+use dashu_base::{DivRem as _, RemEuclid as _, UnsignedAbs as _};
 use dashu_int::{IBig, Sign, UBig};
 
 use crate::error::ParseError;
@@ -145,6 +145,40 @@ impl Certificate {
         primo::read(text)
     }
 
+    /// The certificate in the vector form of a `primecert` of PARI/GP, which
+    /// `primecertisvalid` of PARI/GP and the `ecpp-check` of CM verify.  One
+    /// line, a `[N, t, s, a, [x, y]]` a step: the number, its trace, the
+    /// cofactor, the curve (b is of the point), and the point, which has the
+    /// order s·q.  `None` for an N-1 or an N+1 step, which the form has no
+    /// place for.
+    pub fn to_pari(&self) -> Option<String> {
+        let mut entries = Vec::with_capacity(self.steps.len());
+        let mut number = self.n.clone();
+        for step in &self.steps {
+            let Step::Ec { s, w, curve, t } = step else {
+                return None;
+            };
+            let q = step.next(&number)?;
+            // the curve of the step is the twist of this one by l = t³ + a·t + b,
+            // on which (t·l, l²) is a point of the order s·q
+            let (a, b) = curve.coefficients();
+            let modulus = number.as_ibig();
+            let (a, b) = (a.rem_euclid(modulus.clone()), b.rem_euclid(modulus));
+            let t = t % &number;
+            let l = (&t * &t * &t + &a * &t + &b) % &number;
+            let a = &a * &l * &l % &number;
+            let (px, py) = (&t * &l % &number, &l * &l % &number);
+            entries.push(format!("[{number}, {w}, {s}, {a}, [{px}, {py}]]"));
+            number = q;
+        }
+        Some(if entries.is_empty() {
+            // a prime below 2^64 is a certificate of its own
+            format!("{}\n", self.n)
+        } else {
+            format!("[{}]\n", entries.join(", "))
+        })
+    }
+
     /// The numbers of the chain: `n`, then what each step leads to; `None`
     /// when a step is not shaped for its number.
     pub fn chain(&self) -> Option<Vec<UBig>> {
@@ -196,5 +230,26 @@ mod tests {
         let cert = Certificate::empty(&UBig::from(97u8));
         assert_eq!(cert.chain(), Some(vec![UBig::from(97u8)]));
         assert!(cert.steps.is_empty());
+    }
+
+    #[test]
+    fn the_pari_form_of_the_cm_example() {
+        // the certificate of the example in CM's documentation, as the vector
+        // a `primecertisvalid` of PARI/GP takes (verified with gp 2.15)
+        let cert = Certificate::from_primo(include_str!("../../tests/data/cm-example-format4.out")).unwrap();
+        assert_eq!(
+            cert.to_pari().unwrap(),
+            "[[10000000000000000000000000000033, -5882759018432034, 12103604, 16900, [26, 676]], \
+             [826200196239071096737717, 667597927066, 916, 0, [9, 81]], \
+             [901965279736248361147, 54401389280, 118118316, 0, [84, 784]]]\n"
+        );
+        assert_eq!(Certificate::empty(&UBig::from(97u8)).to_pari().unwrap(), "97\n");
+    }
+
+    #[test]
+    fn the_pari_form_refuses_the_n_minus_one_steps() {
+        // the 256-bit certificate of Primo 4.2.1 ends in an N-1 step
+        let cert = Certificate::from_primo(include_str!("../../tests/data/primo-4.2.1-256bit-format4.out")).unwrap();
+        assert!(cert.to_pari().is_none());
     }
 }

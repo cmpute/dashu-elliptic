@@ -11,6 +11,9 @@
 //! the certificate in Primo's `Format=4` to `FILE` (`-` for the standard
 //! output, the default) after checking it with this crate's verifier; the
 //! file can be verified again with `verify`, or in Primo (`Menu > Verify`).
+//! The same certificate goes to `FILE` with the extension `gp` instead, as
+//! the vector of a `primecert` of PARI/GP: `primecertisvalid` of PARI/GP
+//! and the `ecpp-check` of CM take it.
 //! With `--cache-dir DIR` the class polynomial data are kept in `DIR`
 //! between the proofs, where the next ones find them.
 //!
@@ -180,11 +183,25 @@ fn main() {
                 std::process::exit(1);
             }
             eprintln!("ecpp: {} bits, {} steps, proved in {proved:.2?} with the {} engine, verified in {:.2?}", n.bit_len(), certificate.steps.len(), options.engine, start.elapsed());
+            let pari = certificate.to_pari();
             let certificate = certificate.to_primo();
             match options.out.as_deref().filter(|out| *out != "-") {
                 Some(path) => {
                     if let Err(error) = std::fs::write(path, &certificate) {
                         usage(&format!("{path}: {error}"));
+                    }
+                    match pari {
+                        // the same certificate with the extension gp, for the
+                        // verification of PARI/GP and of CM's ecpp-check
+                        Some(pari) => {
+                            let pari_path = std::path::Path::new(path).with_extension("gp");
+                            if let Err(error) = std::fs::write(&pari_path, pari) {
+                                eprintln!("ecpp: {}: {error}", pari_path.display());
+                            } else {
+                                eprintln!("ecpp: the primecert vector of PARI/GP: {}", pari_path.display());
+                            }
+                        }
+                        None => eprintln!("ecpp: no primecert vector for a certificate with an N-1 or an N+1 step"),
                     }
                 }
                 None => print!("{certificate}"),
