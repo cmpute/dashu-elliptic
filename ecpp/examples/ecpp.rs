@@ -30,7 +30,10 @@
 //! While a proof runs, a line on the terminal says where it is, when the
 //! standard error is a terminal; `--no-progress` does without it.
 //! `--log FILE` writes what the proof did to `FILE`, a record a line with
-//! the time of every level and phase.  `--verbose` reports on the standard
+//! the time of every level and phase; by default the log of `prove` goes
+//! beside the file of `--out`, with the extension `log`, and `--log` names
+//! another file.  `log FILE` reads a log back, the run, the phases and the
+//! levels of the descent in a table.  `--verbose` reports on the standard
 //! error line by line instead (every step, the times of the phases).
 //!
 //! With `--progress FILE` a proof keeps its progress in `FILE`: started
@@ -55,6 +58,7 @@ const USAGE: &str = "usage:
   ecpp descend [--threads N] [--engine auto|cpu|gpu[N]] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] NUMBER
   ecpp verify [--threads N] FILE
   ecpp is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
+  ecpp log FILE
 numbers are decimal, or hexadecimal with a 0x prefix";
 
 /// What the command line says besides the command.
@@ -157,12 +161,16 @@ fn main() {
         "prove" => {
             let n = number(&one("prove"));
             let start = Instant::now();
+            // the log goes beside the certificate, unless --log names a file
+            let log = options.log.clone().or_else(|| {
+                options.out.as_deref().filter(|out| *out != "-").map(|out| std::path::Path::new(out).with_extension("log"))
+            });
             let prove_options = ProveOptions {
                 threads: options.threads,
                 engine: options.engine.clone(),
                 schedule: options.schedule,
                 seed: options.seed,
-                log: options.log.clone(),
+                log,
                 verbose: options.verbose,
                 progress_bar: !options.no_progress,
                 params: Params { tdivexp: options.tdivexp, ..Default::default() },
@@ -296,6 +304,7 @@ fn main() {
                 }
             }
         }
+        "log" => log_view(&one("log")),
         other => usage(&format!("unknown command {other}")),
     }
 }
@@ -307,6 +316,148 @@ fn number(text: &str) -> UBig {
         None => (10, text),
     };
     UBig::from_str_radix(digits, radix).unwrap_or_else(|_| usage(&format!("not a number: {text}")))
+}
+
+/// The value of `key` in a record of the log, the fields of which are
+/// `key=value` pairs.
+fn field<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    fields.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str())
+}
+
+/// A log of a proof, read again: the run, the times of the phases and of the
+/// jobs, and the descent level by level, in a table.
+fn log_view(path: &str) {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|error| usage(&format!("{path}: {error}")));
+    let mut version = String::new();
+    let mut unix_time = String::new();
+    // the first record, what the proof ran with
+    let mut run: Vec<(String, String)> = Vec::new();
+    // a record a level of the descent
+    let mut levels: Vec<Vec<(String, String)>> = Vec::new();
+    let (mut drops, mut kept, mut enlarges) = (0usize, 0usize, 0usize);
+    let (mut jobs, mut ready, mut failed, mut stale) = (0usize, 0usize, 0usize, 0usize);
+    let mut jobs_ms = 0.0f64;
+    let (mut checks, mut check_lines) = (0usize, 0usize);
+    let mut checks_ms = 0.0f64;
+    let mut steps = 0usize;
+    let mut bpsw_ms = String::new();
+    let mut pool = [const { String::new() }; 3]; // pool_ms, classes_ms, table_ms
+    // the records under the `# summary` comment
+    let mut summary: Vec<(String, String)> = Vec::new();
+    let mut in_summary = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix('#') {
+            if rest.contains("summary") {
+                in_summary = true;
+            } else if let Some(rest) = rest.trim_start().strip_prefix("dashu-ecpp") {
+                let mut words = rest.split_whitespace();
+                version = words.next().unwrap_or_default().to_string();
+                unix_time = words
+                    .find(|word| word.starts_with("unix_time="))
+                    .map_or(String::new(), |word| word["unix_time=".len()..].to_string());
+            }
+            continue;
+        }
+        // a word without an = continues the value before it (`outcome=4 steps`)
+        let mut fields: Vec<(String, String)> = Vec::new();
+        for word in line.split_whitespace() {
+            match word.split_once('=') {
+                Some((key, value)) => fields.push((key.to_string(), value.to_string())),
+                None => {
+                    if let Some(last) = fields.last_mut() {
+                        last.1.push(' ');
+                        last.1.push_str(word);
+                    }
+                }
+            }
+        }
+        if in_summary {
+            summary.extend(fields.into_iter().filter(|(key, _)| key != "t"));
+            continue;
+        }
+        let kind = fields.iter().find(|(key, _)| key != "t").map(|(key, _)| key.as_str());
+        match kind {
+            Some("level") => levels.push(fields.into_iter().filter(|(key, _)| key != "t").collect()),
+            Some("job") => {
+                jobs += 1;
+                match field(&fields, "outcome") {
+                    Some("Ready") => ready += 1,
+                    Some("Failed") => failed += 1,
+                    Some("Stale") => stale += 1,
+                    _ => {}
+                }
+                jobs_ms += field(&fields, "lucas_ms").and_then(|ms| ms.parse().ok()).unwrap_or(0.0);
+                jobs_ms += field(&fields, "prepare_ms").and_then(|ms| ms.parse().ok()).unwrap_or(0.0);
+            }
+            Some("order_checks") => {
+                checks += field(&fields, "order_checks").and_then(|n| n.parse().ok()).unwrap_or(0);
+                checks_ms += field(&fields, "order_check_ms").and_then(|ms| ms.parse().ok()).unwrap_or(0.0);
+                check_lines += 1;
+            }
+            Some("step") => steps += 1,
+            Some("drop") => drops += 1,
+            Some("kept") => kept += 1,
+            Some("enlarge") => enlarges += 1,
+            Some("pool_ms") => {
+                pool = ["pool_ms", "classes_ms", "table_ms"].map(|key| field(&fields, key).unwrap_or_default().to_string())
+            }
+            Some("bpsw_ms") => bpsw_ms = field(&fields, "bpsw_ms").unwrap_or_default().to_string(),
+            _ => {
+                if run.is_empty() && field(&fields, "bits").is_some() {
+                    run = fields.into_iter().filter(|(key, _)| key != "t").collect();
+                }
+            }
+        }
+    }
+
+    let of = |key: &str| field(&run, key).unwrap_or("-");
+    let sum = |key: &str| field(&summary, key).unwrap_or("-");
+    let steps = steps.to_string();
+    let level_count = levels.len().to_string();
+    println!("dashu-ecpp {version}, unix time {unix_time}");
+    println!(
+        "{} bits, {} threads, engine {}, schedule {}, seed {}, tdiv {}, pmax {}, max tries {}",
+        of("bits"), of("threads"), of("engine"), of("schedule"), of("seed"), of("tdivexp"), of("pmax"), of("max_tries")
+    );
+    println!();
+    println!(
+        "descent {}ms: {} levels, {} dropped, {} enlarged, {} kept from a file",
+        sum("descent_ms"), field(&summary, "levels").unwrap_or(&level_count), drops, enlarges, kept
+    );
+    println!(
+        "realise {}ms: {} jobs ({} ready, {} failed, {} stale), {} order checks in {:.1}ms, lucas and prepare {:.1}ms",
+        sum("realise_ms"), jobs, ready, failed, stale, checks, checks_ms, jobs_ms
+    );
+    println!("verify {}ms: {} steps", sum("verify_ms"), field(&summary, "verify").unwrap_or(&steps));
+    println!(
+        "outside {}ms: bpsw {}ms, class pool {}ms (classes {}ms, tables {}ms)",
+        sum("outside_ms"), bpsw_ms, pool[0], pool[1], pool[2]
+    );
+    println!("total {}ms: {}", sum("total_ms"), sum("outcome"));
+
+    if levels.is_empty() {
+        return;
+    }
+    println!();
+    let columns = ["level", "bits", "d", "q_bits", "level_ms", "batches", "roots", "cornacchia", "trees_ms", "rounds"];
+    let header: Vec<String> = columns.iter().map(|column| column.to_string()).collect();
+    let rows: Vec<Vec<String>> = levels
+        .iter()
+        .map(|fields| columns.iter().map(|column| field(fields, column).unwrap_or("-").to_string()).collect())
+        .collect();
+    let widths: Vec<usize> = columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| rows.iter().map(|row| row[index].len()).chain(std::iter::once(column.len())).max().expect("a column"))
+        .collect();
+    let line = |row: &[String]| (0..columns.len()).map(|index| format!("{:>width$}", row[index], width = widths[index])).collect::<Vec<_>>().join(" ");
+    println!("{}", line(&header));
+    for row in &rows {
+        println!("{}", line(row));
+    }
+    if check_lines > 1 {
+        println!("(order checks on {} lines, a call of the engine a line)", check_lines);
+    }
 }
 
 fn usage(message: &str) -> ! {

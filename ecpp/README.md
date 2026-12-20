@@ -172,14 +172,16 @@ cargo run --release --example ecpp -- prove [--threads N] [--engine auto|cpu|gpu
 cargo run --release --example ecpp -- descend [--threads N] [--engine auto|cpu|gpu[N]] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] NUMBER
 cargo run --release --example ecpp -- verify [--threads N] FILE
 cargo run --release --example ecpp -- is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
+cargo run --release --example ecpp -- log FILE
 ```
 
 Numbers are decimal, or hexadecimal with a `0x` prefix.  `prove` writes the
 certificate to `FILE` (or the standard output) after checking it with this
 crate's verifier, and to `FILE` with the extension `gp` instead as the
 vector of a `primecert` of PARI/GP, which `primecertisvalid` of PARI/GP and
-the `ecpp-check` of CM verify as well; the exit code is 0 for a prime, 1
-for a composite or an invalid certificate, 2 for a wrong command line.
+the `ecpp-check` of CM verify as well; its log goes to `FILE` with the
+extension `log`.  The exit code is 0 for a prime, 1 for a composite or an
+invalid certificate, 2 for a wrong command line.
 
 With `--progress FILE`, a proof that is killed is gone on with by running
 the same command again.  `descend` runs the first phase alone, the search
@@ -194,7 +196,11 @@ record a line, the time since the proof began and `key=value` fields (the
 first names the record), for every level of the descent (what its scan did:
 batches, square roots, Cornacchia, the remainder trees, the Miller–Rabin
 rounds), every job of the realisation (the Lucas test, the preparation, the
-order checks) and the totals; comments start with `#`.  It parses with
+order checks) and the totals; comments start with `#`.  Without `--log`,
+`prove --out FILE` logs to `FILE` with the extension `log`, and a `prove`
+without `--out` does not log at all.  `ecpp log FILE` reads a log back: the
+run, the times of the phases, and the levels of the descent in a table.
+It also parses with
 `awk`: `awk '$2 ~ /^job=/ && $5 == "outcome=Ready" { t += substr($4, 13) } END { print t }' FILE`
 is the time the preparations of the levels the chain kept took in all, in
 milliseconds.
