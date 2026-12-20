@@ -44,14 +44,18 @@
 //! ```
 //!
 //! Every step only carries its own parameters; the number it applies to is
-//! the next number of the step above.  This crate writes no `[Signature]`:
-//! Primo signs with its own private key.  There is no published description
-//! of the format; the meaning of the fields is taken from the ecpp-verifier
-//! of tomato42 and from certificates written by Primo.
+//! the next number of the step above, and its `J`, `A` and `B` are written
+//! as the representative of the smallest absolute value, in `(-n/2, n/2]`,
+//! with the negative values as `-$hex` (the residue of one sign is as
+//! good as the other, but factordb takes the small one only).  This crate
+//! writes no `[Signature]`: Primo signs with its own private key.  There is
+//! no published description of the format; the meaning of the fields is
+//! taken from the ecpp-verifier of tomato42 and from certificates written
+//! by Primo.
 
 use std::fmt::Write as _;
 
-use dashu_base::{BitTest as _, UnsignedAbs as _};
+use dashu_base::{BitTest as _, RemEuclid as _, UnsignedAbs as _};
 use dashu_int::{IBig, Sign, UBig};
 
 use super::{Certificate, Curve, Step};
@@ -103,6 +107,19 @@ pub(crate) fn format_number(x: &IBig) -> String {
 /// `n` in decimal digits.
 fn decimal(x: &UBig) -> usize {
     x.to_string().len()
+}
+
+/// `x` as the representative of the smallest absolute value, in
+/// `(-n/2, n/2]`, as Primo and the verifiers that take its certificates
+/// have it: `r = x mod n` kept when `r <= n/2`, `r - n` when it is larger.
+fn symmetric(x: &IBig, n: &UBig) -> IBig {
+    let modulus = n.as_ibig();
+    let r = x.rem_euclid(modulus.clone());
+    if r.clone() << 1usize > *n {
+        -(n - r).as_ibig()
+    } else {
+        r.as_ibig().clone()
+    }
 }
 
 /// The `Created` line for a Unix time (seconds), in UTC, as Primo writes it:
@@ -187,18 +204,34 @@ pub(crate) fn write(cert: &Certificate, out: &mut String, info: &PrimoInfo) {
     writeln!(out, "DecimalSize={}", decimal(&cert.n)).unwrap();
     writeln!(out, "BinarySize={}", cert.n.bit_len()).unwrap();
 
+    // the number of every step: the first proves the candidate, every other
+    // one the number the step above yields; the chain of a certificate that
+    // was verified is exact, so a step whose division fails has the steps
+    // below written as they are
+    let mut numbers = Vec::with_capacity(cert.steps.len());
+    let mut number = cert.n.clone();
+    for step in &cert.steps {
+        numbers.push(number.clone());
+        match step.next(&number) {
+            Some(next) => number = next,
+            None => break,
+        }
+    }
+
     for (index, step) in cert.steps.iter().enumerate() {
         writeln!(out).unwrap();
         writeln!(out, "[{}]", index + 1).unwrap();
+        // J, A and B, into (-n/2, n/2]
+        let reduced = |x: &IBig| numbers.get(index).map_or_else(|| x.clone(), |n| symmetric(x, n));
         match step {
             Step::Ec { s, w, curve, t } => {
                 writeln!(out, "S={}", format_number(s.as_ibig())).unwrap();
                 writeln!(out, "W={}", format_number(w)).unwrap();
                 match curve {
-                    Curve::J(j) => writeln!(out, "J={}", format_number(j)).unwrap(),
+                    Curve::J(j) => writeln!(out, "J={}", format_number(&reduced(j))).unwrap(),
                     Curve::Ab { a, b } => {
-                        writeln!(out, "A={}", format_number(a)).unwrap();
-                        writeln!(out, "B={}", format_number(b)).unwrap();
+                        writeln!(out, "A={}", format_number(&reduced(a))).unwrap();
+                        writeln!(out, "B={}", format_number(&reduced(b))).unwrap();
                     }
                 }
                 writeln!(out, "T={}", format_number(t.as_ibig())).unwrap();
@@ -457,6 +490,25 @@ mod tests {
         for text in ["", "-", "$", "-0", "+$1", "$1 2", "$g", "23", "$-1"] {
             assert!(parse_number(text, 1, "X").is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn the_curve_of_a_step_is_written_small() {
+        // the residue of one sign is as good as the other: the written one is the small
+        let n = UBig::from(101u8);
+        for (x, written) in [(0, "0"), (1, "$1"), (50, "$32"), (51, "-$32"), (100, "-$1"), (101, "0"), (-1, "-$1"), (-51, "$32"), (202, "0"), (153, "-$31")] {
+            assert_eq!(format_number(&symmetric(&IBig::from(x), &n)), written, "{x}");
+        }
+        // a j-invariant over half the number is written negative, and reads the same again
+        let n = UBig::from(101u8);
+        // 101 + 1 - 67 = 5 * 7: the next number is 7, a prime
+        let step = Step::Ec { s: UBig::from(5u8), w: IBig::from(67), curve: Curve::J(IBig::from(60)), t: UBig::from(3u8) };
+        let cert = Certificate { n, steps: vec![step], discriminants: Vec::new() };
+        let written = cert.to_primo();
+        assert!(written.contains("J=-$29\n"), "{written}");
+        // the written form is the one it reads back to, and writes again
+        let read = Certificate::from_primo(&written).unwrap();
+        assert_eq!(read.to_primo(), written);
     }
 
     #[test]

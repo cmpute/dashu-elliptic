@@ -117,7 +117,8 @@ verify(&n, &certificate)?;
 print!("{}", certificate.to_primo());
 ```
 
-`to_primo()` writes the `Format=4` of Primo; `to_pari()` gives the vector
+`to_primo()` writes the `Format=4` of Primo, the curve of a step as the
+smallest representative in `(-n/2, n/2]`, which is what factordb takes; `to_pari()` gives the vector
 of a `primecert` of PARI/GP instead, for `primecertisvalid` of PARI/GP and
 for the `ecpp-check` of CM (`None` for an N-1 or an N+1 step, which the
 vector has no place for).
