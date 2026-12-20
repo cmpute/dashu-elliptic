@@ -30,10 +30,12 @@
 //! While a proof runs, a line on the terminal says where it is, when the
 //! standard error is a terminal; `--no-progress` does without it.
 //! `--log FILE` writes what the proof did to `FILE`, a record a line with
-//! the time of every level and phase; by default the log of `prove` goes
+//! the time of every level and phase, under a header that says the version
+//! and the commit of the build; by default the log of `prove` goes
 //! beside the file of `--out`, with the extension `log`, and `--log` names
 //! another file.  `log FILE` reads a log back, the run, the phases and the
-//! levels of the descent in a table.  `--verbose` reports on the standard
+//! levels of the descent in a table.  `--version` says the version and the
+//! commit of the binary.  `--verbose` reports on the standard
 //! error line by line instead (every step, the times of the phases).
 //!
 //! With `--progress FILE` a proof keeps its progress in `FILE`: started
@@ -50,7 +52,7 @@
 use std::time::Instant;
 
 use dashu_base::BitTest as _;
-use dashu_ecpp::{descend, prove, verify_with_threads, Certificate, EngineChoice, Params, ProveOptions, Schedule};
+use dashu_ecpp::{descend, prove, verify_with_threads, Certificate, EngineChoice, Params, ProveOptions, Schedule, COMMIT, VERSION};
 use dashu_int::UBig;
 
 const USAGE: &str = "usage:
@@ -59,6 +61,7 @@ const USAGE: &str = "usage:
   ecpp verify [--threads N] FILE
   ecpp is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
   ecpp log FILE
+  ecpp --version
 numbers are decimal, or hexadecimal with a 0x prefix";
 
 /// What the command line says besides the command.
@@ -147,6 +150,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|first| first == "--version") {
+        println!("dashu-ecpp {VERSION} commit {COMMIT}");
+        return;
+    }
     let Some(command) = args.first().cloned() else {
         usage("no command");
     };
@@ -329,6 +336,7 @@ fn field<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
 fn log_view(path: &str) {
     let text = std::fs::read_to_string(path).unwrap_or_else(|error| usage(&format!("{path}: {error}")));
     let mut version = String::new();
+    let mut commit = String::new();
     let mut unix_time = String::new();
     // the first record, what the proof ran with
     let mut run: Vec<(String, String)> = Vec::new();
@@ -352,9 +360,13 @@ fn log_view(path: &str) {
             } else if let Some(rest) = rest.trim_start().strip_prefix("dashu-ecpp") {
                 let mut words = rest.split_whitespace();
                 version = words.next().unwrap_or_default().to_string();
-                unix_time = words
-                    .find(|word| word.starts_with("unix_time="))
-                    .map_or(String::new(), |word| word["unix_time=".len()..].to_string());
+                for word in words {
+                    if let Some(hash) = word.strip_prefix("commit=") {
+                        commit = hash.to_string();
+                    } else if let Some(time) = word.strip_prefix("unix_time=") {
+                        unix_time = time.to_string();
+                    }
+                }
             }
             continue;
         }
@@ -414,7 +426,8 @@ fn log_view(path: &str) {
     let sum = |key: &str| field(&summary, key).unwrap_or("-");
     let steps = steps.to_string();
     let level_count = levels.len().to_string();
-    println!("dashu-ecpp {version}, unix time {unix_time}");
+    let commit_note = if commit.is_empty() { String::new() } else { format!("commit {commit}, ") };
+    println!("dashu-ecpp {version}, {commit_note}unix time {unix_time}");
     println!(
         "{} bits, {} threads, engine {}, schedule {}, seed {}, tdiv {}, pmax {}, max tries {}",
         of("bits"), of("threads"), of("engine"), of("schedule"), of("seed"), of("tdivexp"), of("pmax"), of("max_tries")

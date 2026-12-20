@@ -159,7 +159,7 @@ impl Reporter {
             let seed = options.seed.map_or_else(|| "system".to_string(), |seed| seed.to_string());
             let table = |value: Option<u32>| value.map_or_else(|| "table".to_string(), |value| value.to_string());
             let pmax = options.params.pmax.map_or_else(|| "table".to_string(), |pmax| pmax.to_string());
-            reporter.log(&format!("# dashu-ecpp {}  unix_time={unix}", env!("CARGO_PKG_VERSION")));
+            reporter.log(&format!("# dashu-ecpp {} commit={} unix_time={unix}", crate::VERSION, crate::COMMIT));
             reporter.log(&format!(
                 "bits={bits} threads={} seed={seed} engine={} schedule={} tdivexp={} pmax={pmax} max_tries={}",
                 options.threads.unwrap_or(0),

@@ -359,7 +359,7 @@ mod tests {
         let info = PrimoInfo { comments: vec!["a test".into(), "".into()], ..Default::default() };
         let mut written = String::new();
         cert.write_primo(&mut written, &info);
-        assert!(written.starts_with("[PRIMO - Primality Certificate]\nVersion=dashu-ecpp 0.1.0\nFormat=4\nID="), "{written}");
+        assert!(written.starts_with(&format!("[PRIMO - Primality Certificate]\nVersion=dashu-ecpp {}\nFormat=4\nID=", crate::VERSION)), "{written}");
         assert!(written.contains("\n[Comments]\na test\n\n"), "{written}");
         let read = Certificate::from_primo(&written).unwrap();
         assert_eq!((read.n, read.steps), (cert.n.clone(), cert.steps.clone()));

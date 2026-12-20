@@ -42,6 +42,14 @@
 
 pub use dashu_int::{IBig, UBig};
 
+/// The version of the crate.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The commit of the checkout the crate was built from, `-dirty` when it had
+/// changes, `unknown` when git was not there at the build.  A log file tells
+/// it with the version.
+pub const COMMIT: &str = env!("DASHU_ECPP_COMMIT");
+
 pub mod cert;
 mod classpoly;
 mod disc;

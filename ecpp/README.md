@@ -173,6 +173,7 @@ cargo run --release --example ecpp -- descend [--threads N] [--engine auto|cpu|g
 cargo run --release --example ecpp -- verify [--threads N] FILE
 cargo run --release --example ecpp -- is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
 cargo run --release --example ecpp -- log FILE
+cargo run --release --example ecpp -- --version
 ```
 
 Numbers are decimal, or hexadecimal with a `0x` prefix.  `prove` writes the
@@ -197,10 +198,12 @@ first names the record), for every level of the descent (its discriminant
 with its class number, what its scan did: batches, square roots, Cornacchia,
 the remainder trees, the Miller–Rabin rounds), every job of the realisation
 (the Lucas test, the preparation, the order checks) and the totals; comments
-start with `#`.  Without `--log`,
+start with `#`, and the header says the version and the commit of the
+build.  Without `--log`,
 `prove --out FILE` logs to `FILE` with the extension `log`, and a `prove`
 without `--out` does not log at all.  `ecpp log FILE` reads a log back: the
 run, the times of the phases, and the levels of the descent in a table.
+`ecpp --version` says the version and the commit of the binary.
 It also parses with
 `awk`: `awk '$2 ~ /^job=/ && $5 == "outcome=Ready" { t += substr($4, 13) } END { print t }' FILE`
 is the time the preparations of the levels the chain kept took in all, in
