@@ -12,6 +12,8 @@
 //! depends on an engine being right: [`crate::prove`] verifies what it
 //! returns.
 
+use std::sync::{Mutex, OnceLock};
+
 use crate::error::EngineError;
 use crate::nt::bpsw::strong_probable_prime_to_base_2;
 use crate::par;
@@ -127,6 +129,47 @@ pub trait Engine: Send + Sync {
 /// the GPU engine).
 pub const AUTO_GPU_BITS: usize = 8192;
 
+/// How many proofs on `auto` may be on one GPU: a proof leaves most of a
+/// card idle, and the cores limit before the cards do (PLAN-SCHDULE.md, 5).
+const SLOTS: usize = 2;
+
+/// The slot in a card that [`EngineChoice::Auto`] holds in this process, if
+/// any: one per process, let go of when it ends.
+#[cfg(feature = "gpu")]
+static CARD: OnceLock<Mutex<Option<(usize, std::fs::File)>>> = OnceLock::new();
+
+/// The card [`EngineChoice::Auto`] takes, and the slot held in it: the first
+/// card of the `count` there are that has a slot left, by the lock files of
+/// `dir`.  `None` when there is none, or when no slot can be kept (the
+/// directory cannot be written): the first card is taken then, as it was
+/// before there were slots.
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+fn take_card(count: usize, dir: &std::path::Path) -> Option<(usize, std::fs::File)> {
+    for ordinal in 0..count {
+        for slot in 0..SLOTS {
+            let path = dir.join(format!("gpu{ordinal}-{slot}.lock"));
+            let file = std::fs::File::options().read(true).write(true).create(true).truncate(false).open(&path).ok()?;
+            if file.try_lock().is_ok() {
+                return Some((ordinal, file));
+            }
+        }
+    }
+    None
+}
+
+/// [`take_card`] where the slots of the user are kept: a directory of the
+/// temporary directory, made if it is not there.
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+fn take_a_card() -> Option<(usize, std::fs::File)> {
+    use std::os::unix::fs::MetadataExt as _;
+    // whose slots: the user, by the owner of this process
+    let user = std::fs::metadata("/proc/self").ok()?.uid();
+    let dir = std::env::temp_dir().join(format!("dashu-ecpp-{user}"));
+    std::fs::create_dir_all(&dir).ok()?;
+    let count = dashu_monty_cuda::Device::count().unwrap_or(0);
+    take_card(count, &dir)
+}
+
 /// The engine of a proof.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum EngineChoice {
@@ -185,7 +228,43 @@ fn auto(bits: usize) -> Box<dyn Engine> {
     if bits < AUTO_GPU_BITS {
         return Box::new(CpuEngine);
     }
-    GpuEngine::new(0).map(|gpu| Box::new(gpu) as Box<dyn Engine>).unwrap_or_else(|_| Box::new(CpuEngine))
+    // Several proofs of the user on `auto` (one to a process) share the cards
+    // out between them by lock files: the first card with a slot free is
+    // this process's from then on.  A card named by `gpu`K` is not shared
+    // out.
+    #[cfg(target_os = "linux")]
+    let ordinal = {
+        let mut held = CARD.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if held.is_none() {
+            *held = take_a_card();
+        }
+        held.as_ref().map(|(ordinal, _)| *ordinal).unwrap_or(0)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let ordinal = 0;
+    GpuEngine::new(ordinal).map(|gpu| Box::new(gpu) as Box<dyn Engine>).unwrap_or_else(|_| Box::new(CpuEngine))
+}
+
+#[cfg(all(test, feature = "gpu", target_os = "linux"))]
+mod cards {
+    use super::*;
+
+    #[test]
+    fn the_cards_are_shared_out() {
+        // Two slots a card, the cards in order; a card none of whose slots
+        // is free is passed over, and the slots are let go of with the files.
+        let dir = std::env::temp_dir().join(format!("dashu-ecpp-cards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(take_card(2, &dir).is_none());
+        std::fs::create_dir_all(&dir).unwrap();
+        let held: Vec<(usize, std::fs::File)> = (0..5).filter_map(|_| take_card(2, &dir)).collect();
+        let cards: Vec<usize> = held.iter().map(|&(ordinal, _)| ordinal).collect();
+        assert_eq!(cards, [0, 0, 1, 1]);
+        drop(held);
+        assert_eq!(take_card(1, &dir).map(|(ordinal, _)| ordinal), Some(0));
+        assert!(take_card(0, &dir).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(not(feature = "gpu"))]

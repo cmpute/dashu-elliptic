@@ -2,7 +2,7 @@
 name = "dashu-ecpp"
 version.workspace = true
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license.workspace = true
 repository.workspace = true
 description = "Elliptic curve primality proving (ECPP) with certificates in Primo's format, on dashu-int"
