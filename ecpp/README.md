@@ -11,9 +11,12 @@ their N-1 and N+1 steps.
 The algorithm is the `ecpp` module of FLINT (see [NOTICE](NOTICE)), with
 the two-phase schedule of Enge's CM library: a serial descent fixes the
 parameters of every step, then the steps are realised independently of each
-other, in parallel.  Everything the prover does is checked by the verifier
-before `prove` returns, so the correctness of a certificate never depends
-on the numerics of the class polynomials.
+other, in parallel.  From 2048 bits on each step is realised as soon as the
+descent has settled its level, on the threads the descent leaves
+([`Schedule::Alternating`](Schedule)); the certificate is the same.  Everything
+the prover does is checked by the verifier before `prove` returns, so the
+correctness of a certificate never depends on the numerics of the class
+polynomials.
 
 ## Status
 
@@ -46,13 +49,26 @@ Done:
 - the GPU engine (the `gpu` feature): the order checks of all the base
   curves of a step in one batch, on the Weierstrass ladders of
   [dashu-monty-cuda](../monty-cuda);
+- the alternating schedule (`schedule`): the realisation of a level begins
+  while the descent goes on, on half the threads at most, and the order
+  checks of the chain are asked of the engine when the descent is through
+  (`src/schedule.rs`);
+- a proof reports itself: a progress line on the terminal, a log file with
+  the time of every level and phase (`log`), and the verbose report
+  (`src/report.rs`);
+- `auto` shares the GPUs out between the proofs of a user, two to a card
+  at most, by lock files;
 - the command line.
 
 Not done:
 
-- the overlap of the descent with the realisation, and a scheduling that
-  gives some steps to the GPU and the others to the CPU threads (the
-  timings below say what it would gain: little on this machine).
+- a second GPU for one proof: it would have to run the later waves of a
+  scan's batch speculatively, which is a change to the scan and to the
+  engine (PLAN-SCHDULE.md, 5.5).  One proof leaves most of a card idle, so
+  more cards are for more proofs;
+- a j recovery that can be interrupted: it is one thread's work for seconds,
+  so the bursts of the descent wait for the thread, and that is what keeps
+  the alternating schedule from hiding the whole realisation.
 
 Whether Primo itself accepts the certificates this crate writes has not
 been tried (they carry no `[Signature]`): please try one with
@@ -68,6 +84,17 @@ run time (see the README of dashu-monty-cuda):
 cargo run --release --features gpu --example ecpp -- prove --engine gpu NUMBER
 ```
 
+While it runs, a proof draws one line on the terminal (when the standard
+error is a terminal), and replaces it with a summary at the end:
+
+```text
+ecpp 5000b ↓[████████████░░░░]  61% L74·3120b 12.3s ↑[███████████████░░░]  78% 58/74
+ecpp 5000b done: 161 steps in 20.2s (descent 19.1s, realisation 0.3s, verify 0.8s)
+```
+
+The first bar is the descent, by the bits it took off; the second the
+realisation, by the levels through of those the descent settled.
+
 From Rust:
 
 ```rust
@@ -82,7 +109,8 @@ print!("{}", certificate.to_primo());
 ```
 
 `ProveOptions` has the number of threads (all the cores by default), a seed,
-the engine, three tuning parameters, `verbose`, and:
+the engine, the schedule, three tuning parameters, and what the proof
+reports of itself (`progress_bar`, `log`, `verbose`):
 
 - the engine ([`EngineChoice`]) is what multiplies the points of the steps
   and does the modular powers of the descent: `Cpu`; `Gpu { ordinal }`, one
@@ -90,8 +118,27 @@ the engine, three tuning parameters, `verbose`, and:
   first GPU for a number of [`AUTO_GPU_BITS`](engine::AUTO_GPU_BITS) bits
   or more when the feature is built in and there is a GPU, and the CPU
   otherwise.  The GPU engine gives the certificate of the CPU engine: the
-  curves and the checks are the same, only where they run differs.
+  curves and the checks are the same, only where they run differs.  With
+  `Auto`, several proofs of the user (one to a process) share the GPUs: each
+  takes the first card of which fewer than two are held, by a lock file in
+  the temporary directory that goes with the process; a card asked for by
+  name is not shared out.
 
+- `schedule` ([`Schedule`]): `TwoPhase`, the descent of the whole chain and
+  then the realisation of all the steps; `Alternating`, each level realised
+  (its Lucas test, its curves, and for the CPU engine its order checks) as
+  soon as the descent settles it, on background threads the descent leaves
+  free — half the threads at most — and, for an engine that takes many
+  checks together (the GPU), the order checks of the chain in one call when
+  the descent is through; or `Auto` (the default), which alternates from
+  [`ALTERNATE_BITS`] bits on when there are two threads at least.  The
+  certificate does not depend on the schedule: the scans cost their
+  candidates as if no class data had been computed, and the random choices
+  depend on the seed and the level only.  `Alternating` on one thread is
+  correct and slower: the one core is shared.
+
+- `progress_bar` (on by default), `log` and `verbose`: see the command line
+  below.
 - `cache_dir`: the class polynomial data are kept there between the proofs,
   a file per discriminant and kind of data, and found there by the next
   proofs.  A missing or damaged file only costs time: the data are
@@ -108,15 +155,16 @@ the engine, three tuning parameters, `verbose`, and:
   phase alone and leaves such a file.
 
 The same n, seed and number of threads give the same certificate, whatever
-the cache directory holds.  The number of threads matters because the scan
+the cache directory holds and whatever the schedule.  The number of threads
+matters because the scan
 ranks the candidates by their cost per bit gained, and counts its own cost
 as lower when there are more threads.
 
 From the command line:
 
 ```text
-cargo run --release --example ecpp -- prove [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--out FILE] NUMBER
-cargo run --release --example ecpp -- descend [--threads N] [--tdivexp E] [--cache-dir DIR] --progress FILE NUMBER
+cargo run --release --example ecpp -- prove [--threads N] [--engine auto|cpu|gpu[N]] [--schedule auto|two-phase|alternating] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] [--out FILE] NUMBER
+cargo run --release --example ecpp -- descend [--threads N] [--engine auto|cpu|gpu[N]] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] NUMBER
 cargo run --release --example ecpp -- verify [--threads N] FILE
 cargo run --release --example ecpp -- is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
 ```
@@ -134,8 +182,28 @@ realises it in a few seconds.  The descent does not depend on the seed:
 runs after it take the seed from the file.  The file has to be removed for
 a proof from scratch.
 
+`--log FILE` writes what the proof did, to read it again afterwards: a
+record a line, the time since the proof began and `key=value` fields (the
+first names the record), for every level of the descent (what its scan did:
+batches, square roots, Cornacchia, the remainder trees, the Miller–Rabin
+rounds), every job of the realisation (the Lucas test, the preparation, the
+order checks) and the totals; comments start with `#`.  It parses with
+`awk`: `awk '$2 ~ /^job=/ && $5 == "outcome=Ready" { t += substr($4, 13) } END { print t }' FILE`
+is the time the preparations of the levels the chain kept took in all, in
+milliseconds.
+`--verbose` reports on the standard error
+instead, line by line (every step, the times of the phases), and draws no
+progress line; `--no-progress` does without the line.
+
+Several proofs at once (a machine with more cards, or a proof that leaves
+cores idle): run one process to a number, each with `--engine auto` (or
+`gpu0`, `gpu1`, …), and give them their share of the threads with
+`--threads`: two fit on a card before the cores run out, at 5000 bits.
+
 For timings: `cargo run --release --example timing -- [threads] [bits...]`,
-or `-- [threads] --engine cpu|gpu[N] [bits...]` to time an engine.
+`-- [threads] --engine cpu|gpu[N] [bits...]` to time an engine, or
+`-- [threads] --schedule auto|two-phase|alternating [bits...]` to time a
+schedule.
 
 ## Timings
 
@@ -163,6 +231,31 @@ took 7 to 10 % off a 5000-bit proof; on one thread it changes nothing.  The
 one-thread time at 4096 bits was 243 s at v0.6 (descent 170 s, realisation
 60 s); the realisation is 95 s now, and which commit made it dearer was not
 traced.
+
+The two schedules, one random prime of each size (three at 5000 bits with
+the GPU), `timing` with its default seed:
+
+| bits | engine, threads | two phases | alternating |
+|---|---|---|---|
+| 2048 | CPU, 24 | 1.41 s | 0.98 s |
+| 2048 | GPU, 24 | 1.54 s | 1.18 s |
+| 3000 | CPU, 24 | 8.79 s | 5.66 s |
+| 3000 | GPU, 24 | 8.62 s | 5.82 s |
+| 4096 | GPU, 24 | 19.6 s | 15.5 s |
+| 5000 | GPU, 24 | 24.1 / 28.0 / 29.9 s | 18.3 / 22.5 / 19.9 s |
+| 5000 | CPU, 24 | 32.5 s | 31.1 s |
+| 3000 | GPU, 4 | 11.2 s | 9.7 s |
+| 3000 | CPU, 4 | 16.7 s | 16.9 s |
+
+The verification (0.7 to 0.8 s at 5000 bits) is in these times.  With the
+GPU engine the realisation is CPU work waiting to be hidden (the class
+data and the j recovery of each level), and a fifth to a third of a
+5000-bit proof goes; with the CPU engine the order checks want every
+thread, and the alternating schedule takes little off and nothing on four
+threads.  The two phases themselves are what they were: the same three
+5000-bit primes took 24.2 / 28.1 / 29.8 s before the schedule existed, and
+one thread is not affected (4.87 s and 69.8 s at 2048 and 4096 bits, then
+as now).
 
 One 8192-bit prime on 24 threads: 426 s, 229 steps, verified in 5.6 s
 (descent 347 s, realisation 69 s, largest class number 392; 617 s before
@@ -239,7 +332,13 @@ with, resuming after the pool was enlarged), enlarging the pool in place
 per-scan sizes), and the prover on random primes from 40 to 300 digits, on the two
 numbers above, on a 1040-bit prime with 1, 2 and 4 threads, on FLINT's
 regression case (1950 bits, n = 7 mod 8, where the first two pools have no
-candidate worth its cost), and on composites.
+candidate worth its cost), and on composites.  The alternating schedule
+gives the certificate of the two phases on all of these and on a 1000-bit
+prime with 1, 2, 4 and 24 threads (with the CPU engine, and with the GPU
+engine at 300, 600 and 1040 bits); a descent that goes back drops the jobs
+of the levels it gives up; a resume from a journal realises only the levels
+without a step, whichever the schedule; the log parses and its totals add
+up; the engine is asked on the thread of the proof only.
 
 Two vectors are too large for git; the tests that use them (ignored by
 default) skip themselves, with a note, while the files are missing.  The
@@ -267,11 +366,16 @@ src/
   scan.rs      one step of the descent: square roots, Cornacchia, batch trial division, tests
   downrun.rs   phase 1
   realise.rs   phase 2
+  schedule.rs  the alternating schedule: the jobs of the levels on
+               background threads, and the checks when the descent is through
+  par.rs       std::thread::scope around a queue of indices; a thread can
+               let its bursts leave threads to the jobs of a proof
   progress.rs  the progress file
+  report.rs    the progress line, the log file and the verbose report
   engine/      the Engine trait, the CPU engine and (feature gpu) the GPU
                engine, which takes the order checks of a step and the
                modular powers of the descent
-  prove.rs     prove, is_prime and descend
+  prove.rs     prove, is_prime and descend; the options and the schedules
   nt/          the modular inverse (measured faster than the library
                paths), the two halves of BPSW apart, Lucas sequences, and
                the parallel tree drivers of the batch factoring
