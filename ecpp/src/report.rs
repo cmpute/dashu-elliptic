@@ -417,9 +417,10 @@ impl DescentObserver for Reporter {
             &mut state,
             self.start,
             &format!(
-                "level={level} bits={} d={} q_bits={} level_ms={:.1} batches={} roots={} roots_ms={:.1} cornacchia={} cornacchia_ms={:.1} orders={} cofactors={} trees_ms={:.1} rest_ms={:.1} rounds={} tests={} rounds_ms={:.1}",
+                "level={level} bits={} d={} h={} q_bits={} level_ms={:.1} batches={} roots={} roots_ms={:.1} cornacchia={} cornacchia_ms={:.1} orders={} cofactors={} trees_ms={:.1} rest_ms={:.1} rounds={} tests={} rounds_ms={:.1}",
                 n.bit_len(),
                 choice.d,
+                dashu_quadratic::reduced_forms(choice.d).len(),
                 choice.q.bit_len(),
                 ms(took),
                 timing.batches, timing.roots, timing.roots_ms, timing.cornacchia, timing.cornacchia_ms, timing.orders, timing.cofactors, timing.trees_ms, timing.rest_ms, timing.rounds, timing.tests, timing.rounds_ms

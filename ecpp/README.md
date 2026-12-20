@@ -193,10 +193,11 @@ a proof from scratch.
 
 `--log FILE` writes what the proof did, to read it again afterwards: a
 record a line, the time since the proof began and `key=value` fields (the
-first names the record), for every level of the descent (what its scan did:
-batches, square roots, Cornacchia, the remainder trees, the Miller–Rabin
-rounds), every job of the realisation (the Lucas test, the preparation, the
-order checks) and the totals; comments start with `#`.  Without `--log`,
+first names the record), for every level of the descent (its discriminant
+with its class number, what its scan did: batches, square roots, Cornacchia,
+the remainder trees, the Miller–Rabin rounds), every job of the realisation
+(the Lucas test, the preparation, the order checks) and the totals; comments
+start with `#`.  Without `--log`,
 `prove --out FILE` logs to `FILE` with the extension `log`, and a `prove`
 without `--out` does not log at all.  `ecpp log FILE` reads a log back: the
 run, the times of the phases, and the levels of the descent in a table.

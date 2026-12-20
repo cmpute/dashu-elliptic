@@ -439,7 +439,7 @@ fn log_view(path: &str) {
         return;
     }
     println!();
-    let columns = ["level", "bits", "d", "q_bits", "level_ms", "batches", "roots", "cornacchia", "trees_ms", "rounds"];
+    let columns = ["level", "bits", "d", "h", "q_bits", "level_ms", "batches", "roots", "cornacchia", "trees_ms", "rounds"];
     let header: Vec<String> = columns.iter().map(|column| column.to_string()).collect();
     let rows: Vec<Vec<String>> = levels
         .iter()
