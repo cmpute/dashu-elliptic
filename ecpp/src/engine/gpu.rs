@@ -587,7 +587,7 @@ impl Engine for GpuEngine {
 
 /// The shape of the ladders for a modulus of `bits` bits: one wave of a
 /// small batch takes the latency of one ladder, which is shortest with
-/// about five limbs to a thread (PLAN.md, the record of the GPU engine), so
+/// about five limbs to a thread (PLAN.md in the git history says why), so
 /// the fewest threads that leave as many, up to 32; where that has no
 /// ladders, the shape of [`shape::suggest_ladder`].
 fn ladder_shape(bits: usize) -> Option<Shape> {

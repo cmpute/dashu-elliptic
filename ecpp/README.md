@@ -419,8 +419,9 @@ examples/
   timing.rs    the timings above
 ```
 
-`PLAN.md` is the design document (in Chinese), with the state of every
-milestone, the measurements and the open points.
+`PERF.md` lists the performance work that is still open, with the numbers
+of the whole proofs that priced it (the design document, `PLAN.md`, is in
+the git history: every milestone of it is done).
 
 ## License
 
