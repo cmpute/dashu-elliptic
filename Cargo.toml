@@ -11,7 +11,10 @@ repository = "https://github.com/cmpute/dashu-elliptic"
 [workspace.dependencies]
 # 0.6.4: lucas_uv, ModularSymbols for IBig, the primitive-Rem word kernels;
 # the git pin below adds the unreleased SqrtPlan and PartialEuclid on top
-dashu-int = "0.6.4"
+# fma-ntt: the SIMD-accelerated NTT backend of the big multiplications
+# (the class polynomial evaluation at the top of every proof), with the
+# target features of the host from .cargo/config.toml
+dashu-int = { version = "0.6.4", features = ["fma-ntt"] }
 dashu-base = "0.6"
 dashu-ntheory = "0.1"
 dashu-poly = "0.1"

@@ -1,0 +1,9 @@
+# The binaries of this repository run where they are built: the word
+# arithmetic of dashu-int takes the SIMD paths only when the target has
+# them (`target_feature = "fma"`), and the FMA-NTT of dashu-int wants a
+# target with a fused multiply-add outright.  `target-cpu=native` gives
+# the compiler all of the host's features; the result is not portable
+# (an older CPU stops at an illegal instruction), which is fine for the
+# proofs this repository exists for.
+[build]
+rustflags = ["-C", "target-cpu=native"]
