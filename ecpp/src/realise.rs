@@ -42,6 +42,7 @@ use crate::engine::{Engine, PointJob, PointOutcome, Twist};
 use crate::error::EngineError;
 use crate::nt::bpsw::strong_lucas_probable_prime;
 use crate::progress::Journal;
+use crate::report::{Job, Reporter};
 use crate::rng::Rng;
 use crate::scan::Candidate;
 
@@ -52,10 +53,17 @@ pub(crate) struct Realised {
     pub step: Step,
     /// The discriminant, for information.
     pub discriminant: i64,
-    /// How long the realisation took, from its start to the level's result.
+    /// How long the realisation took: from the level's submission to its
+    /// result, the time it waited included.
     pub time: std::time::Duration,
     /// Of which the order checks of the rounds the level was in.
     pub checks: std::time::Duration,
+    /// Of which the Lucas test of the cofactor and the preparation of the
+    /// curves.
+    pub lucas: std::time::Duration,
+    pub prepare: std::time::Duration,
+    /// How long the curves waited for their checks.
+    pub queued: std::time::Duration,
 }
 
 /// Why a step could not be realised.
@@ -185,7 +193,7 @@ fn abscissa(ring: &MontgomeryRepr, a: &IBig, b: &IBig, character: i8, rng: &mut 
 
 /// The random choices of a level depend on the level and the seed only, not
 /// on the thread that prepares it or on the retries above.
-fn level_rng(seed: u64, level: usize) -> Rng {
+pub(crate) fn level_rng(seed: u64, level: usize) -> Rng {
     Rng::from_seed(seed.wrapping_add((level as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
 }
 
@@ -208,15 +216,15 @@ fn level_rng(seed: u64, level: usize) -> Rng {
 /// base curve, a level's next curve only when the one before did not do; for
 /// one that batches them ([`Engine::check_orders`]`), all the curves of all
 /// the levels at once.  The outcomes are the same.  The steps realised are
-/// written to the journal at the end.
+/// written to the journal at the end; everything is told to `reporter`.
 pub(crate) fn realise_chain(
     descent: &Descent<'_, '_>,
-    class: &ClassData,
     engine: &dyn Engine,
     seed: u64,
     threads: usize,
     done: &[bool],
     journal: Option<&Journal>,
+    reporter: &Reporter,
 ) -> Vec<Option<Result<Realised, RealiseError>>> {
     use std::time::{Duration, Instant};
     let count = descent.levels.len();
@@ -229,12 +237,18 @@ pub(crate) fn realise_chain(
     //    order checks would, and is not realised.  The cofactor of the last
     //    level is below 2^64 and prime; were it to fail, the candidate is
     //    given up on.
-    let lucas = crate::par::map(count, threads, |level| strong_lucas_probable_prime(&candidate_of(level).q));
+    let lucas: Vec<(bool, Duration)> = crate::par::map(count, threads, |level| {
+        let start = Instant::now();
+        let passed = strong_lucas_probable_prime(&candidate_of(level).q);
+        (passed, start.elapsed())
+    });
     for level in 0..count {
-        if level > 0 && !lucas[level - 1] {
+        if level > 0 && !lucas[level - 1].0 {
             results[level] = Some(Err(RealiseError::Composite(None)));
-        } else if level + 1 == count && !lucas[level] {
+            reporter.failure(level, &RealiseError::Composite(None));
+        } else if level + 1 == count && !lucas[level].0 {
             results[level] = Some(Err(RealiseError::Failed));
+            reporter.failure(level, &RealiseError::Failed);
         }
     }
 
@@ -249,13 +263,20 @@ pub(crate) fn realise_chain(
         let candidate = candidate_of(level);
         let disc = &descent.pool.data().discs[candidate.disc];
         let start = Instant::now();
-        let prepared = match prepare(&current.n, disc, candidate, class, &mut level_rng(seed, level)) {
+        let prepared = match prepare(&current.n, disc, candidate, descent.pool.class(), &mut level_rng(seed, level)) {
             Ok(curves) => Ok(curves),
             Err(RealiseError::Failed) => Ok(Vec::new()),
             Err(error) => Err(error),
         };
         (prepared, start.elapsed())
     });
+    for (position, &level) in order.iter().enumerate() {
+        let error = prepared[position].0.as_ref().err();
+        reporter.job(level, lucas[level].1, prepared[position].1, if error.is_some() { Job::Failed } else { Job::Ready });
+        if let Some(error) = error {
+            reporter.failure(level, error);
+        }
+    }
     // by position: the step or the error once the level is settled, how long its checks took, and the base curve the next round's job is about
     let mut settled: Vec<Option<Result<Step, RealiseError>>> = prepared.iter().map(|(prepared, _)| prepared.as_ref().err().map(|error| Err(error.clone()))).collect();
     let mut checks: Vec<Duration> = vec![Duration::ZERO; order.len()];
@@ -307,6 +328,7 @@ pub(crate) fn realise_chain(
             })
         };
         let took = start.elapsed();
+        reporter.checks(jobs.len(), took);
         let (spans, outcomes): (Vec<(Instant, Instant)>, Vec<_>) = checked.into_iter().unzip();
         // what the round said of each level, in the order of its curves
         let mut tried: Vec<Vec<Result<PointOutcome, EngineError>>> = vec![Vec::new(); order.len()];
@@ -348,13 +370,25 @@ pub(crate) fn realise_chain(
         let discriminant = descent.pool.data().discs[candidate_of(level).disc].d;
         results[level] = Some(match settled[position].take().expect("every level is settled") {
             Ok(step) => {
-                let realised = Realised { step, discriminant, time: prepared[position].1 + checks[position], checks: checks[position] };
+                let realised = Realised {
+                    step,
+                    discriminant,
+                    time: prepared[position].1 + checks[position],
+                    checks: checks[position],
+                    lucas: lucas[level].1,
+                    prepare: prepared[position].1,
+                    queued: Duration::ZERO,
+                };
                 if let Some(journal) = journal {
                     journal.step(level, &realised.step);
                 }
+                reporter.step(level);
                 Ok(realised)
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                reporter.failure(level, &error);
+                Err(error)
+            }
         });
     }
     results
@@ -469,7 +503,7 @@ pub(crate) mod tests {
 
     /// The CPU engine, saying that it batches: its checks then come all at
     /// once, and every curve of a level is prepared at the start.
-    struct AllAtOnce(crate::engine::CpuEngine);
+    pub(crate) struct AllAtOnce(pub(crate) CpuEngine);
 
     impl Engine for AllAtOnce {
         fn check_order(&self, job: &PointJob<'_>, rng: &mut Rng) -> Result<PointOutcome, EngineError> {
@@ -501,9 +535,8 @@ pub(crate) mod tests {
         assert!(!strong_lucas_probable_prime(&pseudoprime));
         descent.levels[1].candidate.as_mut().unwrap().q = pseudoprime.clone();
         descent.levels[2].n = pseudoprime;
-        let class = ClassData::new();
         for threads in [1usize, 3, 64] {
-            let results = realise_chain(&descent, &class, &crate::engine::CpuEngine, 5, threads, &vec![false; count], None);
+            let results = realise_chain(&descent, &crate::engine::CpuEngine, 5, threads, &vec![false; count], None, &Reporter::silent());
             assert!(results[0].as_ref().unwrap().is_ok(), "{threads} threads");
             assert_eq!(results[2], Some(Err(RealiseError::Composite(None))), "{threads} threads");
         }
@@ -511,7 +544,7 @@ pub(crate) mod tests {
         // with the level above done, and only with it
         let mut done = vec![true; count];
         done[2] = false;
-        let results = realise_chain(&descent, &class, &crate::engine::CpuEngine, 5, 2, &done, None);
+        let results = realise_chain(&descent, &crate::engine::CpuEngine, 5, 2, &done, None, &Reporter::silent());
         assert_eq!(results[2], Some(Err(RealiseError::Composite(None))));
         assert_eq!(results[1], None);
     }
@@ -526,12 +559,11 @@ pub(crate) mod tests {
         let mut descent = Descent::new(&n, &pool, tdivexp, 1, crate::params::MAX_TRIES, &CpuEngine);
         descent.continue_from_last().unwrap();
         let count = descent.levels.len();
-        let class = ClassData::new();
         let mut reference: Option<Vec<Step>> = None;
         let engines: [&dyn Engine; 2] = [&crate::engine::CpuEngine, &AllAtOnce(crate::engine::CpuEngine)];
         for threads in [1usize, 3, 64] {
             for engine in engines {
-                let results = realise_chain(&descent, &class, engine, 5, threads, &vec![false; descent.levels.len()], None);
+                let results = realise_chain(&descent, engine, 5, threads, &vec![false; descent.levels.len()], None, &Reporter::silent());
                 assert_eq!(results.len(), count);
                 let steps: Vec<Step> = results.into_iter().map(|result| result.expect("realised").expect("realised").step).collect();
                 if let Some(expected) = &reference {

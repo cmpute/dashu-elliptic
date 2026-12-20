@@ -33,6 +33,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use dashu_base::{BitTest as _, Gcd, UnsignedAbs as _};
 use dashu_int::monty::MontgomeryRepr;
@@ -200,6 +201,8 @@ pub struct Pool {
     /// the largest `dmax` of the sizes made.  The sieve is what making a
     /// table costs, and is not done again for the next size.
     classes: RwLock<(Vec<u16>, Vec<f32>)>,
+    /// How long making the first size took: the class numbers, then the table.
+    pub(crate) built: (std::time::Duration, std::time::Duration),
 }
 
 impl Pool {
@@ -212,9 +215,12 @@ impl Pool {
     pub fn new(bits: usize, attempt: u32, params: &Params, cache_dir: Option<&Path>) -> Self {
         let attempt = attempt.min(largest_attempt(bits, params.pmax));
         let first = shape(bits, 0, params.pmax).expect("a size");
+        let start = std::time::Instant::now();
         let classes = disc::class_data(first.dmax);
+        let class_numbers = start.elapsed();
         let primes = odd_primes(first.pmax);
         let discs = disc::table_with(&classes, &primes, first.dmax, first.hmax, first.omax, first.costmax);
+        let table = start.elapsed() - class_numbers;
         let class = match cache_dir {
             Some(dir) => crate::classpoly::ClassData::with_cache(dir),
             None => crate::classpoly::ClassData::new(),
@@ -227,6 +233,7 @@ impl Pool {
             bits,
             pmax: params.pmax,
             classes: RwLock::new(classes),
+            built: (class_numbers, table),
         };
         for _ in 0..attempt {
             pool.enlarge();
@@ -462,6 +469,51 @@ pub(crate) fn candidate_again(pool: &Pool, n: &UBig, choice: &crate::progress::C
     })
 }
 
+/// What the scan of a level did, timed ([`crate::report`]): the phases of its
+/// batches and its Miller–Rabin rounds, summed since it was last taken
+/// ([`Scan::timing`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ScanTiming {
+    /// The batches.
+    pub batches: usize,
+    /// The square roots the batches needed, and the calls to the engine that made them.
+    pub roots: usize,
+    pub roots_ms: f64,
+    /// The discriminants Cornacchia was run on, and the time of its bursts.
+    pub cornacchia: usize,
+    pub cornacchia_ms: f64,
+    /// The orders whose cofactors were sifted, and the cofactors that came of it.
+    pub orders: usize,
+    pub cofactors: usize,
+    /// The primorial and the remainder trees.
+    pub trees_ms: f64,
+    /// The rest of the batches: extending the prime set, sifting, sorting.
+    pub rest_ms: f64,
+    /// The Miller–Rabin rounds: their number, the cofactors they tested, and the calls to the engine.
+    pub rounds: usize,
+    pub tests: usize,
+    pub rounds_ms: f64,
+}
+
+impl ScanTiming {
+    /// Adds what another scan did.
+    pub(crate) fn add(&mut self, other: &Self) {
+        let Self { batches, roots, roots_ms, cornacchia, cornacchia_ms, orders, cofactors, trees_ms, rest_ms, rounds, tests, rounds_ms } = other;
+        self.batches += batches;
+        self.roots += roots;
+        self.roots_ms += roots_ms;
+        self.cornacchia += cornacchia;
+        self.cornacchia_ms += cornacchia_ms;
+        self.orders += orders;
+        self.cofactors += cofactors;
+        self.trees_ms += trees_ms;
+        self.rest_ms += rest_ms;
+        self.rounds += rounds;
+        self.tests += tests;
+        self.rounds_ms += rounds_ms;
+    }
+}
+
 /// The state of the search for the candidates of one number.
 pub struct Scan<'a> {
     n: UBig,
@@ -514,6 +566,12 @@ pub struct Scan<'a> {
     parked: Vec<Entry>,
     /// The q's already tried for this n.
     tried: Vec<UBig>,
+    /// What the scan did, timed; taken by whoever follows the descent when a
+    /// candidate is found, and then empty again.
+    pub(crate) timing: ScanTiming,
+    /// Whether the candidates are costed as if no class data had been
+    /// computed yet ([`Self::freeze_costs`]).
+    frozen: bool,
 }
 
 impl<'a> Scan<'a> {
@@ -564,7 +622,20 @@ impl<'a> Scan<'a> {
             patience: PATIENCE,
             parked: Vec::new(),
             tried: Vec::new(),
+            timing: ScanTiming::default(),
+            frozen: false,
         }
+    }
+
+    /// Costs the candidates as if no class data had been computed yet, from
+    /// now on.  What the proof computed is otherwise cheaper to realise, so
+    /// the scan prefers it; with the realisation of the levels running while
+    /// the descent goes on ([`crate::Schedule::Alternating`]), that depends
+    /// on when a job ends, and the candidates would be taken in an order
+    /// that changes from run to run.  Frozen, the scan costs as the descent
+    /// does when nothing runs beside it.
+    pub fn freeze_costs(&mut self, frozen: bool) {
+        self.frozen = frozen;
     }
 
     /// Whether the scan already sees the largest size of the pool.
@@ -695,7 +766,7 @@ impl<'a> Scan<'a> {
 
     /// Computes the square roots that the discriminants `idx` need and that
     /// are not there yet, on the worker threads.
-    fn prefetch(&mut self, idx: &[usize]) {
+    fn prefetch(&mut self, idx: &[usize]) -> usize {
         let data = self.pool.data();
         let count = data.primes.len();
         let mut need2 = [false; 3];
@@ -722,6 +793,7 @@ impl<'a> Scan<'a> {
         let primes = &data.primes;
         let values: Vec<IBig> = which.iter().map(|&w| rooted_value(w, primes)).collect();
         // None: the Jacobi symbol is 1 but there is no root, so n is composite
+        let asked = values.len();
         let roots = self.engine.square_roots(&self.n, &values, self.threads);
         for (w, root) in which.into_iter().zip(roots) {
             let state = root.map_or(Root::Failed, Root::Ok);
@@ -731,6 +803,7 @@ impl<'a> Scan<'a> {
                 self.sqrt2[(-w - 1) as usize] = state;
             }
         }
+        asked
     }
 
     /// The possible orders n + 1 - t of the curves with endomorphism ring of
@@ -768,6 +841,7 @@ impl<'a> Scan<'a> {
     /// cofactors sorted by score.  Returns the number of cofactors, 0 when the
     /// primes are exhausted.
     fn fill_batch(&mut self, primorial: &mut dyn FnMut(u32) -> Arc<Primorial>) -> usize {
+        let from = Instant::now();
         let data = self.pool.data();
         let mut fresh = self.catch_up(&data);
         let (nprimes, ndiscs) = self.seen(&data);
@@ -782,6 +856,11 @@ impl<'a> Scan<'a> {
         let prob_prime = 1.7811 * tdivexp as f64 / self.bits as f64;
 
         let mut orders: Vec<(UBig, usize, bool)> = Vec::new();
+        let mut rest_ms = 0.0;
+        let mut roots = 0;
+        let mut roots_ms = 0.0;
+        let mut cornacchias = 0;
+        let mut cornacchia_ms = 0.0;
         self.batch.clear();
         self.bpos = 0;
 
@@ -859,8 +938,12 @@ impl<'a> Scan<'a> {
                 continue;
             }
 
-            self.prefetch(&idx);
-
+            rest_ms += from.elapsed().as_secs_f64() * 1e3;
+            let call = Instant::now();
+            roots += self.prefetch(&idx);
+            roots_ms += call.elapsed().as_secs_f64() * 1e3;
+            cornacchias += idx.len();
+            let call = Instant::now();
             // Cornacchia for all of them
             let found: Vec<Option<(Vec<UBig>, bool)>> = par::map(idx.len(), self.threads, |w| {
                 let d = &data.discs[idx[w]];
@@ -868,6 +951,7 @@ impl<'a> Scan<'a> {
                 let (t, v) = cornacchia(&self.n, d.d, &sqrt_d)?;
                 Some((self.orders(d, &t, &v), !v.bit(0)))
             });
+            cornacchia_ms += call.elapsed().as_secs_f64() * 1e3;
             for (w, result) in found.into_iter().enumerate() {
                 if let Some((ms, veven)) = result {
                     for m in ms {
@@ -879,8 +963,10 @@ impl<'a> Scan<'a> {
         if orders.is_empty() {
             return 0;
         }
+        let cofactors = orders.len();
 
         // batch removal of the primes below 2^tdivexp: r_i = primorial mod m_i
+        let call = Instant::now();
         let primorial = primorial(tdivexp);
         let mlist: Vec<UBig> = orders.iter().map(|order| order.0.clone()).collect();
         let remainders = if primorial.chunks.is_empty() || self.threads <= 1 {
@@ -891,6 +977,8 @@ impl<'a> Scan<'a> {
             let tree = trees::product_tree_with(mlist.clone(), self.threads);
             trees::remainder_tree_of_pieces(&primorial.chunks, &tree, self.threads)
         };
+        let trees_ms = call.elapsed().as_secs_f64() * 1e3;
+        let call = Instant::now();
         let mut entries = Vec::new();
         for ((m, disc_index, veven), r) in orders.into_iter().zip(&remainders) {
             let mut g = Gcd::gcd(r, &m);
@@ -916,6 +1004,7 @@ impl<'a> Scan<'a> {
             // proof do not depend on what it happens to hold.
             let class = &self.pool.class;
             let cached = match disc::use_tower(disc, veven) {
+                _ if self.frozen => None,
                 Some(tower) => class.tower_in_memory(tower),
                 None => class.hilbert_in_memory(disc.d).then_some(false),
             };
@@ -928,6 +1017,16 @@ impl<'a> Scan<'a> {
         entries.sort_unstable_by(|a, b| score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.q.cmp(&b.q)));
         self.batch = entries;
         self.bpos = 0;
+        let timing = &mut self.timing;
+        timing.batches += 1;
+        timing.orders += cofactors;
+        timing.cofactors += self.batch.len();
+        timing.rest_ms += rest_ms + call.elapsed().as_secs_f64() * 1e3;
+        timing.roots += roots;
+        timing.roots_ms += roots_ms;
+        timing.cornacchia += cornacchias;
+        timing.cornacchia_ms += cornacchia_ms;
+        timing.trees_ms += trees_ms;
         self.batch.len()
     }
 
@@ -991,7 +1090,12 @@ impl<'a> Scan<'a> {
                 // the cofactors have no small prime factors: straight to the
                 // Miller–Rabin round, the cheaper half of BPSW (the strong
                 // Lucas test waits for the realisation of the chain)
+                let call = Instant::now();
                 let probable = self.engine.probable_to_base_2(&qs, self.threads);
+                let timing = &mut self.timing;
+                timing.rounds += 1;
+                timing.tests += chunk;
+                timing.rounds_ms += call.elapsed().as_secs_f64() * 1e3;
                 for (b, is_probable) in probable.into_iter().enumerate() {
                     let entry = &mut self.batch[self.bpos + b];
                     entry.status = 2;
@@ -1352,6 +1456,45 @@ pub(crate) mod tests {
                 assert!(found >= 1, "no candidate for a {}-bit prime with {threads} threads", n.bit_len());
             }
         }
+    }
+
+    #[test]
+    fn a_frozen_scan_costs_its_candidates_as_nothing_were_computed() {
+        // What the proof computed of the class data makes the candidates of
+        // a discriminant cheaper to realise.  A frozen scan costs as if
+        // nothing were: the same before and after, where another scan sees
+        // the data ([`Descent::freeze_costs`]).
+        let mut rng = Rng::from_seed(63);
+        let n = random_prime(&mut rng, 1024);
+        let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &crate::prove::Params::default(), None);
+        let costs = |frozen: bool| -> Vec<f64> {
+            let mut scan = Scan::new(&n, &pool, tdivexp, 1, &CpuEngine);
+            scan.freeze_costs(frozen);
+            let mut primorial = primorial_on_demand();
+            (0..16).filter_map(|_| scan.next_candidate(&mut primorial)).map(|candidate| candidate.cost).collect()
+        };
+        let before = costs(false);
+        assert!(before.len() >= 4, "candidates: {}", before.len());
+        assert_eq!(costs(true), before);
+        // the class data of the first candidate's discriminant, as the
+        // realisation of its level computes them
+        let mut scan = Scan::new(&n, &pool, tdivexp, 1, &CpuEngine);
+        let mut primorial = primorial_on_demand();
+        let candidate = scan.next_candidate(&mut primorial).unwrap();
+        let disc = &pool.data().discs[candidate.disc];
+        let in_memory = match disc::use_tower(disc, candidate.veven) {
+            Some(tower) => {
+                assert!(pool.class().tower(tower, false).is_some());
+                pool.class().tower_in_memory(tower).is_some()
+            }
+            None => {
+                pool.class().hilbert(disc.d);
+                pool.class().hilbert_in_memory(disc.d)
+            }
+        };
+        assert!(in_memory);
+        assert_ne!(costs(false), before);
+        assert_eq!(costs(true), before);
     }
 
     #[test]

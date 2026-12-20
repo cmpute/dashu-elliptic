@@ -1,0 +1,479 @@
+//! What a proof reports of itself, from one stream of events: a line on the
+//! terminal while the proof runs, a file in which every phase is timed, and
+//! the lines of a verbose proof.  Whoever runs the proof calls the
+//! [`Reporter`] at the moments worth a record, and the Reporter follows the
+//! descent itself ([`crate::downrun::DescentObserver`]); what is made of the
+//! events is the options' business ([`crate::ProveOptions`]).
+//!
+//! The terminal line is one, drawn again at most every tenth of a second: the
+//! descent by the bits it took off, the realisation by the levels through.  It
+//! is drawn only when the standard error is a terminal and the verbose report
+//! is not asked for; a proof through in a second draws its summary only.
+//!
+//! The file ([`ProveOptions::log`]) is plain text, a record a line: the time
+//! since the proof began, then `key=value` fields, the first of which names
+//! the record, for `grep` and `awk` — what every level's scan and realisation
+//! did, and the totals; comments start with `#`.  A file that cannot be
+//! written is warned of once and given up on; the proof goes on.
+
+use std::io::{BufWriter, IsTerminal, Write};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use dashu_base::BitTest as _;
+
+use crate::downrun::DescentObserver;
+use crate::error::ProveError;
+use crate::progress::Choice;
+use crate::prove::{ProveOptions, Schedule};
+use crate::realise::RealiseError;
+use crate::scan::{Candidate, ScanTiming};
+use crate::UBig;
+
+/// The width of the two bars of the terminal line.
+const BAR: usize = 16;
+/// The terminal line is drawn again at most this often.
+const REDRAW: Duration = Duration::from_millis(100);
+/// A proof through in less than this draws no live line, only its summary.
+const BRIEF: Duration = Duration::from_secs(1);
+
+/// What the job of a level came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Job {
+    /// The curves are prepared: the level waits for its order checks.
+    Ready,
+    /// The cofactor failed the Lucas test, or the curves could not be prepared.
+    Failed,
+    /// The level took another candidate meanwhile, or was given up: what the job found is dropped.
+    Stale,
+}
+
+/// What the proof is doing; the second bar counts what the phase gets through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// The chain is settled, level by level.
+    Descent,
+    /// The levels of the chain are realised.
+    Realise,
+    /// The certificate is verified.
+    Verify,
+}
+
+/// The listener: one per proof, told by every thread that works for it.
+pub(crate) struct Reporter {
+    start: Instant,
+    state: Mutex<State>,
+}
+
+struct State {
+    /// The bits of the number proved.
+    bits: usize,
+    phase: Phase,
+    /// The bits of the number the descent is at.
+    now: usize,
+    /// By level: whether the descent settled the level, and whether its
+    /// realisation is through (prepared, or its step taken from a journal).
+    through: Vec<bool>,
+    /// When the current level began: the one above settled, or the descent.
+    since: Instant,
+    /// When the terminal line was drawn last.
+    drawn: Option<Instant>,
+    /// Whether the terminal line is drawn.
+    terminal: bool,
+    /// Whether the verbose lines are printed.
+    verbose: bool,
+    /// The log file; `None` when none is wanted or a write failed.
+    log: Option<LogFile>,
+    /// How long each phase took, over the passes of the proof.
+    took: [Duration; 3],
+    /// When the current phase began.
+    phase_since: Instant,
+    /// Whether the descent began: before that (the test of n, the pool) is
+    /// no phase's time.
+    begun: bool,
+    /// What the scans of all the levels did.
+    scan: ScanTiming,
+    /// The Lucas tests and the preparations of all the levels, in milliseconds.
+    work: [f64; 2],
+    /// The order checks: their instances and their time in milliseconds.
+    checks: (usize, f64),
+    /// The levels whose realisation failed.
+    failures: usize,
+    /// The levels the pool was enlarged at.
+    enlarged: usize,
+}
+
+/// The log file, with its path for the day a write fails.
+struct LogFile {
+    path: PathBuf,
+    file: BufWriter<std::fs::File>,
+}
+
+/// Milliseconds of a duration.
+fn ms(took: Duration) -> f64 {
+    took.as_secs_f64() * 1e3
+}
+
+/// The state of a reporter that listens to nothing.
+fn deaf() -> State {
+    let now = Instant::now();
+    State {
+        bits: 0,
+        phase: Phase::Descent,
+        now: 0,
+        through: Vec::new(),
+        since: now,
+        drawn: None,
+        terminal: false,
+        verbose: false,
+        log: None,
+        took: [Duration::ZERO; 3],
+        phase_since: now,
+        begun: false,
+        scan: ScanTiming::default(),
+        work: [0.0; 2],
+        checks: (0, 0.0),
+        failures: 0,
+        enlarged: 0,
+    }
+}
+
+impl Reporter {
+    /// The reporter of a proof of a number of `bits` bits: the listeners the
+    /// options ask for, told which schedule `picked` runs.
+    pub(crate) fn new(options: &ProveOptions, bits: usize, picked: Schedule) -> Self {
+        let terminal = options.progress_bar && !options.verbose && std::io::stderr().is_terminal();
+        let log = options.log.as_ref().and_then(|path| match std::fs::File::create(path) {
+            Ok(file) => Some(LogFile { path: path.clone(), file: BufWriter::new(file) }),
+            Err(error) => {
+                eprintln!("ecpp: {}: {error}; nothing is logged", path.display());
+                None
+            }
+        });
+        let mut state = deaf();
+        (state.bits, state.now, state.terminal, state.verbose, state.log) = (bits, bits, terminal, options.verbose, log);
+        let reporter = Self { start: Instant::now(), state: Mutex::new(state) };
+        if reporter.told() {
+            let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+            let seed = options.seed.map_or_else(|| "system".to_string(), |seed| seed.to_string());
+            let table = |value: Option<u32>| value.map_or_else(|| "table".to_string(), |value| value.to_string());
+            let pmax = options.params.pmax.map_or_else(|| "table".to_string(), |pmax| pmax.to_string());
+            reporter.log(&format!("# dashu-ecpp {}  unix_time={unix}", env!("CARGO_PKG_VERSION")));
+            reporter.log(&format!(
+                "bits={bits} threads={} seed={seed} engine={} schedule={} tdivexp={} pmax={pmax} max_tries={}",
+                options.threads.unwrap_or(0),
+                options.engine,
+                picked,
+                table(options.params.tdivexp),
+                options.params.max_tries
+            ));
+        }
+        reporter
+    }
+
+    /// A reporter nobody listens to: the proofs of the tests.
+    #[cfg(test)]
+    pub(crate) fn silent() -> Self {
+        Self { start: Instant::now(), state: Mutex::new(deaf()) }
+    }
+
+    /// Whether the verbose lines are printed.
+    pub(crate) fn verbose(&self) -> bool {
+        self.state.lock().expect("not poisoned").verbose
+    }
+
+    /// Whether a log file is written to.
+    fn told(&self) -> bool {
+        self.state.lock().expect("not poisoned").log.is_some()
+    }
+
+    /// The state of the proof, locked.
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().expect("not poisoned")
+    }
+
+    /// Writes the record to the log file of the locked `state`, the time
+    /// since `since` in front unless the record is a comment (`#`); a write
+    /// that fails is the last.
+    fn write(state: &mut State, since: Instant, record: &str) {
+        let t = since.elapsed().as_millis();
+        let Some(log) = &mut state.log else { return };
+        let line = if record.starts_with('#') { format!("{record}\n") } else { format!("t={t}ms {record}\n") };
+        if let Err(error) = log.file.write_all(line.as_bytes()).and_then(|()| log.file.flush()) {
+            eprintln!("ecpp: {}: {error}; the log is given up on", log.path.display());
+            state.log = None;
+        }
+    }
+
+    /// Draws the terminal line, unless it was drawn a moment ago (`force`).
+    fn draw(&self, state: &mut State, force: bool) {
+        if !state.terminal {
+            return;
+        }
+        let elapsed = self.start.elapsed();
+        if !force && (elapsed < BRIEF || state.drawn.is_some_and(|drawn| drawn.elapsed() < REDRAW)) {
+            return;
+        }
+        let line = state.line(elapsed);
+        let _ = write!(std::io::stderr(), "\r{line}\x1b[K");
+        state.drawn = Some(Instant::now());
+    }
+
+    /// Draws the terminal line when its moment came: for a phase that waits
+    /// without an event of its own.
+    pub(crate) fn tick(&self) {
+        let mut state = self.state();
+        self.draw(&mut state, false);
+    }
+
+    /// Closes the current phase on its clock.
+    fn turn(state: &mut State, now: Instant) {
+        state.took[state.phase as usize] += now - state.phase_since;
+        state.phase_since = now;
+    }
+
+    /// The pool is made: its class data, then its table of discriminants.
+    pub(crate) fn pool(&self, classes: Duration, table: Duration, primes: usize, discs: usize) {
+        self.log(&format!(
+            "pool_ms={:.1} classes_ms={:.1} table_ms={:.1} primes={primes} discs={discs}",
+            ms(classes + table),
+            ms(classes),
+            ms(table)
+        ));
+    }
+
+    /// The number is tested for being a probable prime.
+    pub(crate) fn checked(&self, took: Duration) {
+        self.log(&format!("bpsw_ms={:.1}", ms(took)));
+    }
+
+    /// The proof enters a phase; the one before is timed up to now.  The
+    /// descent's first beginning is where the phases begin: what came before
+    /// is outside them.
+    pub(crate) fn phase(&self, phase: Phase) {
+        let mut state = self.state();
+        let now = Instant::now();
+        if std::mem::replace(&mut state.begun, true) {
+            Self::turn(&mut state, now);
+        } else {
+            state.phase_since = now;
+            state.since = now;
+        }
+        state.phase = phase;
+        self.draw(&mut state, true);
+    }
+
+    /// The pool is made `attempt` sizes larger at the level `level`: what
+    /// the descent's scans see from now on.
+    pub(crate) fn enlarged(&self, level: usize, attempt: u32, took: Duration) {
+        let mut state = self.state();
+        if state.verbose {
+            eprintln!("ecpp: the pool is enlarged to its size {attempt} at level {}: {took:.2?}", level + 1);
+        }
+        state.enlarged += 1;
+        Self::write(&mut state, self.start, &format!("enlarge={level} attempt={attempt} enlarge_ms={:.1}", ms(took)));
+    }
+
+    /// The level `level` keeps the step a journal has.
+    pub(crate) fn kept(&self, level: usize) {
+        let mut state = self.state();
+        if let Some(through) = state.through.get_mut(level) {
+            *through = true;
+        }
+        Self::write(&mut state, self.start, &format!("kept={level}"));
+    }
+
+    /// The job of the level `level` is over: what its Lucas test and its
+    /// preparation took, and what it came to.
+    pub(crate) fn job(&self, level: usize, lucas: Duration, prepare: Duration, job: Job) {
+        let mut state = self.state();
+        state.work[0] += ms(lucas);
+        state.work[1] += ms(prepare);
+        if let Some(through) = state.through.get_mut(level) {
+            *through = job == Job::Ready;
+        }
+        Self::write(&mut state, self.start, &format!("job={level} lucas_ms={:.1} prepare_ms={:.1} outcome={job:?}", ms(lucas), ms(prepare)));
+        self.draw(&mut state, false);
+    }
+
+    /// The order checks of `instances` curves were asked of the engine, in `took`.
+    pub(crate) fn checks(&self, instances: usize, took: Duration) {
+        let mut state = self.state();
+        state.checks.0 += instances;
+        state.checks.1 += ms(took);
+        Self::write(&mut state, self.start, &format!("order_checks={instances} order_check_ms={:.1}", ms(took)));
+    }
+
+    /// The step of the level `level` is realised.
+    pub(crate) fn step(&self, level: usize) {
+        let mut state = self.state();
+        if let Some(through) = state.through.get_mut(level) {
+            *through = true;
+        }
+        Self::write(&mut state, self.start, &format!("step={level}"));
+        self.draw(&mut state, false);
+    }
+
+    /// The realisation of the level `level` did not work out.
+    pub(crate) fn failure(&self, level: usize, error: &RealiseError) {
+        let mut state = self.state();
+        state.failures += 1;
+        Self::write(&mut state, self.start, &format!("failure={level} error={error:?}"));
+    }
+
+    /// The certificate of `steps` steps is verified, which took `took` (the
+    /// phase is [`Phase::Verify`] meanwhile).
+    pub(crate) fn verified(&self, steps: usize, took: Duration) {
+        let mut state = self.state();
+        Self::turn(&mut state, Instant::now());
+        Self::write(&mut state, self.start, &format!("verify={steps} verify_ms={:.1}", ms(took)));
+        self.draw(&mut state, true);
+    }
+
+    /// The proof is over: the terminal line becomes its summary (with the
+    /// time of the phases when `phases`), the log its totals.
+    pub(crate) fn done(&self, outcome: &str, phases: bool) {
+        let mut state = self.state();
+        Self::turn(&mut state, Instant::now());
+        let total = self.start.elapsed();
+        if state.terminal {
+            let (descent, realise, verify) = (state.took[0].as_secs_f64(), state.took[1].as_secs_f64(), state.took[2].as_secs_f64());
+            let parts = if phases { format!(" (descent {descent:.1}s, realisation {realise:.1}s, verify {verify:.1}s)") } else { String::new() };
+            let _ = write!(std::io::stderr(), "\r\x1b[Kecpp {}b done: {outcome} in {:.1}s{parts}\n", state.bits, total.as_secs_f64());
+        }
+        state.terminal = false;
+        let outside = total.checked_sub(state.took.iter().sum::<Duration>()).unwrap_or(Duration::ZERO);
+        let ScanTiming {
+            batches,
+            roots,
+            roots_ms,
+            cornacchia,
+            cornacchia_ms,
+            orders: _,
+            cofactors: _,
+            trees_ms,
+            rest_ms,
+            rounds,
+            tests,
+            rounds_ms,
+        } = state.scan;
+        let descent = format!(
+            "descent_ms={:.0} levels={} scan_batches={batches} roots={roots} roots_ms={roots_ms:.0} cornacchia={cornacchia} cornacchia_ms={cornacchia_ms:.0} trees_ms={trees_ms:.0} rest_ms={rest_ms:.0} rounds={rounds} tests={tests} rounds_ms={rounds_ms:.0} enlarged={}",
+            ms(state.took[0]),
+            state.through.len(),
+            state.enlarged
+        );
+        let realise = format!(
+            "realise_ms={:.0} lucas_ms_sum={:.0} prepare_ms_sum={:.0} check_instances={} checks_ms_sum={:.0} failures={}",
+            ms(state.took[1]),
+            state.work[0],
+            state.work[1],
+            state.checks.0,
+            state.checks.1,
+            state.failures
+        );
+        let verify = format!("verify_ms={:.0} outside_ms={:.0} total_ms={:.0} outcome={outcome}", ms(state.took[2]), ms(outside), ms(total));
+        Self::write(&mut state, self.start, "# summary");
+        Self::write(&mut state, self.start, &descent);
+        Self::write(&mut state, self.start, &realise);
+        Self::write(&mut state, self.start, &verify);
+    }
+
+    /// The proof is given up: the error goes to the log, the terminal line
+    /// makes room for it.
+    pub(crate) fn abandoned(&self, error: &ProveError) {
+        let mut state = self.state();
+        if state.terminal {
+            let _ = write!(std::io::stderr(), "\r\x1b[K");
+        }
+        state.terminal = false;
+        Self::write(&mut state, self.start, &format!("# failed error={error}"));
+    }
+
+    /// What the proof could not keep in its progress file.
+    pub(crate) fn journal(&self, failure: &str) {
+        self.log(&format!("journal_given_up={failure}"));
+    }
+
+    /// Writes the record to the log file.
+    fn log(&self, record: &str) {
+        let mut state = self.state();
+        Self::write(&mut state, self.start, record);
+    }
+}
+
+impl DescentObserver for Reporter {
+    fn down(&self, level: usize, n: &UBig, choice: &Choice, _: &Candidate, timing: &ScanTiming) {
+        let mut state = self.state();
+        let now = Instant::now();
+        let took = now - state.since;
+        state.scan.add(timing);
+        state.through.resize(level + 1, false);
+        state.through[level] = false;
+        state.now = choice.q.bit_len().max(64);
+        state.since = now;
+        Self::write(
+            &mut state,
+            self.start,
+            &format!(
+                "level={level} bits={} d={} q_bits={} level_ms={:.1} batches={} roots={} roots_ms={:.1} cornacchia={} cornacchia_ms={:.1} orders={} cofactors={} trees_ms={:.1} rest_ms={:.1} rounds={} tests={} rounds_ms={:.1}",
+                n.bit_len(),
+                choice.d,
+                choice.q.bit_len(),
+                ms(took),
+                timing.batches, timing.roots, timing.roots_ms, timing.cornacchia, timing.cornacchia_ms, timing.orders, timing.cofactors, timing.trees_ms, timing.rest_ms, timing.rounds, timing.tests, timing.rounds_ms
+            ),
+        );
+        self.draw(&mut state, false);
+    }
+
+    fn dropped(&self, from: usize, n: &UBig) {
+        let mut state = self.state();
+        // the level above takes another candidate: what its job did is void
+        state.through.truncate(from);
+        if let Some(through) = state.through.last_mut() {
+            *through = false;
+        }
+        state.now = n.bit_len().max(64);
+        state.since = Instant::now();
+        Self::write(&mut state, self.start, &format!("drop={from}"));
+    }
+
+    fn end(&self, level: usize) {
+        let mut state = self.state();
+        state.now = 64;
+        let end = format!("end={level} levels={}", state.through.len());
+        Self::write(&mut state, self.start, &end);
+        self.draw(&mut state, true);
+    }
+
+    fn attempt(&self, _: u32, _: u32, _: Option<u64>, _: usize) {}
+
+    fn enlarged(&self, level: usize, attempt: u32, took: Duration) {
+        Reporter::enlarged(self, level, attempt, took);
+    }
+}
+
+impl State {
+    /// The terminal line.
+    fn line(&self, elapsed: Duration) -> String {
+        let bits = self.bits;
+        let secs = elapsed.as_secs_f64();
+        let bar = |part: f64| {
+            let filled = (part.clamp(0.0, 1.0) * BAR as f64).round() as usize;
+            format!("[{}{}]", "█".repeat(filled), "░".repeat(BAR - filled))
+        };
+        let through = self.through.iter().filter(|&&through| through).count();
+        let up = through as f64 / self.through.len().max(1) as f64;
+        let levels = self.through.len();
+        match self.phase {
+            Phase::Descent => {
+                let down = (bits - self.now) as f64 / (bits - 64) as f64;
+                format!("ecpp {bits}b ↓{} {:3.0}% L{levels}·{}b {secs:.1}s ↑{} {:3.0}% {through}/{levels}", bar(down), 100.0 * down, self.now, bar(up), 100.0 * up)
+            }
+            Phase::Realise => format!("ecpp {bits}b ↓{} 100% {secs:.1}s ↑{} {:3.0}% {through}/{levels}", bar(1.0), bar(up), 100.0 * up),
+            Phase::Verify => format!("ecpp {bits}b {secs:.1}s verifying {levels} steps"),
+        }
+    }
+}

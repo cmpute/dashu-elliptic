@@ -21,7 +21,9 @@
 //!
 //! Given a journal ([`Journal`]), the descent writes what it settles to it;
 //! [`Descent::resume`] takes a descent up from what a journal says, for a
-//! proof that was interrupted ([`crate::Progress`]).
+//! proof that was interrupted ([`crate::Progress`]).  What it settles is told
+//! to whoever follows it (a `DescentObserver`): the journal, or the journal
+//! and the realisation of the levels, started while the descent goes on.
 
 use std::sync::Arc;
 
@@ -30,7 +32,89 @@ use dashu_int::UBig;
 
 use crate::engine::Engine;
 use crate::progress::{Choice, Journal, ProgressLevel};
-use crate::scan::{Candidate, Pool, Primorial, Scan};
+use crate::scan::{Candidate, Pool, Primorial, Scan, ScanTiming};
+
+/// What follows the descent: told, on the thread of the descent and as it
+/// happens, of every candidate a level takes, of every level given up, of the
+/// end of the chain and of the sizes of the pool.  A [`Journal`] is one.  The
+/// order is part of it: a level is given up before the candidate that takes
+/// its place is told of.
+pub(crate) trait DescentObserver: Sync {
+    /// The level `level`, of the number `n`, takes the candidate: `choice`
+    /// says of it what a journal keeps, `candidate` all of it; `timing` is
+    /// what its scan did since the level was last told of.  The descent goes
+    /// on with the number q of the candidate.
+    fn down(&self, level: usize, n: &UBig, choice: &Choice, candidate: &Candidate, timing: &ScanTiming);
+    /// The levels from `from` on do not count any more: the number `n` of the
+    /// level `from` is ruled out at the level above.
+    fn dropped(&self, from: usize, n: &UBig);
+    /// The chain is complete: the number of the level `level` is a prime
+    /// below 2^64.
+    fn end(&self, level: usize);
+    /// The pool is at its `attempt`-th size from now on, 0 to begin with,
+    /// with the trial division exponent of the chain, the largest prime asked
+    /// for at the first size (`None` for the tuning's) and the bound on the
+    /// candidates tried for one number.
+    fn attempt(&self, attempt: u32, tdivexp: u32, pmax: Option<u64>, max_tries: usize);
+    /// The scan of the level `level` sees the next size of the pool, the
+    /// `attempt`-th, which took `took` to make.
+    fn enlarged(&self, level: usize, attempt: u32, took: std::time::Duration);
+}
+
+impl DescentObserver for Journal {
+    fn down(&self, level: usize, n: &UBig, choice: &Choice, _: &Candidate, _: &ScanTiming) {
+        self.down(level, n, choice);
+    }
+
+    fn dropped(&self, from: usize, n: &UBig) {
+        self.drop(from, n);
+    }
+
+    fn end(&self, level: usize) {
+        Journal::end(self, level);
+    }
+
+    fn attempt(&self, attempt: u32, tdivexp: u32, pmax: Option<u64>, max_tries: usize) {
+        self.attempt(attempt, tdivexp, pmax, max_tries);
+    }
+
+    fn enlarged(&self, _: usize, _: u32, _: std::time::Duration) {}
+}
+
+/// What the descent is told to, when anything: all the followers, in order.
+pub(crate) struct Followers<'a>(pub(crate) &'a [&'a dyn DescentObserver]);
+
+impl DescentObserver for Followers<'_> {
+    fn down(&self, level: usize, n: &UBig, choice: &Choice, candidate: &Candidate, timing: &ScanTiming) {
+        for follower in self.0 {
+            follower.down(level, n, choice, candidate, timing);
+        }
+    }
+
+    fn dropped(&self, from: usize, n: &UBig) {
+        for follower in self.0 {
+            follower.dropped(from, n);
+        }
+    }
+
+    fn end(&self, level: usize) {
+        for follower in self.0 {
+            follower.end(level);
+        }
+    }
+
+    fn attempt(&self, attempt: u32, tdivexp: u32, pmax: Option<u64>, max_tries: usize) {
+        for follower in self.0 {
+            follower.attempt(attempt, tdivexp, pmax, max_tries);
+        }
+    }
+
+    fn enlarged(&self, level: usize, attempt: u32, took: std::time::Duration) {
+        for follower in self.0 {
+            follower.enlarged(level, attempt, took);
+        }
+    }
+}
 
 /// The primorials of a proof, by exponent: computed once and shared.
 #[derive(Default)]
@@ -72,13 +156,10 @@ pub struct Level<'a> {
 }
 
 impl<'a> Level<'a> {
-    fn new(n: UBig, pool: &'a Pool, tdivexp: u32, threads: usize, engine: &'a dyn Engine) -> Self {
-        Self {
-            scan: Scan::new(&n, pool, tdivexp, threads, engine),
-            n,
-            candidate: None,
-            tries: 0,
-        }
+    fn new(n: UBig, pool: &'a Pool, tdivexp: u32, threads: usize, engine: &'a dyn Engine, frozen: bool) -> Self {
+        let mut scan = Scan::new(&n, pool, tdivexp, threads, engine);
+        scan.freeze_costs(frozen);
+        Self { scan, n, candidate: None, tries: 0 }
     }
 }
 
@@ -120,10 +201,12 @@ pub struct Descent<'a, 'j> {
     /// pool instead of being given up too.
     deepest: usize,
     given_up: usize,
-    /// Whether the enlargings of the pool are reported on the standard error.
-    verbose: bool,
-    /// Where what the descent settles is written ([`Self::journal`]).
-    journal: Option<&'j Journal>,
+    /// Who is told of what the descent settles ([`Self::journal`],
+    /// [`Self::observe`]); nobody by default.
+    observer: Option<&'j dyn DescentObserver>,
+    /// Whether the scans cost their candidates as if no class data had been
+    /// computed ([`Self::freeze_costs`]).
+    frozen: bool,
 }
 
 impl<'a> Descent<'a, 'static> {
@@ -137,12 +220,12 @@ impl<'a> Descent<'a, 'static> {
             max_tries,
             engine,
             primorials: Primorials::new(if threads > 1 { crate::params::PRIMORIAL_CHUNKS } else { 1 }),
-            levels: vec![Level::new(n.clone(), pool, tdivexp, threads, engine)],
+            levels: vec![Level::new(n.clone(), pool, tdivexp, threads, engine, false)],
             enlarged_at: Vec::new(),
             deepest: 1,
             given_up: 0,
-            verbose: false,
-            journal: None,
+            observer: None,
+            frozen: false,
         }
     }
 }
@@ -152,23 +235,40 @@ impl<'a, 'j> Descent<'a, 'j> {
     /// candidate a level takes, every level given up, the end of the chain,
     /// and every enlarging of the pool.
     pub fn journal(&mut self, journal: Option<&'j Journal>) {
-        self.journal = journal;
+        self.observer = journal.map(|journal| journal as &'j dyn DescentObserver);
     }
 
-    /// Whether the enlargings of the pool are reported on the standard error.
-    pub(crate) fn verbose(&mut self, verbose: bool) {
-        self.verbose = verbose;
+    /// Tells what the descent settles to `observer` from now on, instead of
+    /// a journal alone: whoever follows it.
+    pub(crate) fn observe(&mut self, observer: Option<&'j dyn DescentObserver>) {
+        self.observer = observer;
     }
 
-    /// Completes the chain from the last level on: candidates are taken
-    /// there until one leads down to a number below 2^64.  A level whose scan
-    /// has no candidate left is popped, and the error is returned to the
-    /// level above, which then tries its next candidate; but no more than
-    /// `BACKTRACKS` times in a row: then the scan has the level see the
-    /// next size of the pool, if there is one, and is asked again.  The
-    /// first level is never popped while there is one.  [`Err`] means that
-    /// no level of the stack could.
+    /// Has every scan cost its candidates as if no class data had been
+    /// computed yet ([`Scan::freeze_costs`]), the levels to come too.
+    pub(crate) fn freeze_costs(&mut self, frozen: bool) {
+        self.frozen = frozen;
+        for level in &mut self.levels {
+            level.scan.freeze_costs(frozen);
+        }
+    }
+
+    /// Completes the chain from the last level on ([`Self::advance`] until
+    /// it is complete).  [`Err`] means that no level of the stack could.
     pub fn continue_from_last(&mut self) -> Result<(), GaveUp> {
+        while !self.advance()? {}
+        Ok(())
+    }
+
+    /// Takes the chain one level on from the last: candidates are taken there
+    /// until one is found.  A level whose scan has no candidate left is
+    /// popped, and the level above tries its next candidate; but no more than
+    /// `BACKTRACKS` times in a row: then the scan has the level see the next
+    /// size of the pool, if there is one, and is asked again.  The first level
+    /// is never popped while there is one.  Whether the chain is complete:
+    /// the candidate taken has a prime below 2^64 for q.  [`Err`] means that
+    /// no level of the stack could.
+    pub fn advance(&mut self) -> Result<bool, GaveUp> {
         loop {
             // (the engine reference is copied out first: the destructure
             // would tie it to the borrow)
@@ -183,99 +283,97 @@ impl<'a, 'j> Descent<'a, 'j> {
                 enlarged_at,
                 deepest,
                 given_up,
-                verbose,
-                journal,
+                frozen,
+                observer,
                 ..
             } = self;
             let index = levels.len() - 1;
             let level = levels.last_mut().expect("an empty descent");
-            // at most max_tries candidates are realised for one number
-            if level.tries >= *max_tries {
+            let candidate: Option<Candidate> = if level.tries >= *max_tries {
+                // at most max_tries candidates are realised for one number
                 *given_up += 1;
-                if let Some(journal) = journal {
-                    journal.drop(index, &level.n);
+                if let Some(observer) = observer {
+                    observer.dropped(index, &level.n);
                 }
-                levels.pop();
-                return Err(GaveUp);
-            }
-            let mut primorial = |e: u32| primorials.get(e);
-            let candidate = loop {
-                match level.scan.next_candidate(&mut primorial) {
-                    Some(candidate) => break candidate,
-                    // Nothing left in the pool as this scan sees it: go back,
-                    // as long as that was not done too often since the descent
-                    // last went deeper.  The first level cannot go back.
-                    None if index > 0 && *given_up < BACKTRACKS => {
-                        *given_up += 1;
-                        if let Some(journal) = journal {
-                            journal.drop(index, &level.n);
-                        }
-                        levels.pop();
-                        return Err(GaveUp);
-                    }
-                    // The scan sees the next size of the pool, made now if
-                    // no scan needed it yet: it keeps its square roots and
-                    // the cofactors it tested, and goes on with the primes
-                    // and the discriminants that were added.  Nothing is
-                    // given up on for the moment.
-                    None => {
-                        *given_up = 0;
-                        let start = std::time::Instant::now();
-                        let made = pool.attempt();
-                        if !level.scan.enlarge() {
-                            if let Some(journal) = journal {
-                                journal.drop(index, &level.n);
+                None
+            } else {
+                let mut primorial = |e: u32| primorials.get(e);
+                loop {
+                    match level.scan.next_candidate(&mut primorial) {
+                        Some(candidate) => break Some(candidate),
+                        // Nothing left in the pool as this scan sees it: go back,
+                        // as long as that was not done too often since the descent
+                        // last went deeper.  The first level cannot go back.
+                        None if index > 0 && *given_up < BACKTRACKS => {
+                            *given_up += 1;
+                            if let Some(observer) = observer {
+                                observer.dropped(index, &level.n);
                             }
-                            levels.pop();
-                            return Err(GaveUp);
+                            break None;
                         }
-                        enlarged_at.push(index);
-                        // the pool has a size more: the journal says so, as
-                        // a proof gone on with has to have that size too
-                        if pool.attempt() != made {
-                            if let Some(journal) = journal {
-                                journal.attempt(pool.attempt(), *tdivexp, pool.pmax_asked(), *max_tries);
+                        // The scan sees the next size of the pool, made now if
+                        // no scan needed it yet: it keeps its square roots and
+                        // the cofactors it tested, and goes on with the primes
+                        // and the discriminants that were added.  Nothing is
+                        // given up on for the moment.
+                        None => {
+                            *given_up = 0;
+                            let start = std::time::Instant::now();
+                            let made = pool.attempt();
+                            if !level.scan.enlarge() {
+                                if let Some(observer) = observer {
+                                    observer.dropped(index, &level.n);
+                                }
+                                break None;
                             }
-                            if *verbose {
-                                eprintln!("ecpp: the pool is enlarged to its size {} at level {}: {:.2?}", pool.attempt(), index + 1, start.elapsed());
+                            enlarged_at.push(index);
+                            // the pool has a size more: the journal says so, as a
+                            // proof gone on with has to have that size too
+                            if pool.attempt() != made {
+                                if let Some(observer) = observer {
+                                    observer.attempt(pool.attempt(), *tdivexp, pool.pmax_asked(), *max_tries);
+                                    observer.enlarged(index, pool.attempt(), start.elapsed());
+                                }
                             }
                         }
                     }
                 }
             };
+            let Some(candidate) = candidate else {
+                levels.pop();
+                if levels.is_empty() {
+                    return Err(GaveUp);
+                }
+                continue;
+            };
             level.tries += 1;
             let q = candidate.q.clone();
-            if let Some(journal) = journal {
-                journal.down(
-                    index,
-                    &level.n,
-                    &Choice { d: pool.data().discs[candidate.disc].d, m: candidate.m.clone(), q: q.clone(), veven: candidate.veven },
-                );
+            let d = pool.data().discs[candidate.disc].d;
+            if let Some(observer) = observer {
+                let choice = Choice { d, m: candidate.m.clone(), q: q.clone(), veven: candidate.veven };
+                observer.down(index, &level.n, &choice, &candidate, &level.scan.timing);
             }
+            level.scan.timing = ScanTiming::default();
             level.candidate = Some(candidate);
             // the end of the chain: q is below 2^64 and must be prime
             // (the scan tests for probable primality, which decides below 2^64)
             if q.bit_len() <= 64 {
                 return if dashu_ntheory::is_probable_prime(&q) {
-                    if let Some(journal) = journal {
-                        journal.end(index);
+                    if let Some(observer) = observer {
+                        observer.end(index);
                     }
-                    Ok(())
+                    Ok(true)
                 } else {
                     continue;
                 };
             }
-            levels.push(Level::new(q, pool, *tdivexp, *threads, engine));
+            levels.push(Level::new(q, pool, *tdivexp, *threads, engine, *frozen));
             // deeper than the descent ever was: what was given up on is forgotten
             if levels.len() > *deepest {
                 *deepest = levels.len();
                 *given_up = 0;
             }
-            // (the recursion is at most as deep as the chain)
-            match self.continue_from_last() {
-                Ok(()) => return Ok(()),
-                Err(GaveUp) => continue,
-            }
+            return Ok(false);
         }
     }
 
@@ -298,8 +396,8 @@ impl<'a, 'j> Descent<'a, 'j> {
     pub fn retry_at(&mut self, level: usize) {
         assert!(level < self.levels.len());
         let q = self.levels[level].candidate.as_ref().expect("a candidate").q.clone();
-        if let Some(journal) = self.journal {
-            journal.drop(level + 1, &q);
+        if let Some(observer) = self.observer {
+            observer.dropped(level + 1, &q);
         }
         self.levels.truncate(level + 1);
         self.levels[level].scan.exclude(&q);
@@ -331,7 +429,7 @@ impl<'a, 'j> Descent<'a, 'j> {
             if saved.n != expected {
                 return Err(format!("level {} is of another number than the level above leads to", restored.len()));
             }
-            let mut level = Level::new(saved.n.clone(), self.pool, self.tdivexp, self.threads, self.engine);
+            let mut level = Level::new(saved.n.clone(), self.pool, self.tdivexp, self.threads, self.engine, self.frozen);
             for q in &saved.excluded {
                 level.scan.exclude(q);
             }
@@ -356,7 +454,7 @@ impl<'a, 'j> Descent<'a, 'j> {
         let last = self.levels.last().expect("a level");
         let q = last.candidate.as_ref().expect("the level is open: it has a candidate").q.clone();
         if q.bit_len() > 64 {
-            self.levels.push(Level::new(q, self.pool, self.tdivexp, self.threads, self.engine));
+            self.levels.push(Level::new(q, self.pool, self.tdivexp, self.threads, self.engine, self.frozen));
             if self.levels.len() > self.deepest {
                 self.deepest = self.levels.len();
                 self.given_up = 0;
@@ -368,8 +466,8 @@ impl<'a, 'j> Descent<'a, 'j> {
         if !dashu_ntheory::is_probable_prime(&q) {
             return false;
         }
-        if let Some(journal) = self.journal {
-            journal.end(self.levels.len() - 1);
+        if let Some(observer) = self.observer {
+            observer.end(self.levels.len() - 1);
         }
         true
     }

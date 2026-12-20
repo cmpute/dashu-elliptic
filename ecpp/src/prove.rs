@@ -1,23 +1,33 @@
-//! `prove` and `is_prime`: the options, the discriminant pool, and the two
-//! phases of a proof; `descend`, the first phase alone.  With a progress
-//! file, a proof writes what it settles to it and, started again, is gone on
-//! with where the file ends ([`crate::Progress`]).
+//! `prove` and `is_prime`: the options, the discriminant pool, and the phases
+//! of a proof; `descend`, the first phase alone.  With a progress file, a
+//! proof writes what it settles to it and, started again, is gone on with
+//! where the file ends ([`crate::Progress`]).
+//!
+//! A proof runs in two phases: the descent, which settles the chain level by
+//! level, and the realisation of its steps.  Either the second begins when
+//! the first is through, on all the threads ([`Schedule::TwoPhase`]), or each
+//! level is realised as soon as the descent settles it, on the threads the
+//! descent leaves ([`Schedule::Alternating`]).  The certificate is the same;
+//! what a proof reports of itself, to the terminal and to a log file, is
+//! [`ProveOptions::progress_bar`] and [`ProveOptions::log`].
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dashu_base::BitTest as _;
 
 use crate::cert::{Certificate, Step};
-use crate::downrun::{Descent, GaveUp};
+use crate::downrun::{Descent, DescentObserver, Followers, GaveUp};
 use crate::engine::{engine, EngineChoice};
 use crate::error::ProveError;
 use crate::params::{self as cst};
 use crate::progress::{Journal, Progress};
 use crate::realise::{realise_chain, Realised, RealiseError};
+use crate::report::{Phase, Reporter};
 use crate::rng::Rng;
 use crate::scan::{self, Pool};
+use crate::schedule::Scheduler;
 use crate::verify::verify_with_threads;
 use crate::UBig;
 
@@ -55,15 +65,74 @@ pub(crate) fn pool_for(bits: usize, attempt: u32, params: &Params, cache_dir: Op
     (Pool::new(bits, attempt, params, cache_dir), tdivexp)
 }
 
+/// When the steps of a chain are realised.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Schedule {
+    /// [`Schedule::Alternating`] for a number of [`ALTERNATE_BITS`] bits or
+    /// more on two threads at least, [`Schedule::TwoPhase`] otherwise.
+    #[default]
+    Auto,
+    /// Two phases: the descent settles the whole chain, then the steps are
+    /// realised, all of them in parallel, the largest first.
+    TwoPhase,
+    /// The realisation of a level begins while the descent goes on, on the
+    /// threads the descent leaves (half of them at most): its Lucas test,
+    /// its curves, and for an engine that takes the checks one by one its
+    /// order checks.  For an engine that takes many checks at once (a GPU)
+    /// the checks of the whole chain are asked for when the descent is
+    /// through, in one call.  The certificate is the one of
+    /// [`Schedule::TwoPhase`].
+    Alternating,
+}
+
+/// From this many bits on, [`Schedule::Auto`] is [`Schedule::Alternating`]:
+/// below, the realisation of a proof is over in a moment, and having it wait
+/// for the descent costs less than the threads it would take from it (at
+/// 2048 bits it already takes a quarter off, on 4 threads as on 24).
+pub const ALTERNATE_BITS: usize = 2048;
+
+impl std::fmt::Display for Schedule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Schedule::Auto => "auto",
+            Schedule::TwoPhase => "two-phase",
+            Schedule::Alternating => "alternating",
+        })
+    }
+}
+
+impl Schedule {
+    /// The schedule named on the command line: `auto`, `two-phase` or
+    /// `alternating`.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "auto" => Some(Schedule::Auto),
+            "two-phase" => Some(Schedule::TwoPhase),
+            "alternating" => Some(Schedule::Alternating),
+            _ => None,
+        }
+    }
+
+    /// Which of the two schedules a proof of a number of `bits` bits on
+    /// `threads` threads runs with this choice.
+    pub fn picked(self, bits: usize, threads: usize) -> Self {
+        match self {
+            Schedule::Auto if threads >= 2 && bits >= ALTERNATE_BITS => Schedule::Alternating,
+            Schedule::Auto => Schedule::TwoPhase,
+            other => other,
+        }
+    }
+}
+
 /// The options of a proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProveOptions {
-    /// The threads of both phases; all the cores when `None`.
+    /// The threads of the proof; all the cores when `None`.
     pub threads: Option<usize>,
     /// The seed of the random choices (the abscissas of the points, and the
     /// splittings of the class polynomials); from the system when `None`.
     /// The same n, seed and number of threads give the same certificate,
-    /// whatever the cache directory holds.
+    /// whatever the cache directory holds and whatever the schedule.
     pub seed: Option<u64>,
     /// The engine of the point multiplications.
     pub engine: EngineChoice,
@@ -83,7 +152,22 @@ pub struct ProveOptions {
     /// of other tuning, is an error, as is a seed other than the file's once
     /// it has one.  `None` keeps nothing.  [`descend`] needs one.
     pub progress: Option<std::path::PathBuf>,
-    /// Whether the progress is reported on the standard error.
+    /// When the steps of the chain are realised ([`Schedule`]).
+    pub schedule: Schedule,
+    /// The file in which the proof writes what it did, for reading it again
+    /// afterwards: a record a line, the time since the proof began and
+    /// `key=value` fields, for every level of the descent (what its scan did)
+    /// and of the realisation (the Lucas test, the preparation, the order
+    /// checks), and the totals.  `None` writes nothing; a file that cannot
+    /// be written is warned of once, and the proof goes on.
+    pub log: Option<std::path::PathBuf>,
+    /// Whether the progress of the proof is drawn on the standard error while
+    /// it runs, when that is a terminal: one line, the descent by the bits it
+    /// took off and the realisation by the levels through, and a summary at
+    /// the end.  Nothing is drawn with `verbose`.
+    pub progress_bar: bool,
+    /// Whether the progress is reported on the standard error, line by line:
+    /// every step, and the time of the phases.
     pub verbose: bool,
 }
 
@@ -96,6 +180,9 @@ impl Default for ProveOptions {
             params: Params::default(),
             cache_dir: None,
             progress: None,
+            schedule: Schedule::Auto,
+            log: None,
+            progress_bar: true,
             verbose: false,
         }
     }
@@ -160,13 +247,32 @@ fn first_attempt(resumed: Option<&Progress>) -> u32 {
     resumed.map_or(0, |progress| progress.attempt)
 }
 
+/// A proof over before its descent: the error is the reporter's too.
+fn early<T>(reporter: &Reporter, result: Result<T, ProveError>) -> Result<T, ProveError> {
+    if let Err(error) = &result {
+        reporter.abandoned(error);
+    }
+    result
+}
+
+/// What a proof is to say of a progress file it could not keep.
+fn journal_failure(reporter: &Reporter, journal: Option<&Journal>) {
+    if let Some(failure) = journal.and_then(Journal::failure) {
+        reporter.journal(&failure);
+        if reporter.verbose() {
+            eprintln!("ecpp: the progress file was given up on: {failure}");
+        }
+    }
+}
+
 /// Proves that n is prime.
 ///
 /// n is a probable prime: a composite is usually recognised by the first
 /// test and never returns a certificate.  Below 2^64 the certificate is
 /// empty.  The proof runs in two phases ([`crate::Descent`], then the
-/// realisation of all the steps in parallel) and the certificate is verified
-/// before it is returned.  The discriminant pool has sizes
+/// realisation of all the steps in parallel, or each step as soon as its
+/// level is settled: [`ProveOptions::schedule`]) and the certificate is
+/// verified before it is returned.  The discriminant pool has sizes
 /// ([`scan::shape`]), made as the scans need them: a level of the descent
 /// that has no candidate in the size its scan sees goes back, and then has
 /// the scan see the next size and goes on; past the largest size no
@@ -174,22 +280,26 @@ fn first_attempt(resumed: Option<&Progress>) -> u32 {
 /// file ([`ProveOptions::progress`]) the proof goes on with what an earlier
 /// run of the same number wrote there; if a write to the file fails, the
 /// proof is carried through and the journal given up on (the warning is in
-/// the report of a verbose proof).
+/// the report of a verbose proof, and in the log).
 pub fn prove(n: &UBig, options: &ProveOptions) -> Result<Certificate, ProveError> {
     // below 2^64 the test is deterministic and the certificate is empty
     if n.bit_len() <= 64 {
         return if dashu_ntheory::is_probable_prime(n) { Ok(Certificate::empty(n)) } else { Err(ProveError::Composite(None)) };
     }
-    check(n, options)?;
     let start = Instant::now();
-    let (threads, engine) = (options.threads(), engine(&options.engine, n.bit_len())?);
-    let (journal, mut resumed) = open_journal(n, options)?;
-    let seed = seed_of(journal.as_ref(), resumed.as_ref(), options)?;
     let bits = n.bit_len();
+    let threads = options.threads();
+    let reporter = Reporter::new(options, bits, options.schedule.picked(bits, threads));
+    let checked = Instant::now();
+    early(&reporter, check(n, options))?;
+    reporter.checked(checked.elapsed());
+    let engine = early(&reporter, engine(&options.engine, bits).map_err(ProveError::Engine))?;
+    let (journal, mut resumed) = early(&reporter, open_journal(n, options))?;
+    let seed = early(&reporter, seed_of(journal.as_ref(), resumed.as_ref(), options))?;
     let attempt = first_attempt(resumed.as_ref());
     // no pool of that size: the primes would pass their largest bound
     if scan::shape(bits, attempt, options.params.pmax).is_none() {
-        return Err(ProveError::GaveUp);
+        return early(&reporter, Err(ProveError::GaveUp));
     }
     let tdivexp = options.params.tdivexp.unwrap_or(cst::tune(bits).2);
     // the journal says which size the pool is in, unless the proof is gone
@@ -199,15 +309,19 @@ pub fn prove(n: &UBig, options: &ProveOptions) -> Result<Certificate, ProveError
         journal.attempt(attempt, tdivexp, options.params.pmax, options.params.max_tries);
     }
     let (pool, _) = pool_for(bits, attempt, &options.params, options.cache_dir.as_deref());
+    let (primes, discs) = pool.data().sizes[0];
+    reporter.pool(pool.built.0, pool.built.1, primes, discs);
     let run = Run { n, options, threads, seed, engine: engine.as_ref(), journal: journal.as_ref() };
-    let result = proof(run, &pool, tdivexp, resumed.take());
+    let result = proof(run, &pool, tdivexp, resumed.take(), &reporter);
+    match &result {
+        Ok(certificate) => reporter.done(&format!("{} steps", certificate.steps.len()), true),
+        Err(error) => reporter.abandoned(error),
+    }
     if options.verbose {
         let certificate = result.as_ref().map(|certificate| certificate.steps.len()).unwrap_or(0);
         eprintln!("ecpp: {} bits, {certificate} steps, attempt {}, {threads} threads: {:.2?}", bits, pool.attempt(), start.elapsed());
-        if let Some(failure) = journal.as_ref().and_then(Journal::failure) {
-            eprintln!("ecpp: the progress file was given up on: {failure}");
-        }
     }
+    journal_failure(&reporter, journal.as_ref());
     result
 }
 
@@ -222,18 +336,21 @@ pub fn descend(n: &UBig, options: &ProveOptions) -> Result<Progress, ProveError>
     if n.bit_len() <= 64 {
         return Err(progress_error(path, "a number below 2^64 needs no proof"));
     }
-    check(n, options)?;
     let start = Instant::now();
-    let threads = options.threads();
     let bits = n.bit_len();
+    let reporter = Reporter::new(options, bits, Schedule::TwoPhase);
+    let checked = Instant::now();
+    early(&reporter, check(n, options))?;
+    reporter.checked(checked.elapsed());
+    let threads = options.threads();
     // the descent has powers too: they go where the proof's engine puts them
-    let engine = engine(&options.engine, bits)?;
-    let (journal, resumed) = open_journal(n, options)?;
+    let engine = early(&reporter, engine(&options.engine, bits).map_err(ProveError::Engine))?;
+    let (journal, resumed) = early(&reporter, open_journal(n, options))?;
     let journal = journal.expect("a progress file");
     let engine = engine.as_ref();
     let attempt = first_attempt(resumed.as_ref());
     if scan::shape(bits, attempt, options.params.pmax).is_none() {
-        return Err(ProveError::GaveUp);
+        return early(&reporter, Err(ProveError::GaveUp));
     }
     let tdivexp = options.params.tdivexp.unwrap_or(cst::tune(bits).2);
     // the size the journal is in is not written again; the line comes before
@@ -242,19 +359,49 @@ pub fn descend(n: &UBig, options: &ProveOptions) -> Result<Progress, ProveError>
         journal.attempt(attempt, tdivexp, options.params.pmax, options.params.max_tries);
     }
     let (pool, _) = pool_for(bits, attempt, &options.params, options.cache_dir.as_deref());
+    let (primes, discs) = pool.data().sizes[0];
+    reporter.pool(pool.built.0, pool.built.1, primes, discs);
     let run = Run { n, options, threads, seed: 0, engine, journal: Some(&journal) };
-    match descend_with(run, &pool, tdivexp, resumed) {
-        Err(error) => Err(error),
-        // the pool is at its largest size, and its first level has nothing left
-        Ok(None) => Err(ProveError::GaveUp),
-        Ok(Some(Through { descent, .. })) => {
-            let progress = Progress::load(path, n).map_err(|message| progress_error(path, message))?.expect("the journal of the descent");
-            if options.verbose {
-                eprintln!("ecpp: {} bits, {} levels, attempt {}, {threads} threads: {:.2?}", bits, descent.levels.len(), pool.attempt(), start.elapsed());
-                if let Some(failure) = journal.failure() {
-                    eprintln!("ecpp: the progress file was given up on: {failure}");
+    let followers: [&dyn DescentObserver; 2] = [&journal, &reporter];
+    let follower = Followers(&followers);
+    reporter.phase(Phase::Descent);
+    let mut through = match descend_with(run, &pool, tdivexp, resumed, &follower, None) {
+        Err(error) => {
+            reporter.abandoned(&error);
+            return Err(error);
+        }
+        Ok(through) => through,
+    };
+    // the chain from the last level on: a level without a candidate left is
+    // popped, and the level above tries its next one; the first level popped,
+    // the pool is exhausted
+    if let Some(found) = through.as_mut() {
+        while !found.complete {
+            match found.descent.continue_from_last() {
+                Ok(()) => found.complete = true,
+                Err(GaveUp) if found.descent.levels.is_empty() => {
+                    through = None;
+                    break;
                 }
+                Err(GaveUp) => (),
             }
+        }
+    }
+    if options.verbose {
+        if let Some(Through { descent, .. }) = &through {
+            eprintln!("ecpp: {} bits, {} levels, attempt {}, {threads} threads: {:.2?}", bits, descent.levels.len(), pool.attempt(), start.elapsed());
+        }
+        journal_failure(&reporter, Some(&journal));
+    }
+    match through {
+        // the pool is at its largest size, and its first level has nothing left
+        None => {
+            reporter.abandoned(&ProveError::GaveUp);
+            Err(ProveError::GaveUp)
+        }
+        Some(Through { descent, .. }) => {
+            let progress = Progress::load(path, n).map_err(|message| progress_error(path, message))?.expect("the journal of the descent");
+            reporter.done(&format!("{} levels", descent.levels.len()), false);
             Ok(progress)
         }
     }
@@ -297,14 +444,24 @@ struct Through<'a, 'j> {
     done: HashMap<usize, Step>,
 }
 
-/// The descent through `pool`: from what the journal of an earlier run
-/// says when there is one (`resumed`).  `Ok(None)` when the pool is
-/// exhausted, at its largest size.
-fn descend_with<'a>(run: Run<'a>, pool: &'a Pool, tdivexp: u32, resumed: Option<Progress>) -> Result<Option<Through<'a, 'a>>, ProveError> {
-    let Run { n, options, threads, engine, journal, .. } = run;
+/// The descent through `pool`, told to `follower` as it settles its levels:
+/// from what the journal of an earlier run says when there is one
+/// (`resumed`).  `Ok(None)` when the pool is exhausted, at its largest size.
+/// With a `scheduler` ([`Schedule::Alternating`]) the chain is not completed
+/// here: the levels it has are handed to it, and it is gone on with below.
+fn descend_with<'a, 'f>(
+    run: Run<'a>,
+    pool: &'a Pool,
+    tdivexp: u32,
+    resumed: Option<Progress>,
+    follower: &'f dyn DescentObserver,
+    scheduler: Option<&Scheduler<'_>>,
+) -> Result<Option<Through<'a, 'f>>, ProveError> {
+    let Run { n, options, threads, engine, .. } = run;
     let mut descent = Descent::new(n, pool, tdivexp, threads, options.params.max_tries, engine);
-    descent.journal(journal);
-    descent.verbose(options.verbose);
+    descent.observe(Some(follower));
+    // the realisation running beside the descent computes class data at times that vary: the scans are not to see them
+    descent.freeze_costs(scheduler.is_some());
     let (mut complete, mut done) = (false, HashMap::new());
     if let Some(progress) = resumed {
         descent.resume(&progress.levels).map_err(|message| progress_error(options.progress.as_deref().expect("the journal of a resumed descent"), message))?;
@@ -312,32 +469,66 @@ fn descend_with<'a>(run: Run<'a>, pool: &'a Pool, tdivexp: u32, resumed: Option<
         // a journal that has no level yet: the descent starts from the first one
         complete = progress.complete || (!progress.levels.is_empty() && progress.open && descent.open_below());
     }
-    // Phase 1: the chain from the last level on.  A level without a
-    // candidate left has the pool enlarged while it can be; then it is
-    // popped, and the level above tries its next one; the first level
-    // popped, the pool is exhausted.
-    while !complete {
-        match descent.continue_from_last() {
-            Ok(()) => complete = true,
-            Err(GaveUp) if descent.levels.is_empty() => return Ok(None),
-            Err(GaveUp) => (),
-        }
+    if let Some(scheduler) = scheduler {
+        let kept: Vec<bool> = (0..descent.levels.len()).map(|level| done.contains_key(&level)).collect();
+        scheduler.resumed(&descent, &kept);
     }
     Ok(Some(Through { descent, complete, done }))
 }
 
 /// The proof through `pool`.
-fn proof(run: Run<'_>, pool: &Pool, tdivexp: u32, resumed: Option<Progress>) -> Result<Certificate, ProveError> {
+fn proof(run: Run<'_>, pool: &Pool, tdivexp: u32, resumed: Option<Progress>, reporter: &Reporter) -> Result<Certificate, ProveError> {
+    let (bits, threads) = (run.n.bit_len(), run.threads);
+    if run.options.schedule.picked(bits, threads) != Schedule::Alternating {
+        return proof_within(run, pool, tdivexp, resumed, reporter, None);
+    }
+    // the jobs of the levels run on background threads while the descent
+    // goes on; they end with the proof, and are waited for here
+    let scheduler = Scheduler::new(pool, run.engine, run.seed, threads, run.journal, reporter);
+    std::thread::scope(|scope| {
+        for _ in 0..scheduler.limit() {
+            scope.spawn(|| scheduler.worker());
+        }
+        // the bursts of this thread leave their threads to the jobs
+        let _sharing = scheduler.sharing();
+        let _open = scheduler.open();
+        proof_within(run, pool, tdivexp, resumed, reporter, Some(&scheduler))
+    })
+}
+
+/// The proof through `pool`: the descent, then the realisation of the chain,
+/// again from the level that failed until a certificate is verified.  With a
+/// `scheduler`, the realisation of a level began when the descent settled it.
+fn proof_within(
+    run: Run<'_>,
+    pool: &Pool,
+    tdivexp: u32,
+    resumed: Option<Progress>,
+    reporter: &Reporter,
+    scheduler: Option<&Scheduler<'_>>,
+) -> Result<Certificate, ProveError> {
     let Run { n, options, threads, seed, engine, journal } = run;
     let start = Instant::now();
-    let Through { mut descent, mut complete, mut done } = match descend_with(run, pool, tdivexp, resumed) {
+    // the scheduler first: a level is given up before anything is said of it
+    let mut followers: Vec<&dyn DescentObserver> = Vec::with_capacity(3);
+    followers.extend(scheduler.map(|scheduler| scheduler as &dyn DescentObserver));
+    followers.extend(journal.map(|journal| journal as &dyn DescentObserver));
+    followers.push(reporter);
+    let follower = Followers(&followers);
+    let Through { mut descent, mut complete, mut done } = match descend_with(run, pool, tdivexp, resumed, &follower, scheduler) {
         Ok(Some(found)) => found,
         // the pool is at its largest size, and its first level has nothing left
         Ok(None) => return Err(ProveError::GaveUp),
         Err(error) => return Err(error),
     };
+    reporter.phase(Phase::Descent);
     loop {
+        // Phase 1: the chain from the last level on.  A level without a
+        // candidate left has the pool enlarged while it can be; then it is
+        // popped, and the level above tries its next one; the first level
+        // popped, the pool is exhausted.
         if !complete {
+            reporter.phase(Phase::Descent);
             match descent.continue_from_last() {
                 Ok(()) => (),
                 Err(GaveUp) if descent.levels.is_empty() => return Err(ProveError::GaveUp),
@@ -348,8 +539,17 @@ fn proof(run: Run<'_>, pool: &Pool, tdivexp: u32, resumed: Option<Progress>) -> 
         complete = false;
         let descended = start.elapsed();
         // phase 2: the steps, in parallel, those of the journal excepted
+        reporter.phase(Phase::Realise);
         let done_levels: Vec<bool> = (0..descent.levels.len()).map(|level| done.contains_key(&level)).collect();
-        let realised = realise_chain(&descent, pool.class(), engine, seed, threads, &done_levels, journal);
+        for (level, &kept) in done_levels.iter().enumerate() {
+            if kept {
+                reporter.kept(level);
+            }
+        }
+        let realised = match scheduler {
+            Some(scheduler) => scheduler.join_chain(&descent, &done_levels),
+            None => realise_chain(&descent, engine, seed, threads, &done_levels, journal, reporter),
+        };
         let results: Vec<Result<Realised, RealiseError>> = realised
             .into_iter()
             .enumerate()
@@ -358,8 +558,11 @@ fn proof(run: Run<'_>, pool: &Pool, tdivexp: u32, resumed: Option<Progress>) -> 
                 None => Ok(Realised {
                     step: done.remove(&level).expect("a step of the journal"),
                     discriminant: pool.data().discs[descent.levels[level].candidate.as_ref().expect("a settled level").disc].d,
-                    time: std::time::Duration::ZERO,
-                    checks: std::time::Duration::ZERO,
+                    time: Duration::ZERO,
+                    checks: Duration::ZERO,
+                    lucas: Duration::ZERO,
+                    prepare: Duration::ZERO,
+                    queued: Duration::ZERO,
                 }),
             })
             .collect();
@@ -373,7 +576,11 @@ fn proof(run: Run<'_>, pool: &Pool, tdivexp: u32, resumed: Option<Progress>) -> 
                 descent.levels.iter().map(|level| pool.data().discs[level.candidate.as_ref().expect("a settled level").disc].d).collect();
             let certificate = Certificate { n: n.clone(), steps, discriminants };
             // never return a certificate that does not verify
-            return verify_with_threads(n, &certificate, threads).map(|()| certificate).map_err(ProveError::VerificationFailed);
+            reporter.phase(Phase::Verify);
+            let verifying = Instant::now();
+            let verified = verify_with_threads(n, &certificate, threads);
+            reporter.verified(certificate.steps.len(), verifying.elapsed());
+            return verified.map(|()| certificate).map_err(ProveError::VerificationFailed);
         };
         let error = match &results[level] {
             Err(error) => error,
@@ -458,6 +665,19 @@ mod tests {
         ProveOptions { threads: Some(threads), seed: Some(1), ..Default::default() }
     }
 
+    /// The options with the schedule forced.
+    fn scheduled(options: &ProveOptions, schedule: Schedule) -> ProveOptions {
+        ProveOptions { schedule, ..options.clone() }
+    }
+
+    /// A directory of the tests, new and empty.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dashu-ecpp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     /// The proof of a prime, checked by the verifier; the number of steps.
     fn check(n: &UBig, options: &ProveOptions) -> usize {
         let start = std::time::Instant::now();
@@ -512,6 +732,11 @@ mod tests {
                 let gpu = ProveOptions { engine: EngineChoice::Gpu { ordinal }, ..options(threads) };
                 let gpu = prove(&n, &gpu).unwrap_or_else(|error| panic!("{bits} bits on {threads} thread(s): {error}"));
                 assert_eq!(gpu, cpu, "{bits} bits on {threads} thread(s)");
+                // the same with the levels prepared while the descent goes
+                // on: the checks of the chain are asked for together at its end
+                let gpu = ProveOptions { engine: EngineChoice::Gpu { ordinal }, schedule: Schedule::Alternating, ..options(threads) };
+                let gpu = prove(&n, &gpu).unwrap_or_else(|error| panic!("{bits} bits on {threads} thread(s), alternating: {error}"));
+                assert_eq!(gpu, cpu, "{bits} bits on {threads} thread(s), alternating");
                 // the auto choice is the CPU's at these sizes
                 let auto = prove(&n, &ProveOptions { engine: EngineChoice::Auto, ..options(threads) }).expect("auto");
                 assert_eq!(auto, cpu, "{bits} bits on {threads} thread(s), auto");
@@ -546,6 +771,169 @@ mod tests {
         assert!(matches!(prove(&n, &options), Err(ProveError::Cache(_))));
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_file(file).unwrap();
+    }
+
+
+    #[test]
+    fn the_alternating_schedule_gives_the_two_phase_certificate() {
+        // The same n, seed and number of threads give the same certificate
+        // whatever the schedule, and the alternating one is no less certain:
+        // with the CPU engine, whose checks the jobs ask for themselves.
+        // `auto` is the two phases below ALTERNATE_BITS, and on one thread.
+        assert_eq!((Schedule::Auto.picked(1000, 24), Schedule::Auto.picked(ALTERNATE_BITS - 1, 24)), (Schedule::TwoPhase, Schedule::TwoPhase));
+        assert_eq!((Schedule::Auto.picked(ALTERNATE_BITS, 2), Schedule::Auto.picked(8192, 1)), (Schedule::Alternating, Schedule::TwoPhase));
+        assert_eq!(Schedule::TwoPhase.picked(8192, 24), Schedule::TwoPhase);
+        assert_eq!((Schedule::Auto.to_string(), Schedule::parse("alternating"), Schedule::parse("two-phase")), ("auto".to_string(), Some(Schedule::Alternating), Some(Schedule::TwoPhase)));
+        let mut rng = Rng::from_seed(53);
+        let n = crate::scan::tests::random_prime(&mut rng, 1000);
+        let centennial = UBig::from(10u8).pow(100) + UBig::from(267u32);
+        let mersenne = UBig::from(2u8).pow(521) - UBig::ONE;
+        for (n, threads) in [(&n, 1usize), (&n, 2), (&n, 4), (&n, 24), (&centennial, 4), (&mersenne, 2)] {
+            let two_phase = prove(n, &scheduled(&options(threads), Schedule::TwoPhase)).unwrap();
+            let alternating = scheduled(&options(threads), Schedule::Alternating);
+            let first = prove(n, &alternating).unwrap();
+            assert_eq!(first, two_phase, "{} bits on {threads} thread(s)", n.bit_len());
+            assert_eq!(prove(n, &alternating).unwrap(), two_phase, "{} bits on {threads} thread(s), again", n.bit_len());
+        }
+    }
+
+    #[test]
+    fn the_log_says_what_ran_when() {
+        // The log is a record a line: the time since the proof began, then
+        // `key=value` fields; the totals add up to the whole.  Alternating,
+        // the levels are prepared while the descent goes on, and told of
+        // before its end; in two phases only after.
+        let mut rng = Rng::from_seed(59);
+        let n = crate::scan::tests::random_prime(&mut rng, 2000);
+        let dir = scratch("log");
+        let log = dir.join("ecpp.log");
+        for (schedule, before) in [(Schedule::TwoPhase, false), (Schedule::Alternating, true)] {
+            let with = ProveOptions { log: Some(log.clone()), schedule, ..options(4) };
+            let certificate = prove(&n, &with).unwrap();
+            let text = std::fs::read_to_string(&log).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            for line in &lines {
+                if line.starts_with('#') {
+                    continue;
+                }
+                let mut words = line.split(' ');
+                let time = words.next().unwrap();
+                assert!(time.strip_prefix("t=").and_then(|t| t.strip_suffix("ms")).is_some_and(|t| t.parse::<u64>().is_ok()), "{schedule}: {line}");
+                assert!(words.next().is_some_and(|word| word.contains('=')), "{schedule}: {line}");
+            }
+            // the first field names the record
+            let record = |line: &str, kind: &str| line.split(' ').nth(1).is_some_and(|field| field.split('=').next() == Some(kind));
+            let count = |kind| lines.iter().filter(|line| record(line, kind)).count();
+            let at = |needle: &str| lines.iter().position(|line| line.contains(needle)).unwrap_or_else(|| panic!("{schedule}: no {needle}"));
+            let value = |key: &str| -> f64 {
+                let word = lines.iter().flat_map(|line| line.split(' ')).find(|word| word.starts_with(&format!("{key}="))).unwrap_or_else(|| panic!("{schedule}: no {key}"));
+                word[key.len() + 1..].parse().unwrap_or_else(|_| panic!("{schedule}: {word}"))
+            };
+            // a level the descent gave up on has a record too, with the candidate that took its place, and its job
+            assert!(count("level") >= certificate.steps.len() && count("job") >= certificate.steps.len(), "{schedule}");
+            assert_eq!(count("step"), certificate.steps.len(), "{schedule}");
+            if !before {
+                assert_eq!(count("job"), certificate.steps.len(), "{schedule}");
+            }
+            assert_eq!((count("pool_ms"), count("bpsw_ms"), count("end"), count("verify")), (1, 1, 1, 1), "{schedule}");
+            assert!(count("order_checks") >= 1, "{schedule}: no order checks told of");
+            assert!(lines.contains(&"# summary"), "{schedule}");
+            assert!(lines.iter().any(|line| line.starts_with("# dashu-ecpp")), "{schedule}");
+            assert!(lines.iter().any(|line| line.contains(&format!(" schedule={schedule} "))), "{schedule}");
+            let end = at(" end=");
+            let jobs: Vec<usize> = lines.iter().enumerate().filter(|(_, line)| record(line, "job")).map(|(at, _)| at).collect();
+            if before {
+                assert!(jobs[0] < end, "{schedule}: no level prepared before the descent was through");
+            } else {
+                assert!(jobs.iter().all(|&at| at > end), "{schedule}");
+            }
+            let (descent, realise, verify, outside, total) = (value("descent_ms"), value("realise_ms"), value("verify_ms"), value("outside_ms"), value("total_ms"));
+            assert!((descent + realise + verify + outside - total).abs() < 10.0, "{schedule}: {descent} + {realise} + {verify} + {outside} != {total}");
+            // alternating, the realisation can be over with the descent
+            assert!(descent > 0.0 && verify > 0.0, "{schedule}");
+        }
+        // a file that cannot be written is warned of once, and the proof goes on
+        let with = ProveOptions { log: Some(dir.join("missing").join("ecpp.log")), ..options(1) };
+        assert_eq!(prove(&n, &with).unwrap(), prove(&n, &options(1)).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_jobs_of_the_levels_given_up_count_for_nothing() {
+        // A pool of one odd prime has descents that go back: a level the
+        // descent pops had a job.  Its result is dropped: no step of it is
+        // written, the journal reads back as the descent left it, and the
+        // certificate is the one of the two phases.
+        let mut rng = Rng::from_seed(61);
+        let params = Params { pmax: Some(3), ..Default::default() };
+        let dir = scratch("void");
+        let path = dir.join("progress");
+        let mut tried = 0;
+        let (n, two_phase) = loop {
+            tried += 1;
+            assert!(tried < 40, "no descent that goes back");
+            let n = crate::scan::tests::random_prime(&mut rng, 300);
+            let _ = std::fs::remove_file(&path);
+            let with = ProveOptions { progress: Some(path.clone()), params: params.clone(), ..options(2) };
+            let certificate = match prove(&n, &with) {
+                Ok(certificate) => certificate,
+                Err(_) => continue,
+            };
+            let text = std::fs::read_to_string(&path).unwrap();
+            if text.lines().any(|line| line.starts_with("drop ")) {
+                break (n, certificate);
+            }
+        };
+        let _ = std::fs::remove_file(&path);
+        let with = ProveOptions { progress: Some(path.clone()), params, schedule: Schedule::Alternating, ..options(2) };
+        let alternating = prove(&n, &with).unwrap();
+        assert_eq!(alternating, two_phase);
+        let progress = Progress::load(&path, &n).unwrap().unwrap();
+        assert!(progress.complete && progress.levels.len() == alternating.steps.len());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().filter(|line| line.starts_with("step ")).count(), alternating.steps.len());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_proof_is_gone_on_with_the_realisation_alternating() {
+        // What a journal has is not done again, whichever the schedule: the
+        // descent alone and then the proof, a few steps kept, or cut in the
+        // descent, give the certificate of the proof in one go.
+        let dir = scratch("progress-alternating");
+        let path = dir.join("progress");
+        let mut rng = Rng::from_seed(47);
+        let n = crate::scan::tests::random_prime(&mut rng, 500);
+        let alternating = ProveOptions { progress: Some(path.clone()), schedule: Schedule::Alternating, ..options(2) };
+        let whole = prove(&n, &scheduled(&alternating, Schedule::TwoPhase)).unwrap();
+        let journal = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = journal.lines().collect();
+        let end = lines.iter().position(|line| line.starts_with("end ")).expect("the chain ends");
+        // the descent is through already: the levels are realised at once
+        for steps in [0usize, 3] {
+            let kept: String = lines[..=end].iter().chain(lines[end + 1..].iter().filter(|line| line.starts_with("step ")).take(steps)).map(|line| format!("{line}\n")).collect();
+            std::fs::write(&path, kept).unwrap();
+            let gone = Progress::load(&path, &n).unwrap().unwrap();
+            assert!(gone.complete && gone.levels.len() == whole.steps.len() && gone.steps.len() == steps);
+            assert_eq!(prove(&n, &alternating).unwrap(), whole, "{steps} steps kept");
+        }
+        // cut in the descent: gone on with, a proof all the same
+        let cut = lines.iter().position(|line| line.starts_with("down 7 ")).expect("seven levels");
+        std::fs::write(&path, lines[..cut].iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+        let other = prove(&n, &alternating).unwrap();
+        crate::verify::verify(&n, &other).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_descent_that_gives_up_at_once_ends_its_threads() {
+        // No candidate allowed: the pool is exhausted at the first level, and
+        // the proof is over at once, with the background threads of the
+        // alternating schedule too.
+        let mut rng = Rng::from_seed(67);
+        let n = crate::scan::tests::random_prime(&mut rng, 300);
+        let with = ProveOptions { schedule: Schedule::Alternating, params: Params { max_tries: 0, ..Default::default() }, ..options(4) };
+        assert_eq!(prove(&n, &with), Err(ProveError::GaveUp));
     }
 
     #[test]
@@ -668,7 +1056,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("progress");
         let with = ProveOptions { progress: Some(path.clone()), ..options(4) };
-        let steps = check(&n, &with);
+        let two_phase = prove(&n, &with).unwrap();
+        let steps = two_phase.steps.len();
+        // the same chain with the realisation alternating with the descent
+        let alternating = prove(&n, &ProveOptions { schedule: Schedule::Alternating, progress: Some(path.with_extension("alternating")), ..with.clone() }).unwrap();
+        assert_eq!(alternating, two_phase);
         let journal = std::fs::read_to_string(&path).unwrap();
         let sizes: Vec<String> = journal.lines().filter_map(|line| line.strip_prefix("attempt ")).map(|rest| rest.split(' ').next().unwrap().to_string()).collect();
         assert_eq!(sizes, ["0", "1", "2"]);

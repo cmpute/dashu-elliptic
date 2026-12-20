@@ -9,7 +9,10 @@
 //! The algorithm is FLINT's `ecpp` module (see NOTICE), scheduled in two
 //! phases as in Enge's CM library: a serial descent that fixes the
 //! parameters of every step, then the realisation of all the steps, which
-//! are independent of each other and run in parallel.  The discriminant
+//! are independent of each other and run in parallel.  For a large number
+//! the second phase begins while the first goes on, each step as soon as its
+//! level is settled, on the threads the descent leaves
+//! ([`Schedule::Alternating`]); the certificate is the same.  The discriminant
 //! pool has sizes ([`shape`]), made as the scans need them: a level of the
 //! descent that has no candidate in the size its scan sees goes back, and
 //! then has the scan see the next size, instead of the descent starting
@@ -27,6 +30,10 @@
 //! ([`ProveOptions::cache_dir`]), and the progress of a proof in a file, so
 //! that an interrupted proof is resumed where it stopped
 //! ([`ProveOptions::progress`], [`descend`]).
+//!
+//! A proof reports itself: a progress line on the terminal
+//! ([`ProveOptions::progress_bar`]), a log file with the time of every level
+//! and phase ([`ProveOptions::log`]), or the lines of a verbose proof.
 //!
 //! Big integers are [`UBig`].  Everything the prover does is checked by the
 //! verifier before [`prove`] returns, so the correctness of a certificate
@@ -49,7 +56,9 @@ mod poly;
 mod progress;
 mod prove;
 mod realise;
+mod report;
 mod rng;
+mod schedule;
 #[cfg(test)]
 mod testutil;
 mod scan;
@@ -61,7 +70,7 @@ pub use engine::{Engine, EngineChoice, PointJob, PointOutcome, Twist};
 pub use error::{EngineError, ParseError, ProveError, VerifyError};
 pub use params::tune;
 pub use progress::{Choice, Journal, Progress, ProgressLevel};
-pub use prove::{descend, is_prime, prove, Params, ProveOptions};
+pub use prove::{descend, is_prime, prove, Params, ProveOptions, Schedule, ALTERNATE_BITS};
 pub use rng::Rng;
 pub use scan::{cornacchia, shape, Candidate, Pool, PoolData, Primorial, Scan, Shape};
 pub use verify::{verify, verify_with_threads};

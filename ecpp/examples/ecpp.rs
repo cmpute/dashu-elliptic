@@ -1,8 +1,8 @@
 //! Prove and verify on the command line.
 //!
 //! ```text
-//! cargo run --release --example ecpp -- prove [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--out FILE] NUMBER
-//! cargo run --release --example ecpp -- descend [--threads N] [--tdivexp E] [--cache-dir DIR] --progress FILE NUMBER
+//! cargo run --release --example ecpp -- prove [--threads N] [--engine auto|cpu|gpu[N]] [--schedule auto|two-phase|alternating] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] [--out FILE] NUMBER
+//! cargo run --release --example ecpp -- descend [--threads N] [--engine auto|cpu|gpu[N]] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] NUMBER
 //! cargo run --release --example ecpp -- verify [--threads N] FILE
 //! cargo run --release --example ecpp -- is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
 //! ```
@@ -18,7 +18,17 @@
 //! `gpu` or `gpuN`, the GPU number N, with a build that has the `gpu`
 //! feature; `auto` (the default), the first GPU for a number of 8192 bits
 //! or more when the build has the feature and there is a GPU, and the CPU
-//! otherwise.
+//! otherwise.  `--schedule` says when the steps are realised: in a second
+//! phase after the descent (`two-phase`), or each one as soon as the descent
+//! settles its level, on the threads the descent leaves (`alternating`);
+//! `auto` (the default) alternates from 2048 bits on, on two threads at
+//! least.
+//!
+//! While a proof runs, a line on the terminal says where it is, when the
+//! standard error is a terminal; `--no-progress` does without it.
+//! `--log FILE` writes what the proof did to `FILE`, a record a line with
+//! the time of every level and phase.  `--verbose` reports on the standard
+//! error line by line instead (every step, the times of the phases).
 //!
 //! With `--progress FILE` a proof keeps its progress in `FILE`: started
 //! again on the same number, it goes on with the descent and with the steps
@@ -34,12 +44,12 @@
 use std::time::Instant;
 
 use dashu_base::BitTest as _;
-use dashu_ecpp::{descend, prove, verify_with_threads, Certificate, EngineChoice, Params, ProveOptions};
+use dashu_ecpp::{descend, prove, verify_with_threads, Certificate, EngineChoice, Params, ProveOptions, Schedule};
 use dashu_int::UBig;
 
 const USAGE: &str = "usage:
-  ecpp prove [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--out FILE] NUMBER
-  ecpp descend [--threads N] [--tdivexp E] [--cache-dir DIR] --progress FILE NUMBER
+  ecpp prove [--threads N] [--engine auto|cpu|gpu[N]] [--schedule auto|two-phase|alternating] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] [--out FILE] NUMBER
+  ecpp descend [--threads N] [--engine auto|cpu|gpu[N]] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] NUMBER
   ecpp verify [--threads N] FILE
   ecpp is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
 numbers are decimal, or hexadecimal with a 0x prefix";
@@ -53,6 +63,10 @@ struct Options {
     tdivexp: Option<u32>,
     cache_dir: Option<std::path::PathBuf>,
     progress: Option<std::path::PathBuf>,
+    log: Option<std::path::PathBuf>,
+    schedule: Schedule,
+    verbose: bool,
+    no_progress: bool,
     out: Option<String>,
     positional: Vec<String>,
 }
@@ -77,6 +91,22 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--engine" => {
                 options.engine = EngineChoice::parse(value()?).ok_or("--engine needs auto, cpu, gpu or gpuN")?;
                 i += 2;
+            }
+            "--schedule" => {
+                options.schedule = Schedule::parse(value()?).ok_or("--schedule needs auto, two-phase or alternating")?;
+                i += 2;
+            }
+            "--log" => {
+                options.log = Some(value()?.into());
+                i += 2;
+            }
+            "--verbose" => {
+                options.verbose = true;
+                i += 1;
+            }
+            "--no-progress" => {
+                options.no_progress = true;
+                i += 1;
             }
             "--seed" => {
                 options.seed = Some(value()?.parse().map_err(|_| "--seed needs a number")?);
@@ -127,8 +157,11 @@ fn main() {
             let prove_options = ProveOptions {
                 threads: options.threads,
                 engine: options.engine.clone(),
+                schedule: options.schedule,
                 seed: options.seed,
-                verbose: true,
+                log: options.log.clone(),
+                verbose: options.verbose,
+                progress_bar: !options.no_progress,
                 params: Params { tdivexp: options.tdivexp, ..Default::default() },
                 cache_dir: options.cache_dir.clone(),
                 progress: options.progress.clone(),
@@ -165,9 +198,13 @@ fn main() {
             let start = Instant::now();
             let prove_options = ProveOptions {
                 threads: options.threads,
+                engine: options.engine.clone(),
                 params: Params { tdivexp: options.tdivexp, ..Default::default() },
                 cache_dir: options.cache_dir.clone(),
                 progress: Some(file.to_path_buf()),
+                log: options.log.clone(),
+                verbose: options.verbose,
+                progress_bar: !options.no_progress,
                 ..Default::default()
             };
             let progress = match descend(&n, &prove_options) {
