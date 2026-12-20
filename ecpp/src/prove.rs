@@ -189,7 +189,7 @@ impl Default for ProveOptions {
 }
 
 impl ProveOptions {
-    fn threads(&self) -> usize {
+    pub(crate) fn threads(&self) -> usize {
         self.threads.unwrap_or_else(crate::par::default_threads).max(1)
     }
 }
@@ -294,6 +294,7 @@ pub fn prove(n: &UBig, options: &ProveOptions) -> Result<Certificate, ProveError
     early(&reporter, check(n, options))?;
     reporter.checked(checked.elapsed());
     let engine = early(&reporter, engine(&options.engine, bits).map_err(ProveError::Engine))?;
+    reporter.engine(engine.as_ref());
     let (journal, mut resumed) = early(&reporter, open_journal(n, options))?;
     let seed = early(&reporter, seed_of(journal.as_ref(), resumed.as_ref(), options))?;
     let attempt = first_attempt(resumed.as_ref());
@@ -345,6 +346,8 @@ pub fn descend(n: &UBig, options: &ProveOptions) -> Result<Progress, ProveError>
     let threads = options.threads();
     // the descent has powers too: they go where the proof's engine puts them
     let engine = early(&reporter, engine(&options.engine, bits).map_err(ProveError::Engine))?;
+    reporter.alone();
+    reporter.engine(engine.as_ref());
     let (journal, resumed) = early(&reporter, open_journal(n, options))?;
     let journal = journal.expect("a progress file");
     let engine = engine.as_ref();
@@ -376,6 +379,7 @@ pub fn descend(n: &UBig, options: &ProveOptions) -> Result<Progress, ProveError>
     // popped, and the level above tries its next one; the first level popped,
     // the pool is exhausted
     if let Some(found) = through.as_mut() {
+        resumed_levels(&reporter, &found.descent, &pool);
         while !found.complete {
             match found.descent.continue_from_last() {
                 Ok(()) => found.complete = true,
@@ -476,6 +480,17 @@ fn descend_with<'a, 'f>(
     Ok(Some(Through { descent, complete, done }))
 }
 
+/// A proof gone on with has levels settled already: the estimate of the time
+/// left ([`crate::eta`]) starts from the last of them.
+fn resumed_levels(reporter: &Reporter, descent: &Descent<'_, '_>, pool: &Pool) {
+    // the last level is being settled: it has no candidate yet
+    let levels = descent.levels.iter().enumerate().filter_map(|(level, entry)| {
+        let candidate = entry.candidate.as_ref()?;
+        Some((level, entry.n.bit_len(), candidate.q.bit_len(), pool.data().discs[candidate.disc].d))
+    });
+    reporter.resumed(levels.collect::<Vec<_>>());
+}
+
 /// The proof through `pool`.
 fn proof(run: Run<'_>, pool: &Pool, tdivexp: u32, resumed: Option<Progress>, reporter: &Reporter) -> Result<Certificate, ProveError> {
     let (bits, threads) = (run.n.bit_len(), run.threads);
@@ -521,6 +536,7 @@ fn proof_within(
         Ok(None) => return Err(ProveError::GaveUp),
         Err(error) => return Err(error),
     };
+    resumed_levels(reporter, &descent, pool);
     reporter.phase(Phase::Descent);
     loop {
         // Phase 1: the chain from the last level on.  A level without a

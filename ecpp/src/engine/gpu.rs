@@ -72,6 +72,8 @@ static DEVICES: OnceLock<Mutex<HashMap<usize, Arc<Device>>>> = OnceLock::new();
 /// The engine of one GPU.
 #[derive(Debug)]
 pub struct GpuEngine {
+    /// The GPU's number, as the command line names it.
+    ordinal: usize,
     device: Arc<Device>,
     stream: Arc<CudaStream>,
     /// The tests have every batch of powers on the GPU, whatever the model
@@ -121,7 +123,7 @@ impl GpuEngine {
             }
         };
         let stream = device.default_stream();
-        Ok(Self { device, stream, force_powers: false })
+        Ok(Self { ordinal, device, stream, force_powers: false })
     }
 
     /// The name of the GPU.
@@ -571,6 +573,15 @@ impl Engine for GpuEngine {
 
     fn batches(&self) -> bool {
         true
+    }
+
+    fn describe(&self) -> String {
+        format!("gpu{}", self.ordinal)
+    }
+
+    fn device(&self) -> Option<String> {
+        // the name has spaces: the values of the log have none
+        self.device.name().ok().map(|name| name.split_whitespace().collect::<Vec<_>>().join("_"))
     }
 }
 

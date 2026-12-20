@@ -5,7 +5,8 @@
 //! The arithmetic of a step is the verifier's ([`crate::point`]); an engine
 //! only decides where it runs: the CPU, or with the `gpu` feature the ladders
 //! of dashu-monty-cuda ([`GpuEngine`]), which take the checks of many steps
-//! together.  The same for the two powers of the descent, the Miller–Rabin
+//! together; it also says what it is, for the log, and where it runs, for the
+//! estimate of the time a proof has left ([`crate::eta`]).  The same for the two powers of the descent, the Miller–Rabin
 //! round to base 2 of the cofactors of a level and the square roots modulo
 //! its number: on the CPU thread by thread, or in one batch on the power
 //! kernel of the GPU.  Both give what the CPU gives, so the certificate never
@@ -84,6 +85,17 @@ pub trait Engine: Send + Sync {
         jobs.iter().zip(rngs.iter_mut()).map(|(job, rng)| self.check_order(job, rng)).collect()
     }
 
+    /// What the engine is, for the log: `cpu`, or the GPU with its number.
+    fn describe(&self) -> String {
+        "engine".to_string()
+    }
+
+    /// The name of the GPU, the spaces in it underscores, as the log keeps
+    /// it; `None` without one.
+    fn device(&self) -> Option<String> {
+        None
+    }
+
     /// Whether [`check_orders`](Self::check_orders) is worth being given
     /// every check there is at once: the prover then prepares all the curves
     /// of its steps before asking for any outcome.  The jobs are independent,
@@ -123,11 +135,19 @@ pub trait Engine: Send + Sync {
     }
 }
 
-/// From this many bits on, [`EngineChoice::Auto`] takes the GPU: below, one
-/// order check costs more on the GPU than on a CPU core, and opening the
-/// GPU more than all the checks of a small proof (PLAN.md, the record of
-/// the GPU engine).
-pub const AUTO_GPU_BITS: usize = 8192;
+/// From this many bits on, [`EngineChoice::Auto`] takes the GPU.  Below, the
+/// descent is the remainder trees' ([`crate::nt::trees`]), which stay on the
+/// threads whatever the engine, and opening the GPU costs more than its
+/// powers save: on 24 threads, with two primes of each size, the GPU engine
+/// took 15 to 18 per cent longer at 1000 bits, 3 to 18 at 2000, and from
+/// 3000 on it is ahead (5 to 27 per cent at 3000, 15 to 18 at 4096, and
+/// 1.8 times at 5000, with the alternating schedule).
+///
+/// It was 8192 when the GPU took the order checks only: then a proof below
+/// had nothing to gain from the card.  Since the GPU takes the descent's
+/// powers too, a proof on `auto` of 6646 bits ran on the CPU for 168 s
+/// where the GPU takes 44.
+pub const AUTO_GPU_BITS: usize = 3000;
 
 /// How many proofs on `auto` may be on one GPU: a proof leaves most of a
 /// card idle, and the cores limit before the cards do (PLAN-SCHDULE.md, 5).

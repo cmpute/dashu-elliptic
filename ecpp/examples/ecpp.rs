@@ -19,9 +19,9 @@
 //!
 //! `--engine` picks what multiplies the points of the steps: `cpu`;
 //! `gpu` or `gpuN`, the GPU number N, with a build that has the `gpu`
-//! feature; `auto` (the default), the first GPU for a number of 8192 bits
+//! feature; `auto` (the default), the first GPU for a number of 3000 bits
 //! or more when the build has the feature and there is a GPU, and the CPU
-//! otherwise.  `--schedule` says when the steps are realised: in a second
+//! otherwise (the log says which was taken).  `--schedule` says when the steps are realised: in a second
 //! phase after the descent (`two-phase`), or each one as soon as the descent
 //! settles its level, on the threads the descent leaves (`alternating`);
 //! `auto` (the default) alternates from 2048 bits on, on two threads at
@@ -349,6 +349,8 @@ fn log_view(path: &str) {
     let mut checks_ms = 0.0f64;
     let mut steps = 0usize;
     let mut bpsw_ms = String::new();
+    let mut taken = String::new();
+    let (mut lost_ms, mut estimates) = (0.0f64, Vec::<(f64, f64)>::new());
     let mut pool = [const { String::new() }; 3]; // pool_ms, classes_ms, table_ms
     // the records under the `# summary` comment
     let mut summary: Vec<(String, String)> = Vec::new();
@@ -389,7 +391,13 @@ fn log_view(path: &str) {
         }
         let kind = fields.iter().find(|(key, _)| key != "t").map(|(key, _)| key.as_str());
         match kind {
-            Some("level") => levels.push(fields.into_iter().filter(|(key, _)| key != "t").collect()),
+            Some("level") => {
+                // the estimate of the time left, and when it was made
+                if let (Some(t), Some(eta)) = (field(&fields, "t"), field(&fields, "eta_ms").and_then(|eta| eta.parse().ok())) {
+                    estimates.push((t.trim_end_matches("ms").parse().unwrap_or(0.0), eta));
+                }
+                levels.push(fields.into_iter().filter(|(key, _)| key != "t").collect());
+            }
             Some("job") => {
                 jobs += 1;
                 match field(&fields, "outcome") {
@@ -407,7 +415,11 @@ fn log_view(path: &str) {
                 check_lines += 1;
             }
             Some("step") => steps += 1,
-            Some("drop") => drops += 1,
+            Some("drop") => {
+                drops += 1;
+                lost_ms += field(&fields, "lost_ms").and_then(|ms| ms.parse().ok()).unwrap_or(0.0);
+            }
+            Some("engine_taken") => taken = field(&fields, "engine_taken").unwrap_or_default().to_string(),
             Some("kept") => kept += 1,
             Some("enlarge") => enlarges += 1,
             Some("pool_ms") => {
@@ -428,14 +440,16 @@ fn log_view(path: &str) {
     let level_count = levels.len().to_string();
     let commit_note = if commit.is_empty() { String::new() } else { format!("commit {commit}, ") };
     println!("dashu-ecpp {version}, {commit_note}unix time {unix_time}");
+    let taken = if taken.is_empty() { String::new() } else { format!(" (taken: {taken})") };
     println!(
-        "{} bits, {} threads, engine {}, schedule {}, seed {}, tdiv {}, pmax {}, max tries {}",
-        of("bits"), of("threads"), of("engine"), of("schedule"), of("seed"), of("tdivexp"), of("pmax"), of("max_tries")
+        "{} bits, {} threads, engine {}{}, schedule {}, seed {}, tdiv {}, pmax {}, max tries {}",
+        of("bits"), of("threads"), of("engine"), taken, of("schedule"), of("seed"), of("tdivexp"), of("pmax"), of("max_tries")
     );
     println!();
+    let lost = if lost_ms > 0.0 { format!(" ({lost_ms:.0}ms lost)") } else { String::new() };
     println!(
-        "descent {}ms: {} levels, {} dropped, {} enlarged, {} kept from a file",
-        sum("descent_ms"), field(&summary, "levels").unwrap_or(&level_count), drops, enlarges, kept
+        "descent {}ms: {} levels, {} dropped{}, {} enlarged, {} kept from a file",
+        sum("descent_ms"), field(&summary, "levels").unwrap_or(&level_count), drops, lost, enlarges, kept
     );
     println!(
         "realise {}ms: {} jobs ({} ready, {} failed, {} stale), {} order checks in {:.1}ms, lucas and prepare {:.1}ms",
@@ -447,12 +461,25 @@ fn log_view(path: &str) {
         sum("outside_ms"), bpsw_ms, pool[0], pool[1], pool[2]
     );
     println!("total {}ms: {}", sum("total_ms"), sum("outcome"));
+    // what the estimate said of the time left, against what there was left
+    if let Ok(total) = sum("total_ms").parse::<f64>() {
+        let points: Vec<String> = [10, 25, 50, 75, 90]
+            .into_iter()
+            .filter_map(|part| {
+                let (t, eta) = estimates.iter().find(|(t, _)| *t >= total * f64::from(part) / 100.0)?;
+                Some(format!("{part}%: {:+.0}%", 100.0 * (eta - (total - t)) / (total - t)))
+            })
+            .collect();
+        if !points.is_empty() {
+            println!("eta against the time left, at {} of the proof: {}", points.len().checked_sub(1).map_or("", |_| "10, 25, 50, 75, 90 per cent"), points.join(", "));
+        }
+    }
 
     if levels.is_empty() {
         return;
     }
     println!();
-    let columns = ["level", "bits", "d", "h", "q_bits", "level_ms", "batches", "roots", "cornacchia", "trees_ms", "rounds"];
+    let columns = ["level", "bits", "d", "h", "q_bits", "level_ms", "batches", "roots", "cornacchia", "trees_ms", "rounds", "cost", "eta_ms"];
     let header: Vec<String> = columns.iter().map(|column| column.to_string()).collect();
     let rows: Vec<Vec<String>> = levels
         .iter()

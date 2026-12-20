@@ -88,12 +88,21 @@ While it runs, a proof draws one line on the terminal (when the standard
 error is a terminal), and replaces it with a summary at the end:
 
 ```text
-ecpp 5000b ↓[████████████░░░░]  61% L74·3120b 12.3s ↑[███████████████░░░]  78% 58/74
+ecpp 5000b ↓[████████████░░░░]  61% L74·3120b 12.3s eta 8.6s ↑[███████████████░░░]  78% 58/74
 ecpp 5000b done: 161 steps in 20.2s (descent 19.1s, realisation 0.3s, verify 0.8s)
 ```
 
 The first bar is the descent, by the bits it took off; the second the
-realisation, by the levels through of those the descent settled.
+realisation, by the levels through of those the descent settled.  The time
+left is estimated ([`eta`](src/eta.rs)): the levels to come by the size of
+the proof and the size of each (the descent is front-loaded: at 5000 bits
+half its time is over when a fifth of the bits are off), at the rate of the
+levels settled so far, with the share of the time that went into scans that
+found nothing; then the last jobs of the realisation, the order checks and
+the verification.  The tables are one machine's (an L20 and the cores about
+it); the rate is the proof's own after a few levels, whatever the machine.
+The log has the estimate of each level (`eta_ms`), and `ecpp log FILE` says
+how it stood against the time there was left.
 
 From Rust:
 
@@ -121,8 +130,8 @@ reports of itself (`progress_bar`, `log`, `verbose`):
   and does the modular powers of the descent: `Cpu`; `Gpu { ordinal }`, one
   GPU, with the `gpu` feature; or `Auto` (the default), which takes the
   first GPU for a number of [`AUTO_GPU_BITS`](engine::AUTO_GPU_BITS) bits
-  or more when the feature is built in and there is a GPU, and the CPU
-  otherwise.  The GPU engine gives the certificate of the CPU engine: the
+  (3000) or more when the feature is built in and there is a GPU, and the
+  CPU otherwise; the log says which it took (`engine_taken`).  The GPU engine gives the certificate of the CPU engine: the
   curves and the checks are the same, only where they run differs.  With
   `Auto`, several proofs of the user (one to a process) share the GPUs: each
   takes the first card of which fewer than two are held, by a lock file in
@@ -197,7 +206,9 @@ record a line, the time since the proof began and `key=value` fields (the
 first names the record), for every level of the descent (its discriminant
 with its class number, what its scan did: batches, square roots, Cornacchia,
 the remainder trees, the Miller–Rabin rounds), every job of the realisation
-(the Lucas test, the preparation, the order checks) and the totals; comments
+(the Lucas test, the preparation, the order checks) and the totals; a level
+also says what its candidate was priced at (`cost`, scalar multiplications)
+and the time the proof had left as then estimated (`eta_ms`); comments
 start with `#`, and the header says the version and the commit of the
 build.  Without `--log`,
 `prove --out FILE` logs to `FILE` with the extension `log`, and a `prove`
@@ -314,8 +325,13 @@ shorter (216 s down to 34 to 38 s), the whole proof 128 to 162 s against
 checks alone (the first GPU step, at 5000 bits on 24 threads) took 1 s off
 the realisation, of which the largest level's are 0.44 to 0.93 s on the
 CPU threads and 0.60 s on the GPU; at 1000 bits opening the GPU costs more
-than all the checks, so `auto` stays on the CPU below `AUTO_GPU_BITS`
-(8192 bits, from where one ladder is shorter than on a core).  Thread for
+than all the checks, so `auto` stays on the CPU below `AUTO_GPU_BITS`.
+Measured on 24 threads with an L20, the GPU engine is 15 to 18 per cent
+slower than the CPU engine at 1000 bits and 3 to 18 per cent at 2000, and
+ahead from 3000 bits on: by 5 to 27 per cent at 3000, 15 to 18 per cent at
+4096, 1.8 times at 5000, 2.3 times at 6646 and 2.8 times at 8192, where the
+remainder trees of the descent are most of the time and the GPU takes the
+order checks in 2.6 s that the threads take 3 minutes over.  Thread for
 thread this is on a par with CM at 1000 and 2000 bits, and 1.8 to 2.1
 times slower at 5000 bits on the CPU threads.
 

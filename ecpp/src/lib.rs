@@ -54,6 +54,7 @@ pub mod cert;
 mod classpoly;
 mod disc;
 pub mod downrun;
+mod eta;
 pub mod engine;
 pub mod error;
 pub mod nt;

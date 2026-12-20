@@ -13,6 +13,10 @@ use crate::rng::Rng;
 pub struct CpuEngine;
 
 impl Engine for CpuEngine {
+    fn describe(&self) -> String {
+        "cpu".to_string()
+    }
+
     fn check_order(&self, job: &PointJob<'_>, _rng: &mut Rng) -> Result<PointOutcome, EngineError> {
         let n = job.modulus;
         let ring = MontgomeryRepr::new(n.clone());
