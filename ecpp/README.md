@@ -32,6 +32,10 @@ Done:
   (`progress`), and `descend` for the first phase alone;
 - enlarging the discriminant pool in place when a level runs out of
   candidates, instead of restarting the descent from scratch;
+- the scan of a step tests its cofactors with a Miller–Rabin round to base
+  2 only, and the strong Lucas half of BPSW runs at the start of the
+  realisation, once for the cofactor of each level (`src/nt/bpsw.rs`, on
+  dashu-int's Lucas sequence);
 - the GPU engine (the `gpu` feature): the order checks of all the base
   curves of a step in one batch, on the Weierstrass ladders of
   [dashu-monty-cuda](../monty-cuda);
@@ -136,21 +140,29 @@ shortest to the longest.
 
 | bits | 1 thread | 24 threads |
 |---|---|---|
-| 1024 | 0.82 - 1.1 s | 0.41 - 0.55 s |
-| 2048 | 8.4 - 10.7 s | 1.7 - 2.0 s |
-| 3000 | 62.6 s | 7.6 - 9.5 s |
-| 4096 | 242.9 s | 20.5 - 28.6 s |
+| 1024 | 0.70 - 0.90 s | 0.35 - 0.45 s |
+| 2048 | 7.5 - 9.5 s | 1.6 - 2.0 s |
+| 3000 | 59.5 s | 6.4 - 7.2 s |
+| 4096 | 286 s | 14.9 - 21.5 s |
 
 When a level runs out of candidates in the default pool, the descent
 backtracks once and then enlarges that level's scan in place rather than
-restarting from scratch: all three 4096-bit primes finish in 20.5 to 28.6 s
-(compared with 18.0 to 43.4 s when restarting).  The descent is the longer
-phase from 3000 bits on: at 4096 bits about 14 to 19 s of the total, half of
-it the probable prime tests of the cofactors.
+restarting from scratch: all three 4096-bit primes finish in 14.9 to 21.5 s
+(20.5 to 28.6 s before the Lucas test moved out of the scan, 18.0 to 43.4 s
+when restarting).  The descent is the longer phase from 3000 bits on: at
+4096 bits, of one proof's 19.6 s on 24 threads, the descent is 10.6 s and
+the realisation 5.7 s.  The scan tests the cofactors with a Miller–Rabin
+round to base 2 only; the strong Lucas half of BPSW runs at the start of
+the realisation, once for the cofactor of each level.  With 24 threads that
+took 7 to 10 % off a 5000-bit proof; on one thread it changes nothing.  The
+one-thread time at 4096 bits was 243 s at v0.6 (descent 170 s, realisation
+60 s); the realisation is 95 s now, and which commit made it dearer was not
+traced.
 
 One 8192-bit prime on 24 threads: 426 s, 229 steps, verified in 5.6 s
 (descent 347 s, realisation 69 s, largest class number 392; 617 s before
-in-place pool enlargement and the patience cap on unparking).  The tuning
+in-place pool enlargement and the patience cap on unparking), measured
+before the Lucas test moved out of the scan.  The tuning
 table above 8000 bits is FLINT's estimate, and the size of the pool there is
 the first thing to revisit.
 
@@ -162,28 +174,32 @@ longest of the three, the verification included (6 ms, 37 ms, 0.7 to 0.9 s):
 
 | bits | CPU, 24 threads | GPU + 24 threads | CPU, 1 thread | CM 0.4.3, 1 thread |
 |---|---|---|---|---|
-| 1000 | 0.34 - 0.54 s | 0.49 - 0.60 s | 0.62 - 1.05 s | 0.55 - 0.89 s |
-| 2000 | 1.56 - 1.85 s | 1.56 - 1.95 s | 7.5 - 9.3 s | 6.5 - 8.6 s |
-| 5000 | 31.0 - 37.0 s | 30.4 - 36.1 s | 334 - 455 s | 185 - 236 s |
+| 1000 | 0.37 - 0.53 s | 0.49 - 0.59 s | 0.62 - 1.04 s | 0.55 - 0.89 s |
+| 2000 | 1.46 - 1.79 s | 1.47 - 1.81 s | 7.5 - 9.2 s | 6.5 - 8.6 s |
+| 5000 | 27.9 - 32.7 s | 27.4 - 32.2 s | 333 - 450 s | 185 - 236 s |
 
-The GPU engine gives the certificates of the CPU backend and is as fast as
-it is, not faster: the order checks are a small part of a proof on 24
-threads.  At 5000 bits the descent takes 19 to 25 s and the realisation
-6.4 to 8.0 s, of which the largest level's order checks are 0.44 to 0.88 s
-on the CPU threads and 0.60 s on the GPU; at 1000 bits opening the GPU
-costs more than all the checks, so `auto` stays on the CPU below
-`AUTO_GPU_BITS` (8192 bits, from where one ladder is shorter than on a
-core).  On one thread the GPU takes 7 to 9 % off at 2000 and 5000 bits,
-so `--engine gpu` is worth asking for there.  Thread for thread this is on
-a par with CM at 1000 and 2000 bits, and 1.8 to 2.1 times slower at 5000
-bits.
+(With the whole of BPSW in the scan, before the Lucas test moved, the CPU
+backend took 0.34 - 0.54 s, 1.56 - 1.85 s and 31 - 37 s.)  The GPU engine
+gives the certificates of the CPU backend and is as fast as it is, not
+faster: the order checks are a small part of a proof on 24 threads.  At
+5000 bits the descent takes 16 to 21 s and the realisation 8.0 to 8.3 s on
+the CPU threads, 6.5 to 7.7 s with the GPU engine, of which the largest
+level's order checks are 0.44 to 0.93 s on the CPU threads and 0.60 s on
+the GPU; at 1000 bits opening the GPU costs more than all the checks, so
+`auto` stays on the CPU below `AUTO_GPU_BITS` (8192 bits, from where one
+ladder is shorter than on a core).  On one thread the GPU took 7 to 9 %
+off at 2000 and 5000 bits when it was measured, before the Lucas test moved
+(7.1 against 7.8 s, 309 against 334 s; the move changes nothing on one
+thread), so `--engine gpu` is worth asking for there.  Thread for thread
+this is on a par with CM at 1000 and 2000 bits, and 1.8 to 2.1 times slower
+at 5000 bits.
 
 For comparison, the single-core times FLINT's documentation gives for the
 two small numbers: 10^100 + 267 in 17 ms (here 18 ms, 8 steps), 2^521 - 1 in
 84 ms (here 102 ms, 18 steps).  FLINT was not run here: the module is not in
 a release yet.
 
-Verification: the 4096-bit certificates above in 0.4 to 0.5 s on 24 threads
+Verification: the 4096-bit certificates above in 0.3 to 0.4 s on 24 threads
 (10 s on one); the 12190-bit, 363-step certificate written by Primo 4.3.3
 (`tests/data/primo-4.3.3-12190bit-format4.out`) in 25 s on 24 threads.
 
@@ -240,8 +256,9 @@ src/
   engine/      the Engine trait, the CPU engine and (feature gpu) the GPU engine
   prove.rs     prove, is_prime and descend
   nt/          the modular inverse (measured faster than the library
-               paths), Lucas sequences, and the parallel tree drivers of
-               the batch factoring (dashu-ntheory has the trees themselves)
+               paths), the two halves of BPSW apart, Lucas sequences, and
+               the parallel tree drivers of the batch factoring
+               (dashu-ntheory has the trees themselves)
 examples/
   ecpp.rs      the command line
   timing.rs    the timings above

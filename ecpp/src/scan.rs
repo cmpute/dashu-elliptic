@@ -18,8 +18,14 @@
 //! Cornacchia is run for all of them (in parallel), the small prime factors
 //! of the orders are removed with one remainder tree, and the admissible
 //! cofactors are sorted by their estimated cost per bit gained and tested
-//! for probable primality in that order: the first probable prime is the
-//! candidate ([`Scan::next_candidate`]).
+//! in that order, each with a strong Miller–Rabin round to base 2: the
+//! first to pass is the candidate ([`Scan::next_candidate`]).  That is one
+//! half of the Baillie–PSW test, and a cofactor that passes it is a
+//! probable prime as far as this module goes.  The other half, the strong
+//! Lucas test, is run where the chain is realised, on the one cofactor of
+//! each level that it keeps ([`crate::realise`]): by the hundred here, all
+//! but a few fail the cheaper half, and the dearer one is needed once a
+//! level.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -31,6 +37,7 @@ use dashu_int::{IBig, Sign, UBig};
 use num_modular::ModularSymbols as _;
 
 use crate::disc::{self, Disc};
+use crate::nt::bpsw::strong_probable_prime_to_base_2;
 use crate::nt::trees;
 use crate::params::{self as cst, MIN_PRIME, THREAD_BITS};
 use crate::par;
@@ -346,8 +353,8 @@ struct Entry {
     disc: usize,
     /// Whether the v of 4n = t^2 + |D| v^2 is even.
     veven: bool,
-    /// 0: untested; 1: probable prime, not yet used; 2: composite, used or
-    /// without a way to a curve.
+    /// 0: untested; 1: passed the Miller–Rabin round, not yet used; 2:
+    /// failed it, used, or without a way to a curve.
     status: u8,
     /// The estimated realisation cost for this n.
     cost: f64,
@@ -971,8 +978,10 @@ impl<'a> Scan<'a> {
             while self.bpos < self.batch.len() && !found {
                 let chunk = self.threads.min(self.batch.len() - self.bpos);
                 let qs: Vec<&UBig> = self.batch[self.bpos..self.bpos + chunk].iter().map(|e| &e.q).collect();
-                // the cofactors have no small prime factors: straight to BPSW
-                let probable = par::map(chunk, self.threads, |b| dashu_ntheory::is_probable_prime(qs[b]));
+                // the cofactors have no small prime factors: straight to the
+                // Miller–Rabin round, the cheaper half of BPSW (the strong
+                // Lucas test waits for the realisation of the chain)
+                let probable = par::map(chunk, self.threads, |b| strong_probable_prime_to_base_2(qs[b]));
                 for (b, is_probable) in probable.into_iter().enumerate() {
                     let entry = &mut self.batch[self.bpos + b];
                     entry.status = 2;

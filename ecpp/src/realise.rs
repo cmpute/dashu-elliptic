@@ -20,6 +20,12 @@
 //! The steps depend on their level only, so they are realised in parallel,
 //! the largest numbers first; and the order checks of all of them can go to
 //! the engine together (a GPU takes them in one batch).
+//!
+//! The realisation begins with what the scan of each level left out: the
+//! strong Lucas test of its cofactor, the second half of the Baillie–PSW
+//! test.  A level tests cofactors by the hundred and all but a few fail the
+//! first half there; the second is run here, once for the one cofactor of
+//! each level that the chain keeps, all the levels at once.
 
 use std::cmp::Reverse;
 
@@ -34,6 +40,7 @@ use crate::disc::Disc;
 use crate::downrun::Descent;
 use crate::engine::{Engine, PointJob, PointOutcome, Twist};
 use crate::error::EngineError;
+use crate::nt::bpsw::strong_lucas_probable_prime;
 use crate::progress::Journal;
 use crate::rng::Rng;
 use crate::scan::Candidate;
@@ -188,6 +195,12 @@ fn level_rng(seed: u64, level: usize) -> Rng {
 /// the levels whose step is done already (`done`: a proof gone on with a
 /// journal, [`crate::Progress`]).
 ///
+/// First the strong Lucas test of every cofactor (the scan tested the
+/// cofactors with a Miller–Rabin round to base 2 only).  A cofactor that
+/// fails it is composite, and so is the number of the level below, whose
+/// number it is: that level's result is the composite its order checks
+/// would have found, and its curves are not prepared.
+///
 /// What a level needs before its order checks (the root of its class
 /// polynomial, its curves and abscissas) is done for all the levels in
 /// parallel, the largest first.  Then the checks go to the engine: for an
@@ -207,10 +220,27 @@ pub(crate) fn realise_chain(
 ) -> Vec<Option<Result<Realised, RealiseError>>> {
     use std::time::{Duration, Instant};
     let count = descent.levels.len();
-    // the largest numbers first: they take the longest
-    let mut order: Vec<usize> = (0..count).filter(|&level| !done[level]).collect();
-    order.sort_unstable_by_key(|&level| Reverse(descent.levels[level].n.bit_len()));
     let candidate_of = |level: usize| descent.levels[level].candidate.as_ref().expect("a settled level");
+    let mut results: Vec<Option<Result<Realised, RealiseError>>> = vec![None; count];
+
+    // 0. the strong Lucas test of every cofactor, the half of BPSW that the
+    //    scan leaves out.  A cofactor that fails it is composite, and so is
+    //    the number of the level it is: that level says composite, as its
+    //    order checks would, and is not realised.  The cofactor of the last
+    //    level is below 2^64 and prime; were it to fail, the candidate is
+    //    given up on.
+    let lucas = crate::par::map(count, threads, |level| strong_lucas_probable_prime(&candidate_of(level).q));
+    for level in 0..count {
+        if level > 0 && !lucas[level - 1] {
+            results[level] = Some(Err(RealiseError::Composite(None)));
+        } else if level + 1 == count && !lucas[level] {
+            results[level] = Some(Err(RealiseError::Failed));
+        }
+    }
+
+    // the largest numbers first: they take the longest
+    let mut order: Vec<usize> = (0..count).filter(|&level| !done[level] && results[level].is_none()).collect();
+    order.sort_unstable_by_key(|&level| Reverse(descent.levels[level].n.bit_len()));
 
     // 1. what every level needs before the engine is asked, on the threads
     let prepared: Vec<(Result<Vec<Curves>, RealiseError>, Duration)> = crate::par::map(order.len(), threads, |position| {
@@ -314,7 +344,6 @@ pub(crate) fn realise_chain(
     }
 
     // 3. the results by level; the steps realised go to the journal
-    let mut results = vec![None; count];
     for (position, &level) in order.iter().enumerate() {
         let discriminant = descent.pool.data().discs[candidate_of(level).disc].d;
         results[level] = Some(match settled[position].take().expect("every level is settled") {
@@ -449,6 +478,41 @@ pub(crate) mod tests {
         fn batches(&self) -> bool {
             true
         }
+    }
+
+    #[test]
+    fn a_cofactor_that_fails_the_strong_lucas_test() {
+        // the scan takes a cofactor for a probable prime on a Miller–Rabin
+        // round to base 2: put a strong pseudoprime to base 2 in a chain, as
+        // the cofactor of the second level (2^67 - 1 = 193707721 x
+        // 761838257287, which passes the round).  The number of the level
+        // below is composite then: the level says so, whatever its order
+        // checks would have said, and whatever the threads; the first level
+        // is realised all the same.
+        let n = UBig::from(10u8).pow(100) + UBig::from(267u32);
+        let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &crate::ProveOptions::default().params, None);
+        let mut descent = Descent::new(&n, &pool, tdivexp, 1, crate::params::MAX_TRIES);
+        descent.continue_from_last().unwrap();
+        let count = descent.levels.len();
+        assert!(count >= 3, "levels: {count}");
+        let pseudoprime = (UBig::from(1u8) << 67) - UBig::from(1u8);
+        assert!(crate::nt::bpsw::strong_probable_prime_to_base_2(&pseudoprime));
+        assert!(!strong_lucas_probable_prime(&pseudoprime));
+        descent.levels[1].candidate.as_mut().unwrap().q = pseudoprime.clone();
+        descent.levels[2].n = pseudoprime;
+        let class = ClassData::new();
+        for threads in [1usize, 3, 64] {
+            let results = realise_chain(&descent, &class, &crate::engine::CpuEngine, 5, threads, &vec![false; count], None);
+            assert!(results[0].as_ref().unwrap().is_ok(), "{threads} threads");
+            assert_eq!(results[2], Some(Err(RealiseError::Composite(None))), "{threads} threads");
+        }
+        // the levels the journal has are tested too: the composite is said
+        // with the level above done, and only with it
+        let mut done = vec![true; count];
+        done[2] = false;
+        let results = realise_chain(&descent, &class, &crate::engine::CpuEngine, 5, 2, &done, None);
+        assert_eq!(results[2], Some(Err(RealiseError::Composite(None))));
+        assert_eq!(results[1], None);
     }
 
     #[test]

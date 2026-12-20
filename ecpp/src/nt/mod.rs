@@ -1,8 +1,11 @@
-//! The one number-theory tool kept here: the modular inverse, measured
-//! faster than its alternatives (see [`inverse_mod`]).  The sieve, the
+//! The few number-theory tools kept here: the modular inverse, measured
+//! faster than its alternatives (see [`inverse_mod`]); the two halves of the
+//! Baillie–PSW test apart ([`bpsw`]), which dashu-ntheory runs only
+//! together; and the Lucas sequence of the N+1 steps.  The sieve, the
 //! product and remainder trees, the primality test and next_prime are
 //! dashu-ntheory's; the symbols are dashu-int's `ModularSymbols`.
 
+pub mod bpsw;
 pub mod lucas;
 pub mod trees;
 
