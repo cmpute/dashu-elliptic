@@ -363,6 +363,7 @@ pub(crate) fn realise_chain(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::engine::CpuEngine;
     use crate::testutil::small_step;
 
     /// The two twists of the test step: the abscissa with l a square and the
@@ -491,7 +492,7 @@ pub(crate) mod tests {
         // is realised all the same.
         let n = UBig::from(10u8).pow(100) + UBig::from(267u32);
         let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &crate::ProveOptions::default().params, None);
-        let mut descent = Descent::new(&n, &pool, tdivexp, 1, crate::params::MAX_TRIES);
+        let mut descent = Descent::new(&n, &pool, tdivexp, 1, crate::params::MAX_TRIES, &CpuEngine);
         descent.continue_from_last().unwrap();
         let count = descent.levels.len();
         assert!(count >= 3, "levels: {count}");
@@ -522,7 +523,7 @@ pub(crate) mod tests {
         // checks one by one or all at once, whatever the threads
         let n = UBig::from(10u8).pow(100) + UBig::from(267u32);
         let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &crate::ProveOptions::default().params, None);
-        let mut descent = Descent::new(&n, &pool, tdivexp, 1, crate::params::MAX_TRIES);
+        let mut descent = Descent::new(&n, &pool, tdivexp, 1, crate::params::MAX_TRIES, &CpuEngine);
         descent.continue_from_last().unwrap();
         let count = descent.levels.len();
         let class = ClassData::new();

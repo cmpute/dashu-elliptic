@@ -6,6 +6,11 @@
 //! of the realisation, which is phase 2.  This is CM's two-phase scheme; FLINT
 //! instead starts the realisation of a candidate while searching below it.
 //!
+//! A descent runs on one thread, its scans cutting their work up over the
+//! threads; the powers of the scans (the square roots, the Miller–Rabin
+//! rounds) are the engine's, the proof's ([`crate::engine::Engine`]): the CPU
+//! threads, or the GPU.
+//!
 //! Every level keeps its scan, so that when the realisation of a step fails
 //! the descent can be resumed from that level with the next candidate.  A
 //! level whose scan has no candidate left goes back first; when that does
@@ -23,6 +28,7 @@ use std::sync::Arc;
 use dashu_base::BitTest as _;
 use dashu_int::UBig;
 
+use crate::engine::Engine;
 use crate::progress::{Choice, Journal, ProgressLevel};
 use crate::scan::{Candidate, Pool, Primorial, Scan};
 
@@ -66,9 +72,9 @@ pub struct Level<'a> {
 }
 
 impl<'a> Level<'a> {
-    fn new(n: UBig, pool: &'a Pool, tdivexp: u32, threads: usize) -> Self {
+    fn new(n: UBig, pool: &'a Pool, tdivexp: u32, threads: usize, engine: &'a dyn Engine) -> Self {
         Self {
-            scan: Scan::new(&n, pool, tdivexp, threads),
+            scan: Scan::new(&n, pool, tdivexp, threads, engine),
             n,
             candidate: None,
             tries: 0,
@@ -99,6 +105,8 @@ pub struct Descent<'a, 'j> {
     tdivexp: u32,
     threads: usize,
     max_tries: usize,
+    /// Where the powers of the scans go.
+    engine: &'a dyn Engine,
     /// The primorials, shared by all the levels.
     pub primorials: Primorials,
     /// The levels, from n downwards; the last one is being settled.
@@ -119,15 +127,17 @@ pub struct Descent<'a, 'j> {
 }
 
 impl<'a> Descent<'a, 'static> {
-    /// A descent for `n` (a probable prime above 2^64) through `pool`.
-    pub fn new(n: &UBig, pool: &'a Pool, tdivexp: u32, threads: usize, max_tries: usize) -> Self {
+    /// A descent for `n` (a probable prime above 2^64) through `pool`, the
+    /// scans on `threads` threads with their powers on `engine`.
+    pub fn new(n: &UBig, pool: &'a Pool, tdivexp: u32, threads: usize, max_tries: usize, engine: &'a dyn Engine) -> Self {
         Self {
             pool,
             tdivexp,
             threads,
             max_tries,
+            engine,
             primorials: Primorials::new(if threads > 1 { crate::params::PRIMORIAL_CHUNKS } else { 1 }),
-            levels: vec![Level::new(n.clone(), pool, tdivexp, threads)],
+            levels: vec![Level::new(n.clone(), pool, tdivexp, threads, engine)],
             enlarged_at: Vec::new(),
             deepest: 1,
             given_up: 0,
@@ -160,6 +170,9 @@ impl<'a, 'j> Descent<'a, 'j> {
     /// no level of the stack could.
     pub fn continue_from_last(&mut self) -> Result<(), GaveUp> {
         loop {
+            // (the engine reference is copied out first: the destructure
+            // would tie it to the borrow)
+            let engine: &'a dyn Engine = self.engine;
             let Self {
                 levels,
                 primorials,
@@ -172,6 +185,7 @@ impl<'a, 'j> Descent<'a, 'j> {
                 given_up,
                 verbose,
                 journal,
+                ..
             } = self;
             let index = levels.len() - 1;
             let level = levels.last_mut().expect("an empty descent");
@@ -251,7 +265,7 @@ impl<'a, 'j> Descent<'a, 'j> {
                     continue;
                 };
             }
-            levels.push(Level::new(q, pool, *tdivexp, *threads));
+            levels.push(Level::new(q, pool, *tdivexp, *threads, engine));
             // deeper than the descent ever was: what was given up on is forgotten
             if levels.len() > *deepest {
                 *deepest = levels.len();
@@ -317,7 +331,7 @@ impl<'a, 'j> Descent<'a, 'j> {
             if saved.n != expected {
                 return Err(format!("level {} is of another number than the level above leads to", restored.len()));
             }
-            let mut level = Level::new(saved.n.clone(), self.pool, self.tdivexp, self.threads);
+            let mut level = Level::new(saved.n.clone(), self.pool, self.tdivexp, self.threads, self.engine);
             for q in &saved.excluded {
                 level.scan.exclude(q);
             }
@@ -342,7 +356,7 @@ impl<'a, 'j> Descent<'a, 'j> {
         let last = self.levels.last().expect("a level");
         let q = last.candidate.as_ref().expect("the level is open: it has a candidate").q.clone();
         if q.bit_len() > 64 {
-            self.levels.push(Level::new(q, self.pool, self.tdivexp, self.threads));
+            self.levels.push(Level::new(q, self.pool, self.tdivexp, self.threads, self.engine));
             if self.levels.len() > self.deepest {
                 self.deepest = self.levels.len();
                 self.given_up = 0;
@@ -364,6 +378,7 @@ impl<'a, 'j> Descent<'a, 'j> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::CpuEngine;
     use crate::params::MAX_TRIES;
     use crate::prove::pool_for;
 
@@ -375,7 +390,7 @@ mod tests {
             let mut found = None;
             for attempt in 0..=4 {
                 let (pool, tdivexp) = pool_for(n.bit_len(), attempt, &crate::prove::Params::default(), None);
-                let mut descent = Descent::new(&n, &pool, tdivexp, 4, MAX_TRIES);
+                let mut descent = Descent::new(&n, &pool, tdivexp, 4, MAX_TRIES, &CpuEngine);
                 if descent.continue_from_last().is_ok() {
                     let levels = descent.levels.len();
                     found = Some((
@@ -416,7 +431,7 @@ mod tests {
         let path = dir.join("progress");
         let journal = Journal::create(&n, &path).unwrap();
         journal.attempt(0, tdivexp, params.pmax, MAX_TRIES);
-        let mut descent = Descent::new(&n, &pool, tdivexp, 2, MAX_TRIES);
+        let mut descent = Descent::new(&n, &pool, tdivexp, 2, MAX_TRIES, &CpuEngine);
         descent.journal(Some(&journal));
         descent.continue_from_last().expect("a chain");
         // at levels that exist, at least once per size of the pool that was
@@ -450,7 +465,7 @@ mod tests {
     fn retrying_a_level() {
         let n = UBig::from(2u8).pow(521) - UBig::ONE;
         let (pool, tdivexp) = pool_for(n.bit_len(), 0, &crate::prove::Params::default(), None);
-        let mut descent = Descent::new(&n, &pool, tdivexp, 2, MAX_TRIES);
+        let mut descent = Descent::new(&n, &pool, tdivexp, 2, MAX_TRIES, &CpuEngine);
         descent.continue_from_last().unwrap();
         let depth = descent.levels.len();
         assert!(depth >= 2);

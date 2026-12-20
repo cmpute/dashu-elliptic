@@ -36,6 +36,13 @@ Done:
   2 only, and the strong Lucas half of BPSW runs at the start of the
   realisation, once for the cofactor of each level (`src/nt/bpsw.rs`, on
   dashu-int's Lucas sequence);
+- the engine carries the modular powers of the descent as well: the
+  Miller–Rabin rounds of the scan and the square roots modulo the level's
+  number.  On the CPU a thread a power; the GPU engine takes a level's
+  round in one batch on the power kernel of
+  [dashu-monty-cuda](../monty-cuda) (`--engine gpu` switches both it and
+  the order checks; small batches stay on the threads, where the cost model
+  says they are cheaper);
 - the GPU engine (the `gpu` feature): the order checks of all the base
   curves of a step in one batch, on the Weierstrass ladders of
   [dashu-monty-cuda](../monty-cuda);
@@ -43,11 +50,9 @@ Done:
 
 Not done:
 
-- the probable prime tests of the descent on the GPU (dashu-monty-cuda has
-  the power kernel; the scan does not use it yet), the overlap of the
-  descent with the realisation, and a scheduling that gives some steps to
-  the GPU and the others to the CPU threads (the timings below say what it
-  would gain: little on this machine).
+- the overlap of the descent with the realisation, and a scheduling that
+  gives some steps to the GPU and the others to the CPU threads (the
+  timings below say what it would gain: little on this machine).
 
 Whether Primo itself accepts the certificates this crate writes has not
 been tried (they carry no `[Signature]`): please try one with
@@ -79,13 +84,13 @@ print!("{}", certificate.to_primo());
 `ProveOptions` has the number of threads (all the cores by default), a seed,
 the engine, three tuning parameters, `verbose`, and:
 
-- the engine ([`EngineChoice`]) is what multiplies the points of the steps:
-  `Cpu`; `Gpu { ordinal }`, one GPU, with the `gpu` feature; or `Auto` (the
-  default), which takes the first GPU for a number of
-  [`AUTO_GPU_BITS`](engine::AUTO_GPU_BITS) bits or more when the feature is
-  built in and there is a GPU, and the CPU otherwise.  The GPU engine gives
-  the certificate of the CPU engine: the curves and the checks are the
-  same, only where they run differs.
+- the engine ([`EngineChoice`]) is what multiplies the points of the steps
+  and does the modular powers of the descent: `Cpu`; `Gpu { ordinal }`, one
+  GPU, with the `gpu` feature; or `Auto` (the default), which takes the
+  first GPU for a number of [`AUTO_GPU_BITS`](engine::AUTO_GPU_BITS) bits
+  or more when the feature is built in and there is a GPU, and the CPU
+  otherwise.  The GPU engine gives the certificate of the CPU engine: the
+  curves and the checks are the same, only where they run differs.
 
 - `cache_dir`: the class polynomial data are kept there between the proofs,
   a file per discriminant and kind of data, and found there by the next
@@ -172,27 +177,37 @@ both, next to the same primes on one thread and to CM 0.4.3 (its `ecpp`,
 built here without FLINT, one thread).  The time is the shortest to the
 longest of the three, the verification included (6 ms, 37 ms, 0.7 to 0.9 s):
 
-| bits | CPU, 24 threads | GPU + 24 threads | CPU, 1 thread | CM 0.4.3, 1 thread |
-|---|---|---|---|---|
-| 1000 | 0.37 - 0.53 s | 0.49 - 0.59 s | 0.62 - 1.04 s | 0.55 - 0.89 s |
-| 2000 | 1.46 - 1.79 s | 1.47 - 1.81 s | 7.5 - 9.2 s | 6.5 - 8.6 s |
-| 5000 | 27.9 - 32.7 s | 27.4 - 32.2 s | 333 - 450 s | 185 - 236 s |
+| bits | CPU, 24 threads | GPU + 24 threads | CPU, 1 thread | GPU, 1 thread | CM 0.4.3, 1 thread |
+|---|---|---|---|---|---|
+| 1000 | 0.34 - 0.54 s | 0.42 - 0.61 s | 0.62 - 1.04 s | 0.64 - 0.98 s | 0.55 - 0.89 s |
+| 2000 | 1.47 - 1.86 s | 1.44 - 1.86 s | 7.5 - 9.3 s | 4.7 - 5.7 s | 6.5 - 8.6 s |
+| 5000 | 28.4 - 33.7 s | 23.4 - 24.5 s | 334 s | 128 - 162 s | 185 - 236 s |
 
-(With the whole of BPSW in the scan, before the Lucas test moved, the CPU
-backend took 0.34 - 0.54 s, 1.56 - 1.85 s and 31 - 37 s.)  The GPU engine
-gives the certificates of the CPU backend and is as fast as it is, not
-faster: the order checks are a small part of a proof on 24 threads.  At
-5000 bits the descent takes 16 to 21 s and the realisation 8.0 to 8.3 s on
-the CPU threads, 6.5 to 7.7 s with the GPU engine, of which the largest
-level's order checks are 0.44 to 0.93 s on the CPU threads and 0.60 s on
-the GPU; at 1000 bits opening the GPU costs more than all the checks, so
-`auto` stays on the CPU below `AUTO_GPU_BITS` (8192 bits, from where one
-ladder is shorter than on a core).  On one thread the GPU took 7 to 9 %
-off at 2000 and 5000 bits when it was measured, before the Lucas test moved
-(7.1 against 7.8 s, 309 against 334 s; the move changes nothing on one
-thread), so `--engine gpu` is worth asking for there.  Thread for thread
-this is on a par with CM at 1000 and 2000 bits, and 1.8 to 2.1 times slower
-at 5000 bits.
+(CPU, 24 threads: 0.37 - 0.53 s, 1.46 - 1.79 s and 27.9 - 32.7 s at the
+previous step, and 0.34 - 0.54 s, 1.56 - 1.85 s and 31 - 37 s with the
+whole of BPSW in the scan.  The GPU column then was 27.4 - 32.2 s: at
+5000 bits the descent's modular powers are on the GPU now, see below.)
+
+`--engine gpu` switches the descent's modular powers as well as the order
+checks: the Miller–Rabin rounds of the scan and the square roots go to the
+power kernel of dashu-monty-cuda, a level's round in one batch (192
+instances a wave on one L20).  The engine takes the GPU only where the
+threads would be slower, so small proofs are what they were; the CPU
+engine is the old path, and the certificates of the two backends are
+identical, byte for byte but for the `Created` line.  At 5000 bits on 24
+threads this took 4 to 8 s off the descent (21.5/16.0/20.8 s down to
+11.7/13.1/13.9 s for the three primes) and 4 to 9 s off the proof; at
+2000 bits and below on 24 threads it changes nothing.  On one thread it is
+worth asking for from 2000 bits on: the 5000-bit descent is 6 times
+shorter (216 s down to 34 to 38 s), the whole proof 128 to 162 s against
+334 s, which is ahead of CM's single-threaded 185 to 236 s.  The order
+checks alone (the first GPU step, at 5000 bits on 24 threads) took 1 s off
+the realisation, of which the largest level's are 0.44 to 0.93 s on the
+CPU threads and 0.60 s on the GPU; at 1000 bits opening the GPU costs more
+than all the checks, so `auto` stays on the CPU below `AUTO_GPU_BITS`
+(8192 bits, from where one ladder is shorter than on a core).  Thread for
+thread this is on a par with CM at 1000 and 2000 bits, and 1.8 to 2.1
+times slower at 5000 bits on the CPU threads.
 
 For comparison, the single-core times FLINT's documentation gives for the
 two small numbers: 10^100 + 267 in 17 ms (here 18 ms, 8 steps), 2^521 - 1 in
@@ -253,7 +268,9 @@ src/
   downrun.rs   phase 1
   realise.rs   phase 2
   progress.rs  the progress file
-  engine/      the Engine trait, the CPU engine and (feature gpu) the GPU engine
+  engine/      the Engine trait, the CPU engine and (feature gpu) the GPU
+               engine, which takes the order checks of a step and the
+               modular powers of the descent
   prove.rs     prove, is_prime and descend
   nt/          the modular inverse (measured faster than the library
                paths), the two halves of BPSW apart, Lucas sequences, and

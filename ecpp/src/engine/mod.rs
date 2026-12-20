@@ -1,13 +1,20 @@
 //! The engines of the prover: what checks that a curve has the order m of a
-//! step, by multiplying points.
+//! step, by multiplying points, and what does the modular powers of the
+//! descent.
 //!
 //! The arithmetic of a step is the verifier's ([`crate::point`]); an engine
 //! only decides where it runs: the CPU, or with the `gpu` feature the ladders
 //! of dashu-monty-cuda ([`GpuEngine`]), which take the checks of many steps
-//! together.  The certificate never depends on an engine being right:
-//! [`crate::prove`] verifies what it returns.
+//! together.  The same for the two powers of the descent, the Miller–Rabin
+//! round to base 2 of the cofactors of a level and the square roots modulo
+//! its number: on the CPU thread by thread, or in one batch on the power
+//! kernel of the GPU.  Both give what the CPU gives, so the certificate never
+//! depends on an engine being right: [`crate::prove`] verifies what it
+//! returns.
 
 use crate::error::EngineError;
+use crate::nt::bpsw::strong_probable_prime_to_base_2;
+use crate::par;
 use crate::rng::Rng;
 use crate::{IBig, UBig};
 
@@ -81,6 +88,36 @@ pub trait Engine: Send + Sync {
     /// so the outcomes are the same either way.
     fn batches(&self) -> bool {
         false
+    }
+
+    /// [`strong_probable_prime_to_base_2`](crate::nt::bpsw::strong_probable_prime_to_base_2)
+    /// of every odd `ns`, on `threads` threads: the Miller–Rabin round the
+    /// scan tests a level's cofactors with.
+    fn probable_to_base_2(&self, ns: &[&UBig], threads: usize) -> Vec<bool> {
+        par::map(ns.len(), threads, |i| strong_probable_prime_to_base_2(ns[i]))
+    }
+
+    /// How many of `count` cofactors of about `bits` bits the scan is to
+    /// hand [`probable_to_base_2`](Self::probable_to_base_2) in one round
+    /// when it wants the first probable prime of them.  The scan goes through
+    /// a level's cofactors in the order of their score and stops at the round
+    /// that finds one: a core an instance, that is `threads` at a time.  An
+    /// engine whose round costs the same for many instances as for few takes
+    /// them all, and is through in fewer rounds; what it answers is the same
+    /// either way, the cofactors being in the order of their score.
+    fn power_batch(&self, _count: usize, _bits: usize, threads: usize) -> usize {
+        threads
+    }
+
+    /// The square roots of `values` modulo the odd `n`, each the smaller of
+    /// the two roots when there are any, on `threads` threads: what
+    /// dashu-int's `SqrtPlan` answers for each.  A root is had only when its
+    /// square is the value (a composite `n` may have none), `None` for a
+    /// value that is not a unit, a non-residue, or has no root.
+    fn square_roots(&self, n: &UBig, values: &[IBig], threads: usize) -> Vec<Option<UBig>> {
+        let ring = dashu_int::monty::MontgomeryRepr::new(n.clone());
+        let plan = ring.sqrt_plan();
+        par::map(values.len(), threads, |i| plan.sqrt(ring.reduce(values[i].clone())).map(|root| root.residue()))
     }
 }
 

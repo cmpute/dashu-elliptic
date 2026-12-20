@@ -225,9 +225,12 @@ pub fn descend(n: &UBig, options: &ProveOptions) -> Result<Progress, ProveError>
     check(n, options)?;
     let start = Instant::now();
     let threads = options.threads();
+    let bits = n.bit_len();
+    // the descent has powers too: they go where the proof's engine puts them
+    let engine = engine(&options.engine, bits)?;
     let (journal, resumed) = open_journal(n, options)?;
     let journal = journal.expect("a progress file");
-    let bits = n.bit_len();
+    let engine = engine.as_ref();
     let attempt = first_attempt(resumed.as_ref());
     if scan::shape(bits, attempt, options.params.pmax).is_none() {
         return Err(ProveError::GaveUp);
@@ -239,7 +242,8 @@ pub fn descend(n: &UBig, options: &ProveOptions) -> Result<Progress, ProveError>
         journal.attempt(attempt, tdivexp, options.params.pmax, options.params.max_tries);
     }
     let (pool, _) = pool_for(bits, attempt, &options.params, options.cache_dir.as_deref());
-    match descend_with(n, options, threads, Some(&journal), &pool, tdivexp, resumed) {
+    let run = Run { n, options, threads, seed: 0, engine, journal: Some(&journal) };
+    match descend_with(run, &pool, tdivexp, resumed) {
         Err(error) => Err(error),
         // the pool is at its largest size, and its first level has nothing left
         Ok(None) => Err(ProveError::GaveUp),
@@ -296,16 +300,9 @@ struct Through<'a, 'j> {
 /// The descent through `pool`: from what the journal of an earlier run
 /// says when there is one (`resumed`).  `Ok(None)` when the pool is
 /// exhausted, at its largest size.
-fn descend_with<'a>(
-    n: &UBig,
-    options: &'a ProveOptions,
-    threads: usize,
-    journal: Option<&'a Journal>,
-    pool: &'a Pool,
-    tdivexp: u32,
-    resumed: Option<Progress>,
-) -> Result<Option<Through<'a, 'a>>, ProveError> {
-    let mut descent = Descent::new(n, pool, tdivexp, threads, options.params.max_tries);
+fn descend_with<'a>(run: Run<'a>, pool: &'a Pool, tdivexp: u32, resumed: Option<Progress>) -> Result<Option<Through<'a, 'a>>, ProveError> {
+    let Run { n, options, threads, engine, journal, .. } = run;
+    let mut descent = Descent::new(n, pool, tdivexp, threads, options.params.max_tries, engine);
     descent.journal(journal);
     descent.verbose(options.verbose);
     let (mut complete, mut done) = (false, HashMap::new());
@@ -333,7 +330,7 @@ fn descend_with<'a>(
 fn proof(run: Run<'_>, pool: &Pool, tdivexp: u32, resumed: Option<Progress>) -> Result<Certificate, ProveError> {
     let Run { n, options, threads, seed, engine, journal } = run;
     let start = Instant::now();
-    let Through { mut descent, mut complete, mut done } = match descend_with(n, options, threads, journal, pool, tdivexp, resumed) {
+    let Through { mut descent, mut complete, mut done } = match descend_with(run, pool, tdivexp, resumed) {
         Ok(Some(found)) => found,
         // the pool is at its largest size, and its first level has nothing left
         Ok(None) => return Err(ProveError::GaveUp),

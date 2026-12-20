@@ -13,20 +13,35 @@
 //! `is_probable_prime` calls a probable prime.
 
 use dashu_base::{BitTest as _, Gcd, SquareRootRem as _};
-use dashu_int::monty::MontgomeryRepr;
+use dashu_int::monty::{Montgomery, MontgomeryRepr};
 use dashu_int::UBig;
 use num_modular::ModularSymbols as _;
+
+/// `n − 1` as d·2^s with d odd, for the odd `n`: what the strong tests
+/// are run on.
+pub(crate) fn odd_part(n: &UBig) -> (UBig, usize) {
+    let n_minus_1 = n - UBig::from(1u8);
+    let s = n_minus_1.trailing_zeros().expect("n is odd");
+    (&n_minus_1 >> s, s)
+}
 
 /// Whether the odd `n` is a strong probable prime to base 2: with
 /// n − 1 = d·2^s and d odd, 2^d is ±1 modulo n, or its square is −1
 /// some fewer than s times.
 pub fn strong_probable_prime_to_base_2(n: &UBig) -> bool {
     let ring = MontgomeryRepr::new(n.clone());
-    let n_minus_1 = n - UBig::from(1u8);
-    let s = n_minus_1.trailing_zeros().expect("n is odd");
+    let (d, s) = odd_part(n);
+    strong_to_base_2_from(&ring, ring.reduce(2u8).pow(&d), s)
+}
+
+/// The strong test to base 2 from its first power on: whether `x` = 2^d is
+/// ±1 modulo n, or one of its first s − 1 squares is −1 (n − 1 = d·2^s, d
+/// odd).  The power is what costs, and it may have been computed anywhere,
+/// on the GPU included; what follows it is s squares at most, on the
+/// elements of `ring`.
+pub(crate) fn strong_to_base_2_from(ring: &MontgomeryRepr, mut x: Montgomery<'_>, s: usize) -> bool {
     let one = ring.reduce(1u8);
     let minus_one = -&one;
-    let mut x = ring.reduce(2u8).pow(&(&n_minus_1 >> s));
     if x == one || x == minus_one {
         return true;
     }

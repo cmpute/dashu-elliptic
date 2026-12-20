@@ -8,24 +8,27 @@
 //! For a number n, the discriminants of the pool are taken in the order of
 //! the pool, as the prime set grows: a prime p enters the set when p^* is a
 //! square modulo n, and a discriminant becomes available when all its odd
-//! primes are in the set and its character at 2 is 1.  The set grows until
-//! the available discriminants are expected to yield a few prime cofactors
+//! primes are in the set and its character at 2 is 1.  The set grows until the
+//! available discriminants are expected to yield a few prime cofactors
 //! ([`MIN_PRIME`]).  The pool has sizes ([`shape`]); a scan sees the first,
 //! and when it has nothing left the descent has it see the next
 //! ([`Scan::enlarge`]): the scan goes on where it is, with the primes and
-//! the discriminants that the size adds.  Then the square roots are taken
-//! (in parallel),
-//! Cornacchia is run for all of them (in parallel), the small prime factors
-//! of the orders are removed with one remainder tree, and the admissible
-//! cofactors are sorted by their estimated cost per bit gained and tested
-//! in that order, each with a strong Miller–Rabin round to base 2: the
-//! first to pass is the candidate ([`Scan::next_candidate`]).  That is one
-//! half of the Baillie–PSW test, and a cofactor that passes it is a
-//! probable prime as far as this module goes.  The other half, the strong
-//! Lucas test, is run where the chain is realised, on the one cofactor of
-//! each level that it keeps ([`crate::realise`]): by the hundred here, all
-//! but a few fail the cheaper half, and the dearer one is needed once a
-//! level.
+//! the discriminants that the size adds.  Then the square roots are taken,
+//! Cornacchia is run for all of them, the small prime factors of the orders
+//! are removed with one remainder tree, and the admissible cofactors are
+//! sorted by their estimated cost per bit gained and tested in that order,
+//! each with a strong Miller–Rabin round to base 2: the first to pass is the
+//! candidate ([`Scan::next_candidate`]).  That is one half of the
+//! Baillie–PSW test, and a cofactor that passes it is a probable prime as far
+//! as this module goes.  The other half, the strong Lucas test, is run where
+//! the chain is realised, on the one cofactor of each level that it keeps
+//! ([`crate::realise`]): by the hundred here, all but a few fail the cheaper
+//! half, and the dearer one is needed once a level.
+//!
+//! The square roots and the Miller–Rabin rounds are powers, and go to the
+//! proof's [`Engine`](crate::engine::Engine): a thread a power on the CPU, or
+//! a level's worth in one batch on the GPU.  The rest (the symbols,
+//! Cornacchia, the trees) runs on the threads.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -37,7 +40,7 @@ use dashu_int::{IBig, Sign, UBig};
 use num_modular::ModularSymbols as _;
 
 use crate::disc::{self, Disc};
-use crate::nt::bpsw::strong_probable_prime_to_base_2;
+use crate::engine::Engine;
 use crate::nt::trees;
 use crate::params::{self as cst, MIN_PRIME, THREAD_BITS};
 use crate::par;
@@ -341,6 +344,23 @@ enum Root {
     Failed,
 }
 
+/// What the root number `w` of a scan is the root of: for `w >= 0` the
+/// prime `w` of the set, as the genus character p^* (p or −p, the one that
+/// is 1 modulo 4); for −1, −2, −3 the number −1, 2, −2 (the roots of −4, 8
+/// and −8, doubled, are what a discriminant with that q0 needs).
+fn rooted_value(w: i64, primes: &[u64]) -> IBig {
+    if w >= 0 {
+        let p = primes[w as usize];
+        if p % 4 == 1 { p.into() } else { -IBig::from(p) }
+    } else {
+        match -w {
+            1 => -IBig::ONE,
+            2 => IBig::from(2u8),
+            _ => -IBig::from(2u8),
+        }
+    }
+}
+
 
 /// One curve order of the current batch.
 #[derive(Debug, Clone)]
@@ -448,10 +468,10 @@ pub struct Scan<'a> {
     bits: usize,
     pool: &'a Pool,
     threads: usize,
+    /// Where the powers go (the square roots, the Miller–Rabin rounds).
+    engine: &'a dyn Engine,
     /// The trial division exponent, fixed for the whole chain.
     chain_tdivexp: u32,
-    /// The ring of the square roots.
-    ring: MontgomeryRepr,
     /// (p^* / n) for each prime of the set: 0 unknown, else 1 or -1.
     sym: Vec<i8>,
     /// (-4 / n), (8 / n), (-8 / n).
@@ -500,8 +520,10 @@ impl<'a> Scan<'a> {
     /// The search for the candidates for `n`, an odd probable prime.
     ///
     /// `chain_tdivexp` is the trial division exponent of the whole chain
-    /// ([`crate::params::tune`] gives it for the size of the input).
-    pub fn new(n: &UBig, pool: &'a Pool, chain_tdivexp: u32, threads: usize) -> Self {
+    /// ([`crate::params::tune`] gives it for the size of the input).  The
+    /// powers are `engine`'s; the rest of the work is cut up over `threads`
+    /// threads.
+    pub fn new(n: &UBig, pool: &'a Pool, chain_tdivexp: u32, threads: usize, engine: &'a dyn Engine) -> Self {
         assert!(n.bit(0), "the scan needs an odd n");
         let bits = n.bit_len();
         let n8 = mod_small(n, 8);
@@ -523,8 +545,8 @@ impl<'a> Scan<'a> {
             bits,
             pool,
             threads,
+            engine,
             chain_tdivexp,
-            ring: MontgomeryRepr::new(n.clone()),
             sym: vec![0; count],
             sym2,
             nmodp: crate::classpoly::kummer::DEGREES.map(|p| mod_small(n, p as u64)),
@@ -697,26 +719,10 @@ impl<'a> Scan<'a> {
             .collect();
         which.extend((0..count).filter(|&k| need[k] && self.sqrt[k] == Root::Unknown).map(|k| k as i64));
 
-        let Self { threads, ring, .. } = &*self;
-        // the part of the square roots that depends on n only, one
-        // construction per prefetch (dashu-int's SqrtPlan)
-        let plan = ring.sqrt_plan();
         let primes = &data.primes;
-        let roots = par::map(which.len(), *threads, |i| {
-            let w = which[i];
-            let value: IBig = if w >= 0 {
-                let p = primes[w as usize];
-                if p % 4 == 1 { p.into() } else { -IBig::from(p) }
-            } else {
-                match -w {
-                    1 => -IBig::ONE,
-                    2 => IBig::from(2u8),
-                    _ => -IBig::from(2u8),
-                }
-            };
-            // None: the Jacobi symbol is 1 but there is no root, so n is composite
-            plan.sqrt(ring.reduce(value)).map(|root| root.residue())
-        });
+        let values: Vec<IBig> = which.iter().map(|&w| rooted_value(w, primes)).collect();
+        // None: the Jacobi symbol is 1 but there is no root, so n is composite
+        let roots = self.engine.square_roots(&self.n, &values, self.threads);
         for (w, root) in which.into_iter().zip(roots) {
             let state = root.map_or(Root::Failed, Root::Ok);
             if w >= 0 {
@@ -974,14 +980,18 @@ impl<'a> Scan<'a> {
             // Test the untested cofactors in the order of the batch, best score first: the
             // cofactors after the first probable prime all score worse, so the round that
             // finds it is the last one.  A dear one is parked, and the tests go on.
+            // A round is a thread's worth on the CPU, and as many as run in one batch
+            // for the GPU: the answers are the same.
             let mut found = false;
             while self.bpos < self.batch.len() && !found {
-                let chunk = self.threads.min(self.batch.len() - self.bpos);
+                let left = self.batch.len() - self.bpos;
+                let bits = self.batch[self.bpos].q.bit_len();
+                let chunk = self.engine.power_batch(left, bits, self.threads).min(left);
                 let qs: Vec<&UBig> = self.batch[self.bpos..self.bpos + chunk].iter().map(|e| &e.q).collect();
                 // the cofactors have no small prime factors: straight to the
                 // Miller–Rabin round, the cheaper half of BPSW (the strong
                 // Lucas test waits for the realisation of the chain)
-                let probable = par::map(chunk, self.threads, |b| strong_probable_prime_to_base_2(qs[b]));
+                let probable = self.engine.probable_to_base_2(&qs, self.threads);
                 for (b, is_probable) in probable.into_iter().enumerate() {
                     let entry = &mut self.batch[self.bpos + b];
                     entry.status = 2;
@@ -1081,6 +1091,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::{IBig, Rng};
     use dashu_base::{DivRem as _, SquareRootRem as _};
+    use crate::engine::CpuEngine;
     use dashu_int::monty::{IntoMontgomeryRing as _, MontgomeryRepr};
 
     /// A prime with `bits` bits, top bit set.
@@ -1326,7 +1337,7 @@ pub(crate) mod tests {
             let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &crate::prove::Params::default(), None);
             assert!(!pool.data().discs.is_empty());
             for &threads in &[1usize, 3] {
-                let mut scan = Scan::new(&n, &pool, tdivexp, threads);
+                let mut scan = Scan::new(&n, &pool, tdivexp, threads, &CpuEngine);
                 // the first candidate must come; a small pool may then be exhausted, which
                 // `prove` answers with a larger one
                 let mut found = 0;
@@ -1354,7 +1365,7 @@ pub(crate) mod tests {
         let params = crate::prove::Params::default();
         let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 2, &params, None);
         // the pool is made up to its third size: a scan that sees it
-        let mut scan = Scan::new(&n, &pool, tdivexp, 1);
+        let mut scan = Scan::new(&n, &pool, tdivexp, 1, &CpuEngine);
         assert!(scan.enlarge() && scan.enlarge() && scan.size() == 2);
         assert_eq!(pool.attempt(), 2);
         scan.patience = 0.0;
@@ -1392,7 +1403,7 @@ pub(crate) mod tests {
         let params = crate::prove::Params::default();
         let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &params, None);
         assert_eq!(pool.attempt(), 0);
-        let mut scan = Scan::new(&n, &pool, tdivexp, 1);
+        let mut scan = Scan::new(&n, &pool, tdivexp, 1, &CpuEngine);
         scan.patience = 0.0;
         assert!(scan.next_candidate(&mut primorial_on_demand()).is_none());
         let parked = scan.parked.len();
@@ -1431,7 +1442,7 @@ pub(crate) mod tests {
         let params = crate::prove::Params { pmax: Some(10_000), ..Default::default() };
         assert_eq!(largest_attempt(n.bit_len(), params.pmax), 3);
         let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &params, None);
-        let mut scan = Scan::new(&n, &pool, tdivexp, 1);
+        let mut scan = Scan::new(&n, &pool, tdivexp, 1, &CpuEngine);
         // advance to size 2 (not the largest), pretend exhausted, with only a
         // candidate way above PATIENCE parked
         assert!(scan.enlarge() && scan.enlarge() && scan.size() == 2);
@@ -1464,7 +1475,7 @@ pub(crate) mod tests {
     /// the size `sizes` (which it does not see); each candidate is checked,
     /// and excluded once returned.
     fn candidates_through(n: &UBig, pool: &Pool, tdivexp: u32, sizes: u32) -> Vec<(i64, UBig, UBig, bool)> {
-        let mut scan = Scan::new(n, pool, tdivexp, 1);
+        let mut scan = Scan::new(n, pool, tdivexp, 1, &CpuEngine);
         let mut found = Vec::new();
         loop {
             match scan.next_candidate(&mut primorial_on_demand()) {
@@ -1528,7 +1539,7 @@ pub(crate) mod tests {
         assert!(!largest.enlarge() && !largest.grow_to(12));
         assert_eq!(shape(n.bit_len(), 12, params.pmax), None);
         assert_eq!(shape(n.bit_len(), 11, params.pmax).map(|shape| shape.pmax), Some(61_440));
-        let mut scan = Scan::new(&n, &largest, tdivexp, 1);
+        let mut scan = Scan::new(&n, &largest, tdivexp, 1, &CpuEngine);
         while scan.enlarge() {}
         assert_eq!(scan.size(), 11);
     }
@@ -1545,7 +1556,7 @@ pub(crate) mod tests {
         assert!(dashu_ntheory::is_probable_prime(&n));
         let params = crate::prove::Params::default();
         let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &params, None);
-        let mut scan = Scan::new(&n, &pool, tdivexp, 4);
+        let mut scan = Scan::new(&n, &pool, tdivexp, 4, &CpuEngine);
         assert!(scan.next_candidate(&mut primorial_on_demand()).is_none(), "a candidate at the default pool");
         // the second size has a cofactor, a dear one (h = 104 without Weber's
         // function: a level of degree 13 by polynomial powers): it is parked
