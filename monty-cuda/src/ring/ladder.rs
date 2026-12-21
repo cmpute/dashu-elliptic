@@ -224,8 +224,13 @@ impl MontgomeryRing {
 
     /// Suyama's entry state: P = (2 : 1), 2P = (9 : 64 d + 8) with
     /// d = σ / 2³² mod N, all times R.
+    ///
+    /// The transform family has no Suyama mode in its kernel: there the
+    /// step's constants are made here, a24 = d and x(P) = 2 times R, and
+    /// the kernel runs in its general mode.
     fn suyama_state(&self, sigmas: &[u32], count: usize, padded: usize, n: usize) -> Curve {
         let moduli = self.moduli.len();
+        let general = self.nmul.is_some();
         // per modulus: R mod N, and 2^-32 R mod N
         let r_and_dr: Vec<(UBig, UBig)> = self
             .moduli
@@ -242,6 +247,7 @@ impl MontgomeryRing {
         let (sixty_four, eight) = (UBig::from(64u32), UBig::from(8u32));
         let mut state = vec![0u32; 4 * padded * n];
         let mut d_list = vec![0u32; padded];
+        let mut consts = general.then(|| vec![0u32; 2 * padded * n]);
         for i in 0..count {
             let modulus = self.modulus_of(i);
             let (r, dr) = &r_and_dr[i % moduli];
@@ -250,18 +256,25 @@ impl MontgomeryRing {
             let d_r = dr * sigma % modulus;
             let r8 = r * &eight;
             let bz = (&d_r * &sixty_four + &r8) % modulus;
+            let two_r = r * &two % modulus;
             // P = (2 : 1), and 2P = (9 : ·)
-            put(&(r * &two % modulus), &mut state[i * 4 * n..]);
+            put(&two_r, &mut state[i * 4 * n..]);
             put(r, &mut state[i * 4 * n + n..]);
             put(&(r * &nine % modulus), &mut state[i * 4 * n + 2 * n..]);
             put(&bz, &mut state[i * 4 * n + 3 * n..]);
             d_list[i] = sigmas[i];
+            // the constants of the general form: a24 and x(P)
+            if let Some(consts) = &mut consts {
+                let at = i * 2 * n;
+                put(&d_r, &mut consts[at..at + n]);
+                put(&two_r, &mut consts[at + n..at + 2 * n]);
+            }
         }
         Curve {
-            mode: LADDER_SUYAMA,
+            mode: if general { LADDER_MONTY } else { LADDER_SUYAMA },
             state,
-            d_list: Some(d_list),
-            consts: None,
+            d_list: (!general).then_some(d_list),
+            consts,
         }
     }
 
@@ -375,8 +388,14 @@ impl MontgomeryRing {
     pub fn ladder_capacity(&self) -> Result<usize, Error> {
         let m = self.funcs.get(Op::MLadder)?;
         let w = self.funcs.get(Op::WLadder)?;
-        Ok(crate::sys::capacity(m, self.shape, self.sms)?
-            .min(crate::sys::capacity(w, self.shape, self.sms)?))
+        Ok(
+            crate::sys::capacity(m, &self.funcs, self.shape, self.sms)?.min(crate::sys::capacity(
+                w,
+                &self.funcs,
+                self.shape,
+                self.sms,
+            )?),
+        )
     }
 }
 

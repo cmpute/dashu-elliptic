@@ -2,8 +2,10 @@
 //! 2^(N-1) mod N (the test behind BPSW), a batch of 1, 64, 256, ... candidates
 //! in one power, every candidate its own modulus; next to them the same powers
 //! on the host, one core and as many cores as the quota allows (24 here).
-//! Every size has a table for the default shape and one for the shape
-//! [`shape::suggest_pow`] picks for it, when that is another.
+//! Every size has a table for the default shape, one for the shape
+//! [`shape::suggest_pow`] picks for it, when that is another, and one for the
+//! shape of the transform family ([`shape::suggest_nmul`]), when the build
+//! has one that holds it.
 //!
 //! ```text
 //! cargo run --release --example pow_bench
@@ -13,11 +15,19 @@
 //! DASHU_MONTY_CUDA_BENCH_SHAPES=1 cargo run --release --example pow_bench   # and one by shape
 //! DASHU_MONTY_CUDA_BENCH_SHAPE=32,5 DASHU_MONTY_CUDA_BENCH_NOHOST=1 \
 //!   DASHU_MONTY_CUDA_BENCH_NOCAP=1 cargo run --release --example pow_bench   # one shape, GPU only
+//! # the transform family: its sizes, a wave of 192, its shapes one by one
+//! DASHU_MONTY_CUDA_BENCH_BITS=16384,20480,24572,32768,49152,65536,81884 \
+//!   DASHU_MONTY_CUDA_BENCH_ROWS=1,64,192 DASHU_MONTY_CUDA_BENCH_SHAPES=1 \
+//!   cargo run --release --example pow_bench
 //! ```
 //!
 //! Run it on an idle GPU.  A batch on the GPU is four steps, each timed: the
-//! ring (the constants of the candidates' moduli, for as many instances as the
-//! ring holds), the base up, the power, the results down.  The host lines are
+//! ring (the constants of the candidates' moduli), the base up, the power,
+//! the results down.  A batch longer than a ring computes at once runs as
+//! waves of that many, each with its own ring, as a descent cuts them (the
+//! transform family of the largest length takes 92 at once).
+//! `DASHU_MONTY_CUDA_BENCH_REPS` sets the rounds: the best of them is the
+//! time, and the first round after an idle GPU is not the best.  The host lines are
 //! estimates for the batch from one power on one core and from as many at once
 //! as there are cores, both assuming they scale linearly.  Every time is the
 //! best of a few rounds: the machine is shared, and the least disturbed round
@@ -77,7 +87,9 @@ struct Times {
 
 /// The best of `reps` batches of the candidates `ns`, each to the power of
 /// itself less one: a new ring every time, as a descent would make them.
-/// Returns the times and the first result.
+/// A batch longer than what a ring computes at once runs as waves of that
+/// many, each with its own ring, as the descent cuts them.  Returns the
+/// times and the first result.
 fn gpu_batch(
     dev: &Device,
     s: &Arc<CudaStream>,
@@ -87,37 +99,40 @@ fn gpu_batch(
 ) -> Result<(Times, UBig), Error> {
     let exps: Vec<UBig> = ns.iter().map(|n| n - UBig::from(1u8)).collect();
     let base = vec![UBig::from(2u8); ns.len()];
-    // warm: loads the kernels of the shape
-    drop(dev.ring_per_modulus(ns, shape)?);
+    // warm: loads the kernels of the shape; says how many go at once
+    let capacity = dev.ring(ns[0].clone(), shape)?.capacity();
     let mut best = Times {
         total: f64::INFINITY,
         ..Times::default()
     };
     let mut first = UBig::from(0u8);
     for _ in 0..reps {
-        let now = Instant::now();
-        let ring = dev.ring_per_modulus(ns, shape)?;
-        let ring_time = now.elapsed().as_secs_f64();
-        let now = Instant::now();
-        let base = ring.from_ubig(s, &base)?;
-        let upload_time = now.elapsed().as_secs_f64();
-        let now = Instant::now();
-        let powers = ring.pow(s, &base, &exps)?;
-        s.synchronize()?;
-        let power_time = now.elapsed().as_secs_f64();
-        let now = Instant::now();
-        let got = ring.to_ubig(s, &powers)?;
-        let download_time = now.elapsed().as_secs_f64();
-        let total = ring_time + upload_time + power_time + download_time;
-        if total < best.total {
-            best = Times {
-                ring: ring_time,
-                upload: upload_time,
-                power: power_time,
-                download: download_time,
-                total,
-            };
-            first = got[0].clone();
+        let mut times = Times::default();
+        let mut got_first = UBig::from(0u8);
+        for (w, part) in ns.chunks(capacity).enumerate() {
+            let at = w * capacity;
+            let (base, exps) = (&base[at..][..part.len()], &exps[at..][..part.len()]);
+            let now = Instant::now();
+            let ring = dev.ring_per_modulus(part, shape)?;
+            times.ring += now.elapsed().as_secs_f64();
+            let now = Instant::now();
+            let base = ring.from_ubig(s, base)?;
+            times.upload += now.elapsed().as_secs_f64();
+            let now = Instant::now();
+            let powers = ring.pow(s, &base, exps)?;
+            s.synchronize()?;
+            times.power += now.elapsed().as_secs_f64();
+            let now = Instant::now();
+            let got = ring.to_ubig(s, &powers)?;
+            times.download += now.elapsed().as_secs_f64();
+            if w == 0 {
+                got_first = got[0].clone();
+            }
+        }
+        times.total = times.ring + times.upload + times.power + times.download;
+        if times.total < best.total {
+            best = times;
+            first = got_first;
         }
     }
     Ok((best, first))
@@ -191,6 +206,19 @@ macro_rules! row {
     };
 }
 
+/// The candidate for a shape: as it is, but for the transform family moved
+/// up by twos until it is coprime to B^D - 1 for the shape's digit size
+/// (3, 5, 17 and 257 divide it), which its products need.
+fn candidate(n: &UBig, shape: Shape) -> UBig {
+    let mut n = n.clone();
+    if shape.family() == Some(shape::Family::Nmul) {
+        while !shape.nmul_coprime(&n) {
+            n += UBig::from(2u8);
+        }
+    }
+    n
+}
+
 /// One candidate on every shape that holds it: the best by the power, and
 /// where the shapes of the tables stand.  Of each thread count only the two
 /// smallest limb counts that hold N: a larger one does the work of a larger
@@ -199,28 +227,43 @@ fn shapes_table(dev: &Device, ns: &[UBig], shown: &[Shape], show: usize) -> Resu
     let bits = ns[0].bit_len();
     let limbs = shape::min_limbs(bits);
     let mut rows: Vec<(Shape, f64)> = Vec::new();
+    let mut candidates: Vec<Shape> = Vec::new();
     for tpi in [1u32, 2, 4, 8, 16, 32, 64, 128] {
         for l in limbs.div_ceil(tpi as usize) as u32..=limbs.div_ceil(tpi as usize) as u32 + 1 {
-            let shape = Shape::new(tpi, l);
-            if !shape::is_compiled(shape) {
-                continue;
-            }
-            let (times, _) = gpu_batch(dev, &dev.default_stream(), &ns[..1], Some(shape), 2)?;
-            rows.push((shape, times.power));
+            candidates.push(Shape::new(tpi, l));
         }
+    }
+    // and every digit size of every transform length that holds N
+    for lg in shape::nmul_lgs() {
+        candidates.extend(shape::nmul_b_range(lg).map(|b| Shape::nmul(lg, b)));
+    }
+    for shape in candidates {
+        if !shape::is_compiled(shape) || shape.max_bits() < bits {
+            continue;
+        }
+        let one = candidate(&ns[0], shape);
+        let (times, _) = gpu_batch(dev, &dev.default_stream(), &[one], Some(shape), 2)?;
+        rows.push((shape, times.power));
     }
     rows.sort_by(|a, b| a.1.total_cmp(&b.1));
     println!(
         "  one candidate by shape, of the {} that hold N; the best {show} by the power:",
         rows.len()
     );
-    println!("     TPI   L  instances at once      power");
+    println!("     TPI L/b  instances at once      power");
     for (shape, time) in rows.iter().take(show) {
-        let capacity = dev.ring(ns[0].clone(), Some(*shape))?.capacity();
+        let capacity = dev
+            .ring(candidate(&ns[0], *shape), Some(*shape))?
+            .capacity();
+        // L, or for the transform family the digit bits
+        let l = match shape.family() {
+            Some(shape::Family::Nmul) => format!("b{}", shape.nmul_b()),
+            _ => shape.l.to_string(),
+        };
         println!(
             "    {:>4} {:>3} {:>17}  {:>10}",
             shape.tpi,
-            shape.l,
+            l,
             capacity,
             ms(*time)
         );
@@ -251,15 +294,18 @@ fn main() -> Result<(), Error> {
     let by_shape = std::env::var_os("DASHU_MONTY_CUDA_BENCH_SHAPES").is_some();
     let threads = env("DASHU_MONTY_CUDA_BENCH_THREADS", "24").remove(0);
     let ordinal = env("DASHU_MONTY_CUDA_BENCH_DEVICE", "0").remove(0);
-    // the shape of the table instead of the default one: `TPI,L`
+    // the shape of the table instead of the default ones: `TPI,L`, or the
+    // transform family's `nLG,B` (the log2 of the transform length and the
+    // digit bits)
     let forced = std::env::var("DASHU_MONTY_CUDA_BENCH_SHAPE").ok().map(|v| {
-        let (tpi, l) = v
+        let (a, b) = v
             .split_once(',')
-            .expect("DASHU_MONTY_CUDA_BENCH_SHAPE is TPI,L");
-        Shape::new(
-            tpi.trim().parse().expect("TPI"),
-            l.trim().parse().expect("L"),
-        )
+            .expect("DASHU_MONTY_CUDA_BENCH_SHAPE is TPI,L or nLG,B");
+        if let Some(lg) = a.trim().strip_prefix('n') {
+            Shape::nmul(lg.parse().expect("LG"), b.trim().parse().expect("B"))
+        } else {
+            Shape::new(a.trim().parse().expect("TPI"), b.trim().parse().expect("L"))
+        }
     });
     let with_host = std::env::var_os("DASHU_MONTY_CUDA_BENCH_NOHOST").is_none();
     let with_capacity = std::env::var_os("DASHU_MONTY_CUDA_BENCH_NOCAP").is_none();
@@ -270,30 +316,53 @@ fn main() -> Result<(), Error> {
 
     for bits in sizes {
         // the ring's constants take the host a while at the largest size:
-        // fewer rounds there
-        let reps = if bits <= 4096 { 5 } else { 2 };
+        // fewer rounds there, unless DASHU_MONTY_CUDA_BENCH_REPS says
+        let fewer = if bits <= 4096 { 5 } else { 2 };
+        let reps = std::env::var("DASHU_MONTY_CUDA_BENCH_REPS")
+            .ok()
+            .map(|v| v.parse().expect("DASHU_MONTY_CUDA_BENCH_REPS"))
+            .unwrap_or(fewer);
         let largest = batches.iter().next_back().copied().unwrap_or(1);
-        // the shapes of the tables: the one asked for, else the default one
-        // and the one for powers where that is another
+        // the shapes of the tables: the one asked for, else the default one,
+        // the one for powers where that is another, and the transform
+        // family's
         let mut shapes: Vec<Shape> = match forced {
             Some(s) => vec![s],
-            None => [shape::suggest(bits), shape::suggest_pow(bits)]
-                .into_iter()
-                .flatten()
-                .collect(),
+            None => [
+                shape::suggest(bits),
+                shape::suggest_pow(bits),
+                shape::suggest_nmul(bits),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
         };
         shapes.dedup();
         if shapes.is_empty() {
             println!("\nN = {bits} bits: no shape of this build holds it");
             continue;
         }
+        // the transforms need a modulus that shares no factor with B^D - 1
+        // (3, 5, 17 and 257 divide it): with a shape of the family in the
+        // tables, the candidates are drawn coprime to it
+        let nmul = shapes
+            .iter()
+            .find(|s| s.family() == Some(shape::Family::Nmul))
+            .copied();
+        let odd = |rng: &mut Rng| {
+            let n = rng.odd(bits);
+            match nmul {
+                Some(shape) => candidate(&n, shape),
+                None => n,
+            }
+        };
         let mut capacities = Vec::with_capacity(shapes.len());
         for shape in &shapes {
-            capacities.push(dev.ring(rng.odd(bits), Some(*shape))?.capacity());
+            capacities.push(dev.ring(odd(&mut rng), Some(*shape))?.capacity());
         }
         let full = capacities.iter().copied().max().unwrap_or(1);
         let ns: Vec<UBig> = (0..full.max(largest).max(threads))
-            .map(|_| rng.odd(bits))
+            .map(|_| odd(&mut rng))
             .collect();
         let (one, first) = if with_host {
             host_one(&ns[0], 3 * reps)
@@ -316,7 +385,7 @@ fn main() -> Result<(), Error> {
         for (shape, &capacity) in shapes.iter().zip(&capacities) {
             println!();
             println!(
-                "N = {bits} bits, shape {shape} (TPI {}, L = {}), {capacity} instances at once; exponent {bits} bits; power kernel: window {}",
+                "N = {bits} bits, shape {shape} (TPI {}, l = {}), {capacity} instances at once; exponent {bits} bits; power kernel: window {}",
                 shape.tpi,
                 shape.l,
                 shape::pow_window(*shape).unwrap_or(0)

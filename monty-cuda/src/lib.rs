@@ -40,6 +40,16 @@
 //! bit loop in one launch, on a batch of curves ([`LadderInput`],
 //! [`Scalar`]).
 //!
+//! A ring can also be of the transform family ([`shape::Family::Nmul`],
+//! made with a shape from [`shape::suggest_nmul`]): its products go through
+//! number-theoretic transforms instead of the schoolbook kernels.  The
+//! operations are the same, the ladders included; which family is faster is
+//! a matter of the size of the numbers and of the batch.
+//! A modulus there has to be coprime to B^D - 1 for the shape's digit size
+//! (B = 2^b, D the transform length): 3, 5, 17 and 257 divide it, so one odd
+//! number in two is out and no large prime is.  [`Shape::nmul_coprime`] says,
+//! [`Error::TransformNotCoprime`] is what a ring refuses.
+//!
 //! [`MontgomeryRing::pow`] is a kernel as well: a^e mod N for every
 //! instance, each with an exponent of its own, the square-and-multiply loop
 //! in one launch, four bits of the exponent a round.  A ring made for it
@@ -96,6 +106,7 @@ mod device;
 mod error;
 pub mod host;
 mod limbs;
+mod nmul;
 mod ring;
 pub mod shape;
 mod sys;
@@ -106,6 +117,8 @@ mod test_util;
 mod tests_gpu;
 #[cfg(test)]
 mod tests_ladder;
+#[cfg(test)]
+mod tests_nmul;
 #[cfg(test)]
 mod tests_pow;
 

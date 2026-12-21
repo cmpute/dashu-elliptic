@@ -10,7 +10,7 @@ or (at your option) any later version.  See COPYING.
 
 /* build.rs compiles this file once per variant:
 
-     nvcc -fatbin -gencode ... -DDMC_FAMILY=<0|1|2> -DDMC_L=<L> inst.cu
+     nvcc -fatbin -gencode ... -DDMC_FAMILY=<0..3> -DDMC_L=<L> inst.cu
 
    DMC_FAMILY is 0 for solo (TPI = 1), 1 for warp (TPI = 2..32, a run-time
    argument) and 2 for wide (TPI = 64 or 128).  The kernels are extern "C"
@@ -18,6 +18,11 @@ or (at your option) any later version.  See COPYING.
    dmc_mul_w12, dmc_reduce_W16.  Every kernel takes the frame and the TPI,
    which the solo kernels ignore; the power and the ladders take their
    parameter block in between (struct dmc_pow, struct dmc_ladder).
+
+   DMC_FAMILY is 3 for the transform family on kernels/gpu_nmul.cuh, where
+   DMC_L is the log2 of the transform length and everything else is in
+   kernels/nmul_inst.cuh: the letter is n, and the kernels take the
+   parameter block of the transforms in place of the TPI.
 
    DMC_LADDERS = 0 leaves the two ladder kernels out: they hold some thirty
    products each and take most of the time of a build, so build.rs compiles
@@ -54,6 +59,13 @@ or (at your option) any later version.  See COPYING.
 #define DMC_BKERNEL(op, block) \
   extern "C" __global__ void __launch_bounds__ (DMC_TPB) \
   DMC_KNAME (op) (dmc_frame f, block p, uint32_t tpi)
+
+#if DMC_FAMILY == 3
+
+#  define DMC_LETTER n
+#  include "nmul_inst.cuh"
+
+#else
 
 #if DMC_FAMILY == 0
 
@@ -112,3 +124,5 @@ DMC_BKERNEL (pow, dmc_pow)
 DMC_BBODY (mladder, dmc_mladder_body, dmc_ladder)
 DMC_BBODY (wladder, dmc_wladder_body, dmc_ladder)
 #endif
+
+#endif /* DMC_FAMILY != 3 */

@@ -3,12 +3,13 @@
 //!
 //! The ring holds what the kernels need for its moduli (N, -N^-1 mod 2^32
 //! and R^2 mod N, on the device) and the kernels of its shape.  Every
-//! operation is one kernel launch over a batch.
+//! operation is one kernel launch over a batch.  A ring of the transform
+//! family holds that family's constants as well (`nmul`).
 
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr, DeviceRepr};
 use dashu_int::ops::BitTest;
 use dashu_int::UBig;
 
@@ -19,8 +20,11 @@ use crate::sys::{self, ModuleSet, Op};
 
 mod ladder;
 mod launch;
+mod nmul;
 mod ops;
 mod pow;
+
+pub(crate) use nmul::NmulTables;
 
 pub use ladder::{LadderInput, Scalar};
 
@@ -56,6 +60,9 @@ pub struct MontgomeryRing {
     single: Option<SingleConsts>,
     /// With several moduli, the constants of the instances on the device.
     per: Option<PerConsts>,
+    /// With a shape of the transform family, its constants and parameter
+    /// block.
+    nmul: Option<nmul::NmulRing>,
     funcs: Arc<ModuleSet>,
     sms: u32,
     capacity: OnceLock<usize>,
@@ -96,7 +103,10 @@ pub(crate) fn neg_inverse_mod_2_32(n0: u32) -> u32 {
 }
 
 /// Uploads `words`, and returns their device address once it is final.
-fn upload_final(stream: &Arc<CudaStream>, words: Vec<u32>) -> Result<(CudaSlice<u32>, u64), Error> {
+fn upload_final<T: DeviceRepr>(
+    stream: &Arc<CudaStream>,
+    words: Vec<T>,
+) -> Result<(CudaSlice<T>, u64), Error> {
     let data = stream.clone_htod(&words).map_err(Error::Driver)?;
     let (addr, record) = data.device_ptr(stream);
     // the constants are final: make them visible to every stream
@@ -131,6 +141,7 @@ impl MontgomeryRing {
             moduli: vec![modulus],
             single: Some(SingleConsts { data, addr }),
             per: None,
+            nmul: None,
             funcs,
             sms,
             capacity: OnceLock::new(),
@@ -149,7 +160,12 @@ impl MontgomeryRing {
     ) -> Result<MontgomeryRing, Error> {
         let n = shape.limbs();
         let count = moduli.len();
-        let capacity = sys::capacity(funcs.get(Op::Mul).expect("the product kernel"), shape, sms)?;
+        let capacity = sys::capacity(
+            funcs.get(Op::Mul).expect("the product kernel"),
+            &funcs,
+            shape,
+            sms,
+        )?;
         let r2: Vec<UBig> = moduli.iter().map(|m| (UBig::ONE << (64 * n)) % m).collect();
         let mut words = vec![0u32; 2 * capacity * n];
         let mut np0 = vec![0u32; capacity];
@@ -184,6 +200,7 @@ impl MontgomeryRing {
                 np0,
                 instances: capacity,
             }),
+            nmul: None,
             funcs,
             sms,
             capacity: known,
@@ -261,6 +278,7 @@ impl MontgomeryRing {
         *self.capacity.get_or_init(|| {
             sys::capacity(
                 self.funcs.get(Op::Mul).expect("the product kernel"),
+                &self.funcs,
                 self.shape,
                 self.sms,
             )

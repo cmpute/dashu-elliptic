@@ -18,10 +18,17 @@ or (at your option) any later version.  See COPYING.
    so that they come out in order again.  What the curve is lives in the
    step: ladder_monty.cuh, ladder_weier.cuh.
 
-   The state is (aX, aZ, bX, bZ), four numbers of `limbs` words per instance
-   one after the other, read where the address `state` says and a written to
-   rx, rz at the end.  The caller provides the entry state a = P, b = 2P,
-   which stands for m' = 1: the top bit of m needs no step.
+   The entry state is (aX, aZ, bX, bZ), four numbers of `limbs` words per
+   instance one after the other, at `state`; a is written to rx, rz at the
+   end.  The caller provides the entry state a = P, b = 2P, which stands
+   for m' = 1: the top bit of m needs no step.
+
+   The loop is the same in whatever domain the step computes (dmc_ladder_loop
+   below): its context brings the state into the domain (`enter`, and
+   `restore` for an instance that takes its entry state back), zeroes a
+   number, and writes the result out (`exit`).  The schoolbook kernels
+   compute on the limbs themselves (dmc_monty in monty_ctx.cuh); the
+   transform family on digit vectors (dmc_nm_lctx in nmul_kernels.cuh).
 
    The scalars are little-endian 32-bit words, `s_words` per instance (one
    for all with s_shared), and the number an instance multiplies by is their
@@ -78,38 +85,37 @@ GM_DEV void dmc_swap (uint32_t (&a)[L], uint32_t (&b)[L])
     }
 }
 
-/* The entry state of the instance from the per-instance array `state`. */
-template<int L, bool SOLO, class G>
-GM_DEV void dmc_ladder_load (const dmc_monty<L, SOLO, G> &m, dmc_lstate<L> &s,
-                             const uint32_t *state, uint32_t inst)
+/* the same for numbers that the state holds by address */
+GM_DEV void dmc_swap (int32_t *&a, int32_t *&b)
 {
-  const size_t at = (size_t) inst * 4 * m.limbs;
-  const size_t n = m.limbs;
-  m.load_at (s.ax, state, at);
-  m.load_at (s.az, state, at + n);
-  m.load_at (s.bx, state, at + 2 * n);
-  m.load_at (s.bz, state, at + 3 * n);
+  int32_t *t = a;
+  a = b;
+  b = t;
 }
 
-/* The loop.  STEP::CONSTS is how many numbers its step takes from `consts`
-   (per instance); STEP::REDUCE says whether a is reduced below N before it
-   is written.  STEP::operator () (m, s, mode, d, consts) does one step,
-   with `mode` the Frame.d of the kernel and `d` the instance's word of
-   d_list (0 without one). */
-template<int L, bool SOLO, class G, class STEP>
-GM_DEV void dmc_ladder_body (const G &g, const dmc_frame &f, const dmc_ladder &p,
+/* The loop.  M is the context of the domain: it has `inst` and `limbs`,
+   a member type `state` with the four numbers ax, az, bx, bz (which
+   dmc_swap exchanges), `enter (state &, state array, inst)` and
+   `restore (...)`, a static `zero` for a number of the state, and
+   `exit (rx, rz, inst, state &, red)`, which stores a, reduced below N
+   when `red`.  STEP::CONSTS is how many numbers its step takes from
+   `consts` (per instance); STEP::REDUCE says whether a is reduced below N
+   before it is written.  STEP::operator () (m, s, mode, d, consts) does
+   one step, with `mode` the Frame.d of the kernel and `d` the instance's
+   word of d_list (0 without one). */
+template<class M, class STEP>
+GM_DEV void dmc_ladder_loop (M &m, const dmc_frame &f, const dmc_ladder &p,
                              const STEP &step)
 {
-  dmc_monty<L, SOLO, G> m;
-  m.init (g, f);
+  typedef typename M::state state;
   const uint32_t inst = m.inst;
   /* this instance's constants: the step loads its own slices of them */
   const uint32_t *consts = p.consts + (size_t) inst * STEP::CONSTS * m.limbs;
   const uint32_t *s_bits = p.s_bits + (p.s_shared ? 0 : (size_t) inst * p.s_words);
   const uint32_t d = p.d_list != NULL ? p.d_list[inst] : 0;
 
-  dmc_lstate<L> s;
-  dmc_ladder_load (m, s, p.state, inst);
+  state s;
+  m.enter (s, p.state, inst);
 
   uint32_t hi = 0;        /* OR of the scalar words above the current one */
   uint32_t word = 0;      /* the current scalar word */
@@ -145,7 +151,7 @@ GM_DEV void dmc_ladder_body (const G &g, const dmc_frame &f, const dmc_ladder &p
       if (!started)
         {
           swapped = 0;
-          dmc_ladder_load (m, s, p.state, inst);
+          m.restore (s, p.state, inst);
         }
     }
   if (swapped)
@@ -160,16 +166,21 @@ GM_DEV void dmc_ladder_body (const G &g, const dmc_frame &f, const dmc_ladder &p
   const uint32_t nonzero = p.b_count > 0 ? (hi | word) : (s_bits[0] & 1u);
   if (nonzero == 0)
     {
-      dmc_monty<L, SOLO, G>::zero (s.ax);
-      dmc_monty<L, SOLO, G>::zero (s.az);
+      M::zero (s.ax);
+      M::zero (s.az);
     }
-  if constexpr (STEP::REDUCE)
-    {
-      m.reduce<3> (s.ax, s.ax);
-      m.reduce<3> (s.az, s.az);
-    }
-  m.store (p.rx, inst, s.ax);
-  m.store (p.rz, inst, s.az);
+  m.exit (p.rx, p.rz, inst, s, STEP::REDUCE);
+}
+
+/* The loop on the limbs of the buffers, with the context of the schoolbook
+   kernels. */
+template<int L, bool SOLO, class G, class STEP>
+GM_DEV void dmc_ladder_body (const G &g, const dmc_frame &f, const dmc_ladder &p,
+                             const STEP &step)
+{
+  dmc_monty<L, SOLO, G> m;
+  m.init (g, f);
+  dmc_ladder_loop (m, f, p, step);
 }
 
 #endif /* _DMC_LADDER_CUH */

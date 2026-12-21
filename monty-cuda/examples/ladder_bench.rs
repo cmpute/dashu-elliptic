@@ -7,11 +7,22 @@
 //! DASHU_MONTY_CUDA_BENCH_BITS=1024,4096 cargo run --release --example ladder_bench
 //! DASHU_MONTY_CUDA_BENCH_SHAPES=1 cargo run --release --example ladder_bench   # and one curve by shape
 //! DASHU_MONTY_CUDA_BENCH_ROWS=256 cargo run --release --example ladder_bench    # the table up to 256 curves
+//! DASHU_MONTY_CUDA_BENCH_DEVICE=1 cargo run --release --example ladder_bench    # the other GPU
+//! DASHU_MONTY_CUDA_BENCH_NOHOST=1 cargo run --release --example ladder_bench   # the GPU only
+//! DASHU_MONTY_CUDA_BENCH_COUNTS=1,128 DASHU_MONTY_CUDA_BENCH_REPS=1 \
+//!   cargo run --release --example ladder_bench   # given batches, one round each
+//! # the transform family: the table on one of its shapes, or its shapes in the by-shape table
+//! DASHU_MONTY_CUDA_BENCH_BITS=16384 DASHU_MONTY_CUDA_BENCH_SHAPE=n10,17 \
+//!   cargo run --release --example ladder_bench
 //! ```
 //!
 //! Run it on an idle GPU: sharing the device with other work, the times
-//! mean little.  The modulus is random and need not be prime: the ladders
-//! do not care, and their results are not looked at here.
+//! mean little.  A Weierstrass ladder of the schoolbook kernels takes
+//! 9 s at 16384 bits and minutes from 50000 bits on, so time the batches
+//! you need (`DASHU_MONTY_CUDA_BENCH_COUNTS`, `DASHU_MONTY_CUDA_BENCH_REPS`).  The modulus is random and need not be prime: the ladders
+//! do not care, and their results are not looked at here.  With a shape
+//! of the transform family among the tables it is moved up by twos until
+//! it is coprime to B^D - 1 for that shape, which the transforms need.
 //!
 //! Reading the table: while the ladders are latency-bound the total stays
 //! the same, so every further curve is free; from some batch on the
@@ -275,6 +286,26 @@ fn table_shape(bits: usize) -> Option<Shape> {
     shape::suggest_ladder(bits)
 }
 
+/// The shapes of the transform family that have ladders and hold a number
+/// of `bits` bits.
+fn nmul_shapes(bits: usize) -> Vec<Shape> {
+    shape::nmul_lgs()
+        .into_iter()
+        .flat_map(|lg| shape::nmul_b_range(lg).map(move |b| Shape::nmul(lg, b)))
+        .filter(|&shape| shape::has_ladders(shape) && shape.max_bits() >= bits)
+        .collect()
+}
+
+/// The modulus for the tables: moved up by twos until the transforms can
+/// compute with it on every shape of their family among `shapes` (they
+/// need it coprime to B^D - 1 for the shape's digit size).
+fn coprime(mut n: UBig, shapes: &[Shape]) -> UBig {
+    while shapes.iter().any(|shape| !shape.nmul_coprime(&n)) {
+        n += UBig::from(2u8);
+    }
+    n
+}
+
 fn ms(t: f64) -> String {
     format!("{:.3} ms", t * 1e3)
 }
@@ -290,8 +321,13 @@ macro_rules! row {
     };
 }
 
-/// One curve on the shapes with ladders that hold N: the best `show` by
-/// the Montgomery ladder, and where the shape of the table stands.
+/// How many shapes the table of one curve lists.
+const TABLE_ROWS: usize = 8;
+
+/// One curve on the shapes with ladders that hold N: the best
+/// [`TABLE_ROWS`] by the Montgomery ladder, and where the shape of the
+/// table stands.  Of the transform family: the shapes of `family`, which
+/// hold N.
 fn shapes_table(
     dev: &Device,
     s: &Arc<CudaStream>,
@@ -299,36 +335,45 @@ fn shapes_table(
     k: &UBig,
     curves: &Curves,
     shown: Shape,
-    show: usize,
+    family: &[Shape],
 ) -> Result<(), Error> {
     let bits = n.bit_len();
     let limbs = shape::min_limbs(bits);
-    let mut rows: Vec<(Shape, usize, f64, f64)> = Vec::new();
+    let mut candidates: Vec<Shape> = Vec::new();
     // of each TPI only the two smallest L that hold N: a larger one does
     // the work of a larger number
     for tpi in [1u32, 2, 4, 8, 16, 32, 64, 128] {
         for l in limbs.div_ceil(tpi as usize) as u32..=limbs.div_ceil(tpi as usize) as u32 + 1 {
-            let shape = Shape::new(tpi, l);
-            if !shape::has_ladders(shape) {
-                continue;
-            }
-            let ring = dev.ring(n.clone(), Some(shape))?;
-            let m = best_of(&ring, s, false, curves, 1, k, 1)?;
-            let w = best_of(&ring, s, true, curves, 1, k, 1)?;
-            rows.push((shape, ring.ladder_capacity()?, m, w));
+            candidates.push(Shape::new(tpi, l));
         }
+    }
+    candidates.extend(family.iter().copied());
+    let mut rows: Vec<(Shape, usize, f64, f64)> = Vec::new();
+    for shape in candidates {
+        if !shape::has_ladders(shape) || shape.max_bits() < bits {
+            continue;
+        }
+        let ring = dev.ring(n.clone(), Some(shape))?;
+        let m = best_of(&ring, s, false, curves, 1, k, 1)?;
+        let w = best_of(&ring, s, true, curves, 1, k, 1)?;
+        rows.push((shape, ring.ladder_capacity()?, m, w));
     }
     rows.sort_by(|a, b| a.2.total_cmp(&b.2));
     println!(
-        "  one curve by shape, of the {} with ladders that hold N; the best {show} by the Montgomery ladder:",
+        "  one curve by shape, of the {} with ladders that hold N; the best {TABLE_ROWS} by the Montgomery ladder:",
         rows.len()
     );
-    println!("     TPI   L  curves at once   Montgomery   Weierstrass");
-    for (shape, capacity, m, w) in rows.iter().take(show) {
+    println!("     TPI L/b  curves at once   Montgomery   Weierstrass");
+    for (shape, capacity, m, w) in rows.iter().take(TABLE_ROWS) {
+        // L, or for the transform family the digit bits
+        let l = match shape.family() {
+            Some(shape::Family::Nmul) => format!("b{}", shape.nmul_b()),
+            _ => shape.l.to_string(),
+        };
         println!(
             "    {:>4} {:>3} {:>14}  {:>10}  {:>10}",
             shape.tpi,
-            shape.l,
+            l,
             capacity,
             ms(*m),
             ms(*w)
@@ -364,17 +409,48 @@ fn main() -> Result<(), Error> {
     // the largest batch of the table: twice what the shape holds at once
     let rows = env("DASHU_MONTY_CUDA_BENCH_ROWS", "0").remove(0);
     let by_shape = std::env::var_os("DASHU_MONTY_CUDA_BENCH_SHAPES").is_some();
+    let with_host = std::env::var_os("DASHU_MONTY_CUDA_BENCH_NOHOST").is_none();
+    // the rounds a time is the best of
+    let reps = std::env::var("DASHU_MONTY_CUDA_BENCH_REPS")
+        .map(|v| v.parse().expect("DASHU_MONTY_CUDA_BENCH_REPS"))
+        .unwrap_or(3);
     let cores = std::thread::available_parallelism()
         .map(|c| c.get())
         .unwrap_or(1);
-    let dev = Device::new(0)?;
+    let ordinal = env("DASHU_MONTY_CUDA_BENCH_DEVICE", "0").remove(0);
+    // the shape of the table instead of the default one: `TPI,L`, or the
+    // transform family's `nLG,B` (the log2 of the transform length and the
+    // digit bits)
+    let forced = std::env::var("DASHU_MONTY_CUDA_BENCH_SHAPE").ok().map(|v| {
+        let (a, b) = v
+            .split_once(',')
+            .expect("DASHU_MONTY_CUDA_BENCH_SHAPE is TPI,L or nLG,B");
+        if let Some(lg) = a.trim().strip_prefix('n') {
+            Shape::nmul(lg.parse().expect("LG"), b.trim().parse().expect("B"))
+        } else {
+            Shape::new(a.trim().parse().expect("TPI"), b.trim().parse().expect("L"))
+        }
+    });
+    let dev = Device::new(ordinal)?;
     let s = dev.default_stream();
     let mut rng = Rng(2026_1204);
     println!("{} ({} cores)", dev.name()?, cores);
 
     for bits in sizes {
-        let n = rng.odd(bits);
-        let shape = table_shape(bits).expect("no shape with ladders holds this number");
+        // the transform family's shapes the tables use: the modulus has to
+        // be one they can compute with
+        let mut family = nmul_shapes(bits);
+        if let Some(shape) = forced {
+            family.retain(|&s| s == shape);
+        }
+        let n = coprime(rng.odd(bits), &family);
+        let shape = forced
+            .or_else(|| table_shape(bits))
+            .expect("no shape with ladders holds this number");
+        if !shape::has_ladders(shape) {
+            println!("\nN = {bits} bits: {shape} has no ladder kernels in this build");
+            continue;
+        }
         let ring = dev.ring(n.clone(), Some(shape))?;
         let capacity = ring.ladder_capacity()?;
         let k = rng.odd(bits / 2);
@@ -417,11 +493,21 @@ fn main() -> Result<(), Error> {
             "",
             "overhead"
         );
+        // the batches of the table: 1, 2, 4, ... up to the largest, or
+        // DASHU_MONTY_CUDA_BENCH_COUNTS
         let largest = if rows > 0 { rows } else { capacity * 2 };
-        let mut count = 1usize;
-        while count <= largest {
-            let m = best_of(&ring, &s, false, &curves, count, &k, 3)?;
-            let w = best_of(&ring, &s, true, &curves, count, &k, 3)?;
+        let batches: Vec<usize> = match std::env::var("DASHU_MONTY_CUDA_BENCH_COUNTS") {
+            Ok(list) => list
+                .split(',')
+                .map(|v| v.trim().parse().expect("DASHU_MONTY_CUDA_BENCH_COUNTS"))
+                .collect(),
+            Err(_) => std::iter::successors(Some(1usize), |&c| Some(c * 2))
+                .take_while(|&c| c <= largest)
+                .collect(),
+        };
+        for count in batches {
+            let m = best_of(&ring, &s, false, &curves, count, &k, reps)?;
+            let w = best_of(&ring, &s, true, &curves, count, &k, reps)?;
             // a ladder without a step: what the call costs besides the loop
             let o = best_of(&ring, &s, false, &curves, count, &UBig::ONE, 2)?;
             row!(
@@ -435,27 +521,30 @@ fn main() -> Result<(), Error> {
                 format!("{:.1}", w / m),
                 ms(o),
             );
-            count *= 2;
         }
-        let (m, w) = (
-            host_time(false, &k, &n, &mut rng),
-            host_time(true, &k, &n, &mut rng),
-        );
-        println!(
-            "  host, one core: Montgomery {}, Weierstrass {} for one curve, {:.2} and {:.2} µs per bit of scalar;",
-            ms(m),
-            ms(w),
-            m * 1e6 / k.bit_len() as f64,
-            w * 1e6 / k.bit_len() as f64
-        );
-        println!(
-            "                 as many curves as cores go in parallel in that time ({} cores here); at {cores} cores, if they scaled linearly: {:.0} and {:.0} curves/s",
-            cores,
-            cores as f64 / m,
-            cores as f64 / w
-        );
+        // the host's ladders of a scalar of half the modulus take minutes
+        // from 40000 bits on
+        if with_host {
+            let (m, w) = (
+                host_time(false, &k, &n, &mut rng),
+                host_time(true, &k, &n, &mut rng),
+            );
+            println!(
+                "  host, one core: Montgomery {}, Weierstrass {} for one curve, {:.2} and {:.2} µs per bit of scalar;",
+                ms(m),
+                ms(w),
+                m * 1e6 / k.bit_len() as f64,
+                w * 1e6 / k.bit_len() as f64
+            );
+            println!(
+                "                 as many curves as cores go in parallel in that time ({} cores here); at {cores} cores, if they scaled linearly: {:.0} and {:.0} curves/s",
+                cores,
+                cores as f64 / m,
+                cores as f64 / w
+            );
+        }
         if by_shape {
-            shapes_table(&dev, &s, &n, &k, &curves, shape, 8)?;
+            shapes_table(&dev, &s, &n, &k, &curves, shape, &family)?;
         }
     }
     Ok(())

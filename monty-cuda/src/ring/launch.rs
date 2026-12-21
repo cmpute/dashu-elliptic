@@ -1,13 +1,14 @@
 //! The kernel launches behind the operations: buffers, frames, guards.
 
+use std::ffi::c_void;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
 
-use super::MontgomeryRing;
+use super::{nmul, MontgomeryRing};
 use crate::buf::{Level, MontgomeryBuf};
 use crate::error::Error;
-use crate::sys::{Frame, Op};
+use crate::sys::{Frame, Nmul, Op};
 
 impl MontgomeryRing {
     // ---- checks -----------------------------------------------------------
@@ -105,14 +106,19 @@ impl MontgomeryRing {
         frame
     }
 
-    /// Launches an operation for the `padded` instances of a batch.
+    /// Launches an operation for the `padded` instances of a batch: a
+    /// schoolbook kernel over the padded count, or a transform kernel,
+    /// which has no padding ([`MontgomeryRing::launch_nmul`]).
     pub(crate) fn launch(
         &self,
-        s: &CudaStream,
+        s: &Arc<CudaStream>,
         op: Op,
         frame: &Frame,
         padded: usize,
     ) -> Result<(), Error> {
+        if self.nmul.is_some() {
+            return self.launch_nmul(s, op, frame, None);
+        }
         let blocks = (padded / self.shape.instances_per_block()) as u32;
         crate::sys::launch(
             &self.ctx,
@@ -125,17 +131,66 @@ impl MontgomeryRing {
         )
     }
 
+    /// A transform kernel for the batch: one block per instance, with the
+    /// parameter block of the transforms, whose scratch is fresh for the
+    /// launch, and `block` in between when the kernel takes one.
+    fn launch_nmul(
+        &self,
+        s: &Arc<CudaStream>,
+        op: Op,
+        frame: &Frame,
+        block: Option<*const c_void>,
+    ) -> Result<(), Error> {
+        let ring = self.nmul.as_ref().expect("a ring of the transform family");
+        let count = frame.count as usize;
+        let words = nmul::scratch(self.shape, op, frame.d);
+        // SAFETY: the kernels write every word of the scratch before they
+        // read it.
+        let scratch = if words > 0 {
+            Some(unsafe { s.alloc::<u32>(words * count) }.map_err(Error::Driver)?)
+        } else {
+            None
+        };
+        let (addr, keep) = match &scratch {
+            Some(x) => {
+                let (a, k) = x.device_ptr(s);
+                (a, Some(k))
+            }
+            None => (0, None),
+        };
+        let mut q = ring.block;
+        q.scratch = addr;
+        q.stride = words as u32;
+        let frame_ptr = (frame as *const Frame).cast::<c_void>().cast_mut();
+        let q_ptr = (&mut q as *mut Nmul).cast::<c_void>();
+        let block_ptr = block.map_or(std::ptr::null_mut(), |p| p.cast_mut());
+        let (mut two, mut three) = ([frame_ptr, q_ptr], [frame_ptr, block_ptr, q_ptr]);
+        let params: &mut [*mut c_void] = if block.is_some() {
+            &mut three
+        } else {
+            &mut two
+        };
+        self.funcs.launch(&self.ctx, s, op, params, count as u32)?;
+        drop(keep);
+        drop(scratch);
+        Ok(())
+    }
+
     /// The same, for a kernel that takes a parameter block after the frame:
     /// `block` is it, a [`Ladder`] or a [`Pow`](crate::sys::Pow) of the
     /// batch.
     pub(crate) fn launch_with<P: Copy>(
         &self,
-        s: &CudaStream,
+        s: &Arc<CudaStream>,
         op: Op,
         frame: &Frame,
         block: Option<&P>,
         padded: usize,
     ) -> Result<(), Error> {
+        if self.nmul.is_some() {
+            let block = block.map(|b| (b as *const P).cast::<c_void>());
+            return self.launch_nmul(s, op, frame, block);
+        }
         let blocks = (padded / self.shape.instances_per_block()) as u32;
         crate::sys::launch(
             &self.ctx,
@@ -174,7 +229,8 @@ impl MontgomeryRing {
 
     /// `out` = a · R^2 / R: a into Montgomery form, by the R^2 mod N of
     /// the ring's modulus (shared by all the instances) or of each
-    /// instance's modulus.
+    /// instance's modulus; in the transform family by one product with
+    /// its own constant (`tomonty`), and the frame's R^2 goes unused.
     pub(crate) fn mul_r2_kernel(
         &self,
         s: &Arc<CudaStream>,
@@ -186,7 +242,12 @@ impl MontgomeryRing {
         let mut frame = self.frame_r2(a.len());
         frame.a = pa;
         frame.r = pr;
-        self.launch(s, Op::Mul, &frame, a.padded())?;
+        let op = if self.nmul.is_some() {
+            Op::ToMonty
+        } else {
+            Op::Mul
+        };
+        self.launch(s, op, &frame, a.padded())?;
         drop((keep_a, keep_r));
         Ok(())
     }

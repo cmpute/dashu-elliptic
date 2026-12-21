@@ -84,6 +84,24 @@ pub enum Error {
     /// A kernel is missing from its module: the build and the crate do not
     /// match.
     KernelNotFound(String),
+    /// A modulus of a ring of the transform family
+    /// ([`Family::Nmul`](crate::shape::Family::Nmul)) shares a factor with
+    /// 2^(b D) - 1, the modulus of its products, so the family cannot
+    /// compute with it.  Another digit size may do
+    /// ([`Shape::nmul`](crate::Shape::nmul)), or a schoolbook shape.
+    TransformNotCoprime {
+        /// Bits in the modulus.
+        bits: usize,
+    },
+    /// The modulus is too small for a shape of the transform family: its
+    /// kernels estimate quotients from the top four digits of N, so N has
+    /// to have four.
+    ModulusTooSmall {
+        /// Bits in the modulus.
+        bits: usize,
+        /// Bits it has to have at least.
+        min_bits: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -133,6 +151,14 @@ impl fmt::Display for Error {
                  or build with a larger DASHU_MONTY_CUDA_LADDER_MAX_L"
             ),
             Error::KernelNotFound(name) => write!(f, "kernel {name} missing from its module"),
+            Error::TransformNotCoprime { bits } => write!(
+                f,
+                "a {bits}-bit modulus shares a factor with 2^(b D) - 1, the modulus of the \
+                 transforms: the transform family cannot compute with it"
+            ),
+            Error::ModulusTooSmall { bits, min_bits } => {
+                write!(f, "a {bits}-bit modulus is below the {min_bits} a shape of the transform family needs")
+            }
         }
     }
 }

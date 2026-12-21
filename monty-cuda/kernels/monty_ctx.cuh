@@ -46,6 +46,8 @@ or (at your option) any later version.  See COPYING.
 #include "frame.h"
 #include "gm/gpu_mont.cuh"
 
+template<int L> struct dmc_lstate;
+
 template<int L, bool SOLO, class G>
 struct dmc_monty
 {
@@ -54,6 +56,8 @@ struct dmc_monty
   uint32_t np0;
   uint32_t limbs;    /* limbs per number = g.tpi * L */
   uint32_t inst;     /* this group's instance */
+  /* what a ladder holds its four numbers in (ladder.cuh) */
+  typedef dmc_lstate<L> state;
 
   /* The modulus of the group's instance, and 2N. */
   GM_DEV void init (const G &gg, const dmc_frame &f)
@@ -108,6 +112,41 @@ struct dmc_monty
 #pragma unroll
     for (int k = 0; k < L; k++)
       r[k] = 0;
+  }
+
+  /* ---- what the ladder loop (ladder.cuh) needs of a context --------------
+     A state S holds the four numbers ax, az, bx, bz of an instance, here
+     in registers. */
+
+  /* The entry state of instance I from the per-instance array. */
+  template<class S>
+  GM_DEV void enter (S &s, const uint32_t *state, uint32_t i) const
+  {
+    const size_t at = (size_t) i * 4 * limbs;
+    load_at (s.ax, state, at);
+    load_at (s.az, state, at + limbs);
+    load_at (s.bx, state, at + 2 * limbs);
+    load_at (s.bz, state, at + 3 * limbs);
+  }
+
+  /* An instance whose scalar is shorter takes its entry state back. */
+  template<class S>
+  GM_DEV void restore (S &s, const uint32_t *state, uint32_t i) const
+  {
+    enter (s, state, i);
+  }
+
+  /* The way out: a reduced below N when `red`, both stored. */
+  template<class S>
+  GM_DEV void exit (uint32_t *rx, uint32_t *rz, uint32_t i, S &s, bool red) const
+  {
+    if (red)
+      {
+        reduce<3> (s.ax, s.ax);
+        reduce<3> (s.az, s.az);
+      }
+    store (rx, i, s.ax);
+    store (rz, i, s.az);
   }
 
   /* ---- the operations of gpu_mont.cuh -------------------------------- */

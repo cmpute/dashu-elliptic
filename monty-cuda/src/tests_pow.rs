@@ -41,7 +41,7 @@ fn effort(bits: usize) -> usize {
 
 /// The exponents of the tests: zero, one, two, the powers of two and their
 /// neighbours at the word boundaries, and random ones.
-fn exponents(rng: &mut Rng, bits: usize) -> Vec<UBig> {
+pub(crate) fn exponents(rng: &mut Rng, bits: usize) -> Vec<UBig> {
     vec![
         UBig::from(0u8),
         one(),
@@ -64,7 +64,7 @@ fn exponents(rng: &mut Rng, bits: usize) -> Vec<UBig> {
 
 /// Runs the power and compares every instance with the host.  `plain` are
 /// the bases as they stand mod N: what the device holds in Montgomery form.
-fn check(
+pub(crate) fn check(
     ring: &MontgomeryRing,
     s: &Arc<CudaStream>,
     a: &MontgomeryBuf<'_>,

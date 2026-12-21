@@ -9,7 +9,7 @@ use dashu_int::ops::BitTest;
 use dashu_int::UBig;
 
 use crate::error::Error;
-use crate::ring::MontgomeryRing;
+use crate::ring::{MontgomeryRing, NmulTables};
 use crate::shape::{self, Shape};
 use crate::sys::{self, ModuleSet};
 
@@ -24,6 +24,8 @@ pub struct Device {
     sms: u32,
     driver: u32,
     modules: Mutex<HashMap<Shape, Arc<ModuleSet>>>,
+    /// The tables of the transform family, by transform length.
+    nmul_tables: Mutex<HashMap<u32, Arc<NmulTables>>>,
 }
 
 impl Device {
@@ -48,6 +50,7 @@ impl Device {
             sms,
             driver,
             modules: Mutex::new(HashMap::new()),
+            nmul_tables: Mutex::new(HashMap::new()),
         })
     }
 
@@ -139,21 +142,46 @@ impl Device {
     /// With `shape` = `None` the shape comes from [`shape::suggest`]: today
     /// the candidate with the fewest threads per number, until the measured
     /// table is in.  An explicit shape must have kernels in this build and
-    /// hold the modulus.
+    /// hold the modulus: one of the transform family
+    /// ([`shape::suggest_nmul`]) makes a ring of that family.
     pub fn ring(&self, modulus: UBig, shape: Option<Shape>) -> Result<MontgomeryRing, Error> {
         if !modulus.bit(0) {
             return Err(Error::EvenModulus);
         }
+        // the constants go up before any kernel runs: the context is bound
+        // here, not only by a launch
+        self.ctx.bind_to_thread().map_err(Error::Driver)?;
         let shape = self.shape_for(modulus.bit_len(), shape)?;
         let funcs = self.module(shape)?;
-        MontgomeryRing::new(
+        let mut ring = MontgomeryRing::new(
             self.ctx.clone(),
             &self.stream,
             modulus,
             shape,
             funcs,
             self.sms,
-        )
+        )?;
+        self.finish(&mut ring)?;
+        Ok(ring)
+    }
+
+    /// The constants of the transform family, when the shape is of it.
+    fn finish(&self, ring: &mut MontgomeryRing) -> Result<(), Error> {
+        if ring.shape().family() == Some(shape::Family::Nmul) {
+            let tables = self.nmul_tables(ring.shape().nmul_lg())?;
+            ring.build_nmul(&self.stream, &tables)?;
+        }
+        Ok(())
+    }
+
+    fn nmul_tables(&self, lg: u32) -> Result<Arc<NmulTables>, Error> {
+        let mut cache = self.nmul_tables.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = cache.get(&lg) {
+            return Ok(Arc::clone(t));
+        }
+        let t = Arc::new(NmulTables::new(&self.stream, lg)?);
+        cache.insert(lg, Arc::clone(&t));
+        Ok(t)
     }
 
     /// A ring whose instances have a modulus each: instance i computes with
@@ -174,6 +202,9 @@ impl Device {
         moduli: &[UBig],
         shape: Option<Shape>,
     ) -> Result<MontgomeryRing, Error> {
+        // the constants go up before any kernel runs: the context is bound
+        // here, not only by a launch
+        self.ctx.bind_to_thread().map_err(Error::Driver)?;
         if moduli.is_empty() {
             return Err(Error::EmptyBatch);
         }
@@ -186,22 +217,31 @@ impl Device {
             return self.ring(moduli[0].clone(), Some(shape));
         }
         let funcs = self.module(shape)?;
-        MontgomeryRing::new_per_modulus(
+        let mut ring = MontgomeryRing::new_per_modulus(
             self.ctx.clone(),
             &self.stream,
             moduli.to_vec(),
             shape,
             funcs,
             self.sms,
-        )
+        )?;
+        self.finish(&mut ring)?;
+        Ok(ring)
     }
 
-    /// Every shape this build has kernels for.
+    /// Every schoolbook shape this build has kernels for; those of the
+    /// transform family are [`shape::compiled_nmul`].
     pub fn shapes(&self) -> Vec<Shape> {
         shape::compiled()
     }
 
+    /// The kernels of the variant behind a shape: the shapes of one
+    /// transform length share theirs, whatever their digit bits.
     pub(crate) fn module(&self, shape: Shape) -> Result<Arc<ModuleSet>, Error> {
+        let shape = match shape.family() {
+            Some(shape::Family::Nmul) => Shape::nmul(shape.nmul_lg(), 0),
+            _ => shape,
+        };
         let mut modules = self.modules.lock().unwrap_or_else(|e| e.into_inner());
         match modules.get(&shape) {
             Some(m) => Ok(Arc::clone(m)),

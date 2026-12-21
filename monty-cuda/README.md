@@ -1,8 +1,8 @@
 # dashu-monty-cuda
 
-dashu-int `monty` 模块的 CUDA 批量后端：一批数在 GPU 上同时做 Montgomery 模乘、模加这类运算，模数和数值进出库都用 `dashu_int::UBig`。设备端算术来自 GMP-ECM 的 GPU stage 1 分支（`kernels/gm/gpu_mont.cuh`，原样 vendor）。
+dashu-int `monty` 模块的 CUDA 批量后端：一批数在 GPU 上同时做 Montgomery 模乘、模加这类运算，模数和数值进出库都用 `dashu_int::UBig`。设备端算术来自 GMP-ECM 的 GPU stage 1 分支（`kernels/gm/gpu_mont.cuh` 是 schoolbook 的 Montgomery 乘，`kernels/gm/gpu_nmul.cuh` 是数论变换的乘，都原样 vendor）。
 
-状态：M0 到 M4 完成（见 [PLAN.md](PLAN.md)）。有逐元素运算、模幂、两种曲线的梯乘（Montgomery 曲线给 ECM，短 Weierstrass 曲线给 ECPP）、主机侧的数论收尾，以及 ECM、ECPP 两个示例。M4 之后的效果评估已在空闲的 L20 上做完（[PLAN.md](PLAN.md) 的 13.6），跨模数合批也加了（13.7）；模幂内核的测量在 13.8；M5 的运行时选型基准还没做。
+状态：M0 到 M4 完成（见 [PLAN.md](PLAN.md)）。有逐元素运算、模幂、两种曲线的梯乘（Montgomery 曲线给 ECM，短 Weierstrass 曲线给 ECPP）、主机侧的数论收尾，以及 ECM、ECPP 两个示例。M4 之后的效果评估已在空闲的 L20 上做完（[PLAN.md](PLAN.md) 的 13.6），跨模数合批也加了（13.7）；模幂内核的测量在 13.8；变换族（数论变换的乘法，14300 到 81884 位）在 13.9；M5 的运行时选型基准还没做。
 
 ## 模型
 
@@ -90,11 +90,33 @@ let passes: Vec<bool> = ring.to_ubig(&stream, &powers)?.iter().map(|p| *p == one
 - 时间是一条链的延迟：批量不大时总时间和批量无关（4096 位上 1 个和 256 个实例都是 27 ms），批量上去了才涨。形状要按延迟选，和按单次乘法的吞吐选（`shape::suggest`）不一样：只做模幂的 ring 用 `shape::suggest_pow(位数)`（每线程最多 7 个 limb），1024 位 1.8 ms 对默认形状的 2.5 ms，4096 位 27 ms 对 37 ms，20000 位 1.29 s 对 1.58 s。主机版 `host::pow_mod` 还在，给单个数和收尾用。
 - **划不划算看位数和批量。** 一条链的延迟在 1024 位和 4096 位还比主机单核慢（L20 对 dashu：1.8 ms 对 0.36 ms，27 ms 对 19 ms），20000 位起比单核快（1.29 s 对 1.8 s）；所以小位数要一批里实例够多，才赢过整台主机。64 个一批：1024 位 24 核的主机快 1.2 倍，4096 位 GPU 快 1.9 倍，20000 位 GPU 快 3.7 倍。256 个一批：3.2 倍、7.4 倍、12 倍。满形状时 15 到 25 倍。超过 18428 位时 `suggest_pow` 的形状只适合一百多个实例以内的批量，再大用 `shape::suggest` 的。数和读法见 PLAN.md 的 13.8，`cargo run --release --example pow_bench` 可以重量。
 
+## 变换族
+
+14300 位以上，乘法可以走数论变换（上游的 `gpu_nmul.cuh`）：一批数变成 2^lg 个带符号的 b 位数字，乘积是数字的循环和负循环卷积。这是第四个内核族，`shape::Family::Nmul`，形状 `Shape::nmul(lg, b)`，lg 取 10、11、12，一块线程算一个实例。
+
+```rust
+use dashu_monty_cuda::{shape, Device, UBig};
+
+let dev = Device::new(0)?;
+let stream = dev.default_stream();
+
+// 素性筛的一批候选：每个候选一个模数，各算 2^(N-1) mod N
+let shape = shape::suggest_nmul(candidates[0].bit_len()).expect("the build holds this size");
+let ring = dev.ring_per_modulus(&candidates, shape)?;   // 不互素的候选报 TransformNotCoprime
+let powers = ring.pow(&stream, &ring.from_ubig(&stream, &vec![UBig::from(2u8); candidates.len()])?, &exps)?;
+```
+
+- `shape::suggest_nmul(bits)` 给能装下这个位数的最短的变换、最小的 b；`shape::compiled_nmul()` 是构建里的全部形状。运算和别的族一样（逐元素、`pow`、两种 `ladder`），但只有融合的 `pow` 和 `ladder` 快：逐元素的 `mul` 要进出数字域，比 schoolbook 的慢。
+- **模数必须和 B^D − 1 互素**（B = 2^b，D 是变换长度）。3、5、17、257 整除它，所以随机的奇数有一半不行；大素数实际上不会撞上。`shape.nmul_coprime(n)` 判断，不互素的模数建 ring 返回 `Error::TransformNotCoprime`；换一个 b（`Shape::nmul`）或者换回 schoolbook 的形状。
+- **哪个族快要看位数和批量**（L20 空闲时量的，PLAN.md 的 13.9）。模幂，192 个一批：16384 位持平（0.94 对 0.97 s），20480 位 1.5 倍，32768 位 3.5 倍，81884 位 5.8 倍；64 个以内 16384 位就快 1.4 倍。Weierstrass 梯乘一条曲线：16384 位 5.9 对 9.0 s，49152 位 32 对 95 s。81885 位以上变换族没有，仍是 schoolbook。
+- 一个 ring 装的实例比 schoolbook 少（模幂 644 / 368 / 92，梯乘 368 / 184 / 92，按 lg 10 / 11 / 12），超过 `capacity()` 的批要分波；建 ring 也贵一个量级（一个模数 1 到 9 ms，192 个 27 到 210 ms）。
+- `cargo run --release --example pow_bench` 和 `ladder_bench` 可以重量：`DASHU_MONTY_CUDA_BENCH_BITS=16384,20480,24572,32768,49152,65536,81884`，梯乘用 `..._NOHOST=1`、`..._COUNTS=1,64`、`..._REPS=1`。
+
 ## 构建
 
-需要 CUDA 工具包的 nvcc。`build.rs` 为每个（内核族，每线程 limb 数）变体编一个 fatbin，编进 crate：默认 `full` 档 69 个变体，覆盖到 98300 bit。
+需要 CUDA 工具包的 nvcc。`build.rs` 为每个（内核族，每线程 limb 数，或变换长度）变体编一个 fatbin，编进 crate：默认 `full` 档 72 个变体，覆盖到 98300 bit。
 
-梯乘内核占编译时间的大头：编进全部 69 个变体要两分多钟、嵌入 79.9 MB。所以默认只给 L ≤ 16 的 47 个变体编梯乘（这个范围内 ptxas 基本不溢出），full 档约 70 秒、51.1 MB（模幂内核每个变体都有，按窗口展开，占其中约 27 MB），`min` 档更小（加模幂内核之前量的是 40 秒、13.3 MB）。
+梯乘内核占编译时间的大头：schoolbook 的 69 个变体全编梯乘要两分多钟、嵌入 79.9 MB。所以默认只给 L ≤ 16 的 47 个变体编梯乘（这个范围内 ptxas 基本不溢出），变换族的 3 个都有；full 档约 70 秒、57.5 MB（模幂内核每个变体都有，按窗口展开，占其中约 27 MB），`min` 档更小。
 
 | 环境变量 | 含义 | 默认 |
 |---|---|---|
@@ -129,7 +151,7 @@ let ys = ring.to_ubig(&stream, &b)?;              // 回到 [0, N)
 
 ### 形状
 
-一个数有 n 个 32 位 limb，由 TPI 个线程各持 L 个（`Shape`）。L 在编译期定，TPI 是运行时参数，所以模数不需要预设位宽：solo（TPI = 1）到 28 limb，warp（TPI = 2…32）到 768 limb，wide（TPI = 64、128）到 3072 limb，也就是 98300 bit。
+一个数有 n 个 32 位 limb，由 TPI 个线程各持 L 个（`Shape`）。L 在编译期定，TPI 是运行时参数，所以模数不需要预设位宽：solo（TPI = 1）到 28 limb，warp（TPI = 2…32）到 768 limb，wide（TPI = 64、128）到 3072 limb，也就是 98300 bit。变换族的形状是另一种：`tpi` 是 D/8（128、256、512），`l` 是每个数字的位数，一个实例一块。
 
 不指定形状时按 `shape::suggest` 选，这条规则是在 L20 上量 Montgomery 乘的吞吐后拟合的（见 PLAN.md 的实现记录）。它按模乘的吞吐选。梯乘在批量小时看的是单条曲线的延迟，空闲 L20 上量到（PLAN.md 的 13.6）：延迟最优的是每线程 5 个 limb 左右的形状，默认形状已经是前 3 名，4096 bit 以下把线程数翻倍、L 减半还能快 11% 到 25%。要这一点的话传 `Some(shape)` 覆盖。
 
@@ -164,7 +186,7 @@ DASHU_MONTY_CUDA_TEST_GPU=1 cargo test             # 加上 GPU 测试（兼容�
 DASHU_MONTY_CUDA_TEST_DEVICE=1 ...                 # 指定第几块 GPU
 ```
 
-GPU 测试对每个编出的（族，L，TPI）组合，用占满容量的模数和贴着边界的值（N−1、N、2N−1、…、4N−1）逐项对照主机。梯乘对照用 dashu 写的主机 x-only 梯乘，Weierstrass 的还对照带 y 坐标的仿射点乘法；批量大小取 1、块大小以下、非整块、超过 `ladder_capacity()` 几种。模幂对照 dashu 的 Montgomery 幂（`host::pow_mod`）：全部编译形状、三个级别的底、跨字边界的各种指数、各种批量长度、逐实例模数，以及一批候选的费马测试。
+GPU 测试对每个编出的（族，L，TPI）组合（变换族是每个 lg 和 b 的两端），用占满容量的模数和贴着边界的值（N−1、N、2N−1、…、4N−1）逐项对照主机。梯乘对照用 dashu 写的主机 x-only 梯乘，Weierstrass 的还对照带 y 坐标的仿射点乘法；批量大小取 1、块大小以下、非整块、超过 `ladder_capacity()` 几种。模幂对照 dashu 的 Montgomery 幂（`host::pow_mod`）：全部编译形状、三个级别的底、跨字边界的各种指数、各种批量长度、逐实例模数，以及一批候选的费马测试。
 
 和 GMP-ECM 的交叉验证需要它的可执行文件，所以是一个默认不跑的测试：先手工跑一次参考实现得到 stage 1 残数文件，再
 

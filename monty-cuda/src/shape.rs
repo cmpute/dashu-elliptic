@@ -4,16 +4,33 @@
 //! limbs each.  L is fixed when the kernels are built; TPI is a run-time
 //! argument of the warp and wide kernels.  A [`Shape`] is one (TPI, L).
 //!
+//! The transform family ([`Family::Nmul`]) is the exception: its numbers
+//! are digits, a whole block of threads holds one, and L is the bits of a
+//! digit ([`Shape::nmul`]).
+//!
 //! Everything here is host-side arithmetic on the build's variant table;
 //! nothing needs a GPU.
 
 use std::fmt;
+
+use dashu_int::UBig;
 
 use crate::sys::VARIANTS;
 
 /// The number has to stay this far below 2^(32n): the lazy products of the
 /// kernels are correct for 16N <= 2^(32n).
 pub const SPARE_BITS: usize = 4;
+
+/// How far the numbers of the transform family stay below B^D, in bits:
+/// the products of gpu_nmul.cuh are correct for B^D >= 2^10 N
+/// (`NM_SPARE_BITS` there).
+pub const NMUL_SPARE_BITS: usize = 10;
+
+/// The digit bits a transform of length 2^`lg` takes (`b`), from lg + 4 to
+/// (53 - lg) / 2 (`NM_BMIN`, `NM_BMAX` in kernels/gpu_nmul.cuh).
+pub fn nmul_b_range(lg: u32) -> std::ops::RangeInclusive<u32> {
+    lg + 4..=(53 - lg) / 2
+}
 
 /// Threads per instance (1, 2, …, 32, 64 or 128) and limbs per thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -22,10 +39,13 @@ pub struct Shape {
     pub tpi: u32,
     /// 32-bit limbs of the number in each of them.
     pub l: u32,
+    /// Set for the transform family, whose TPI is also a schoolbook TPI
+    /// (128), or none of them (256, 512).
+    family: Option<Family>,
 }
 
 /// Which kernels run a shape.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Family {
     /// TPI = 1: one thread per number, no communication.
     Solo,
@@ -33,16 +53,24 @@ pub enum Family {
     Warp,
     /// TPI = 64 or 128: whole warps of a block, shared memory.
     Wide,
+    /// The transform family on kernels/gpu_nmul.cuh: a number is 2^lg
+    /// digits of `l` bits, and one block of 2^lg / 8 threads holds it.
+    /// See [`Shape::nmul`].
+    Nmul,
 }
 
 impl Family {
-    /// The family of kernels that runs `tpi` threads per instance.
-    pub fn of_tpi(tpi: u32) -> Option<Family> {
-        match tpi {
-            1 => Some(Family::Solo),
-            2..=32 if tpi.is_power_of_two() => Some(Family::Warp),
-            64 | 128 => Some(Family::Wide),
-            _ => None,
+    /// The schoolbook family of kernels that runs `tpi` threads per
+    /// instance: the transform family's shapes are made by [`Shape::nmul`].
+    pub const fn of_tpi(tpi: u32) -> Option<Family> {
+        if tpi == 1 {
+            Some(Family::Solo)
+        } else if tpi >= 2 && tpi <= 32 && tpi.is_power_of_two() {
+            Some(Family::Warp)
+        } else if tpi == 64 || tpi == 128 {
+            Some(Family::Wide)
+        } else {
+            None
         }
     }
 
@@ -52,6 +80,7 @@ impl Family {
             Family::Solo => &[1],
             Family::Warp => &[2, 4, 8, 16, 32],
             Family::Wide => &[64, 128],
+            Family::Nmul => &[128, 256, 512],
         }
     }
 
@@ -61,6 +90,7 @@ impl Family {
             Family::Solo => 's',
             Family::Warp => 'w',
             Family::Wide => 'W',
+            Family::Nmul => 'n',
         }
     }
 }
@@ -68,18 +98,68 @@ impl Family {
 impl Shape {
     /// The shape of `tpi` threads per instance and `l` limbs per thread.
     pub const fn new(tpi: u32, l: u32) -> Shape {
-        Shape { tpi, l }
+        Shape {
+            tpi,
+            l,
+            family: Family::of_tpi(tpi),
+        }
+    }
+
+    /// A shape of the transform family: the numbers are 2^`lg` digits of
+    /// `b` bits, and a block of 2^`lg` / 8 threads holds one, so `tpi` is
+    /// 2^`lg` / 8 and `l` is `b`.  A number has floor((2^lg b - 10) / 32)
+    /// limbs in the buffers of the crate.
+    ///
+    /// The shape has kernels when the build has the transform length
+    /// ([`nmul_lgs`]) and `b` is in [`nmul_b_range`]: [`is_compiled`] says.
+    /// [`suggest_nmul`] picks one for a modulus.
+    ///
+    /// # Panics
+    ///
+    /// In debug builds, when `lg` is below 3.
+    pub const fn nmul(lg: u32, b: u32) -> Shape {
+        debug_assert!(lg >= 3);
+        Shape {
+            tpi: 1 << (lg - 3),
+            l: b,
+            family: Some(Family::Nmul),
+        }
+    }
+
+    /// The log2 of the transform length of a shape of the transform family.
+    pub const fn nmul_lg(self) -> u32 {
+        self.tpi.trailing_zeros() + 3
+    }
+
+    /// The digit bits of a shape of the transform family: its `l`.
+    pub const fn nmul_b(self) -> u32 {
+        self.l
+    }
+
+    /// Whether a ring of the transform family on this shape can compute
+    /// with `n`: n has to be coprime to 2^(b·2^lg) - 1, the modulus of the
+    /// products.  That number is divisible by 3, 5, 17 and 257 (among
+    /// others), so a number taken at random has only even odds; a large
+    /// prime or a product of large ones is coprime to it for all practical
+    /// purposes.  [`Device::ring`](crate::Device::ring) refuses the others
+    /// with [`Error::TransformNotCoprime`](crate::Error::TransformNotCoprime).
+    pub fn nmul_coprime(self, n: &UBig) -> bool {
+        !crate::nmul::shares_factor(n, self.nmul_lg(), self.nmul_b())
     }
 
     /// The family of kernels that runs this shape, or None if `tpi` is not
     /// one a family knows.
-    pub fn family(self) -> Option<Family> {
-        Family::of_tpi(self.tpi)
+    pub const fn family(self) -> Option<Family> {
+        self.family
     }
 
-    /// Limbs in a number: TPI · L.
+    /// Limbs in a number: TPI · L; for the transform family what 2^lg
+    /// digits of `l` bits leave above 2^10 N.
     pub const fn limbs(self) -> usize {
-        (self.tpi * self.l) as usize
+        match self.family {
+            Some(Family::Nmul) => (self.tpi as usize * 8 * self.l as usize - NMUL_SPARE_BITS) / 32,
+            _ => (self.tpi * self.l) as usize,
+        }
     }
 
     /// The largest modulus this shape holds, in bits.
@@ -87,9 +167,13 @@ impl Shape {
         32 * self.limbs() - SPARE_BITS
     }
 
-    /// How many instances a block of 128 threads holds.
+    /// How many instances a block of 128 threads holds: one for the
+    /// transform family, whose block is the instance.
     pub const fn instances_per_block(self) -> usize {
-        128 / self.tpi as usize
+        match self.family {
+            Some(Family::Nmul) => 1,
+            _ => 128 / self.tpi as usize,
+        }
     }
 
     /// The instance count of a batch of `count` instances, padded to whole
@@ -100,9 +184,10 @@ impl Shape {
 }
 
 impl fmt::Display for Shape {
-    /// The shape as in kernel names: `s8`, `w12`, `W16`.
+    /// The shape as in kernel names: `s8`, `w12`, `W16`, `n10`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.family() {
+        match self.family {
+            Some(Family::Nmul) => write!(f, "n{}", self.nmul_lg()),
             Some(fam) => write!(f, "{}{}", fam.letter(), self.l),
             None => write!(f, "{}:{}", self.tpi, self.l),
         }
@@ -114,10 +199,12 @@ pub fn min_limbs(bits: usize) -> usize {
     (bits + SPARE_BITS).div_ceil(32)
 }
 
-/// Every shape the build has kernels for, by family then L.
+/// Every schoolbook shape the build has kernels for, by family then L;
+/// those of the transform family are [`compiled_nmul`].
 pub fn compiled() -> Vec<Shape> {
     let mut shapes: Vec<Shape> = VARIANTS
         .iter()
+        .filter(|v| v.family < 3)
         .flat_map(|v| {
             match v.family {
                 0 => &[1u32][..],
@@ -132,15 +219,38 @@ pub fn compiled() -> Vec<Shape> {
     shapes
 }
 
+/// The transform lengths of the build, as their log2, increasing.
+pub fn nmul_lgs() -> Vec<u32> {
+    let mut lgs: Vec<u32> = VARIANTS
+        .iter()
+        .filter(|v| v.family == 3)
+        .map(|v| v.l)
+        .collect();
+    lgs.sort_unstable();
+    lgs.dedup();
+    lgs
+}
+
+/// Every shape of the transform family the build has kernels for: one per
+/// transform length and digit size, increasing.
+pub fn compiled_nmul() -> Vec<Shape> {
+    let mut shapes: Vec<Shape> = nmul_lgs()
+        .into_iter()
+        .flat_map(|lg| nmul_b_range(lg).map(move |b| Shape::nmul(lg, b)))
+        .collect();
+    shapes.sort_unstable();
+    shapes
+}
+
 /// Whether the build has the ladder kernels for this shape: they are
 /// built for at most [`ladder_max_l`] limbs per thread, where they fit in
 /// registers.  A shape without them does everything but
 /// [`MontgomeryRing::ladder`](crate::MontgomeryRing::ladder).
 pub fn has_ladders(shape: Shape) -> bool {
     shape.family().is_some()
-        && VARIANTS
-            .iter()
-            .any(|v| v.family == family_index(shape.family()) && v.l == shape.l && v.ladders)
+        && VARIANTS.iter().any(|v| {
+            v.family == family_index(shape.family()) && v.l == variant_l(shape) && v.ladders
+        })
 }
 
 /// The largest L the ladder kernels were built for (`const` from the build:
@@ -149,12 +259,28 @@ pub const fn ladder_max_l() -> u32 {
     crate::sys::LADDER_MAX_L
 }
 
-/// Whether the build has kernels for this shape.
+/// Whether the build has kernels for this shape: for the transform family,
+/// its transform length is built and its digit bits are in
+/// [`nmul_b_range`].
 pub fn is_compiled(shape: Shape) -> bool {
+    let digits_ok = match shape.family() {
+        Some(Family::Nmul) => nmul_b_range(shape.nmul_lg()).contains(&shape.nmul_b()),
+        _ => true,
+    };
     shape.family().is_some()
+        && digits_ok
         && VARIANTS
             .iter()
-            .any(|v| v.family == family_index(shape.family()) && v.l == shape.l)
+            .any(|v| v.family == family_index(shape.family()) && v.l == variant_l(shape))
+}
+
+/// Whether the power kernel of the transform family keeps the table of
+/// powers as hats (the transforms of its entries) or as digits: the same
+/// rule as the kernel's (`dmc_nm_pow_table` in kernels/nmul_kernels.cuh),
+/// which sizes its scratch by it.  Measured on an L20: the hats are the
+/// faster from LG 11 on, the digits at LG 10.
+pub const fn pow_table_hats(lg: u32) -> bool {
+    lg >= 11
 }
 
 /// The window of the power kernel of the shape's variant: the bits of the
@@ -164,29 +290,52 @@ pub fn pow_window(shape: Shape) -> Option<u32> {
     let family = family_index(shape.family());
     VARIANTS
         .iter()
-        .find(|v| v.family == family && v.l == shape.l)
+        .find(|v| v.family == family && v.l == variant_l(shape))
         .map(|v| v.pow_w)
 }
 
-/// The family as the build's variant table numbers it (3 for none).
+/// The L of the build's variant behind a shape: its own, or for the
+/// transform family the log2 of its transform length.
+pub(crate) fn variant_l(shape: Shape) -> u32 {
+    match shape.family() {
+        Some(Family::Nmul) => shape.nmul_lg(),
+        _ => shape.l,
+    }
+}
+
+/// The family as the build's variant table numbers it (4 for none).
 pub(crate) fn family_index(family: Option<Family>) -> u32 {
     match family {
         Some(Family::Solo) => 0,
         Some(Family::Warp) => 1,
         Some(Family::Wide) => 2,
-        None => 3,
+        Some(Family::Nmul) => 3,
+        None => 4,
     }
 }
 
-/// The largest modulus any compiled shape holds, in bits.
+/// The largest modulus the schoolbook shapes hold, in bits: those that
+/// [`suggest`] and its company pick from.  The transform family's is
+/// [`nmul_max_bits`].
 pub fn max_bits() -> usize {
     VARIANTS
         .iter()
+        .filter(|v| v.family < 3)
         .map(|v| match v.family {
             0 => Shape::new(1, v.l),
             1 => Shape::new(32, v.l),
             _ => Shape::new(128, v.l),
         })
+        .map(|s| s.max_bits())
+        .max()
+        .unwrap_or(0)
+}
+
+/// The largest modulus a shape of the transform family holds, in bits (0
+/// when the build has none).
+pub fn nmul_max_bits() -> usize {
+    compiled_nmul()
+        .iter()
         .map(|s| s.max_bits())
         .max()
         .unwrap_or(0)
@@ -227,6 +376,7 @@ fn max_l(family: Family) -> usize {
         Family::Solo => 0,
         Family::Warp => 1,
         Family::Wide => 2,
+        Family::Nmul => 3,
     };
     VARIANTS
         .iter()
@@ -336,6 +486,23 @@ pub fn suggest_pow(bits: usize) -> Option<Shape> {
         .or_else(|| suggest(bits))
 }
 
+/// The shape of the transform family ([`Family::Nmul`]) for a modulus of
+/// `bits` bits: the shortest transform of the build whose digits hold it,
+/// with the fewest bits a digit; None if the build has none that holds the
+/// modulus.
+///
+/// This is the rule of the reference implementation (`nm_shape` in the
+/// upstream file), not a timing.  [`suggest`], [`suggest_pow`] and
+/// [`suggest_ladder`] keep to the schoolbook shapes until the transform
+/// family is measured against them.
+pub fn suggest_nmul(bits: usize) -> Option<Shape> {
+    nmul_lgs().into_iter().find_map(|lg| {
+        nmul_b_range(lg)
+            .map(|b| Shape::nmul(lg, b))
+            .find(|shape| shape.max_bits() >= bits)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +529,8 @@ mod tests {
         assert_eq!(Shape::new(4, 12).to_string(), "w12");
         assert_eq!(Shape::new(2, 7).to_string(), "w7");
         assert_eq!(Shape::new(3, 7).to_string(), "3:7");
+        assert_eq!(Shape::nmul(11, 17).family(), Some(Family::Nmul));
+        assert_eq!(Shape::nmul(11, 17).to_string(), "n11");
     }
 
     #[test]
@@ -471,8 +640,95 @@ mod tests {
     }
 
     #[test]
+    fn nmul_shapes_follow_the_build() {
+        let all = compiled_nmul();
+        let lgs = nmul_lgs();
+        assert!(!lgs.is_empty());
+        for lg in [3, 9, 13] {
+            if !lgs.contains(&lg) {
+                assert!(!is_compiled(Shape::nmul(lg, lg + 4)));
+            }
+        }
+        for &lg in &lgs {
+            for b in nmul_b_range(lg) {
+                let s = Shape::nmul(lg, b);
+                assert!(is_compiled(s), "{s:?}");
+                assert!(all.contains(&s));
+                assert_eq!(s.family(), Some(Family::Nmul));
+                assert_eq!(s.nmul_lg(), lg);
+                assert_eq!(s.nmul_b(), b);
+                assert_eq!(s.tpi, 1 << (lg - 3));
+                // a number: what 2^lg digits of b bits leave above 2^10 N
+                assert_eq!(
+                    s.limbs(),
+                    ((1usize << lg) * b as usize - NMUL_SPARE_BITS) / 32
+                );
+                assert_eq!(s.max_bits(), 32 * s.limbs() - SPARE_BITS);
+                // so B^D is at least 2^14 N, and R = 2^(32 limbs) at least 16 N
+                assert!(s.max_bits() + 14 <= (1usize << lg) * b as usize, "{s:?}");
+                assert_eq!(s.instances_per_block(), 1);
+                assert_eq!(s.pad(7), 7);
+                assert_eq!(s.to_string(), format!("n{lg}"));
+                assert_ne!(compiled().iter().find(|c| **c == s), Some(&s));
+                assert!((1..=4).contains(&pow_window(s).unwrap()), "{s}");
+            }
+            // digit sizes outside the range have no kernels
+            assert!(!is_compiled(Shape::nmul(lg, lg + 3)));
+            assert!(!is_compiled(Shape::nmul(lg, (53 - lg) / 2 + 1)));
+        }
+        assert!(all.windows(2).all(|w| w[0] < w[1]));
+        assert!(all.windows(2).all(|w| w[0].nmul_lg() <= w[1].nmul_lg()));
+        assert_eq!(nmul_max_bits(), all.last().unwrap().max_bits());
+
+        // the schoolbook list is not touched, nor the schoolbook suggestions
+        assert!(compiled().iter().all(|s| s.family() != Some(Family::Nmul)));
+        for bits in [1, 1000, 16384, 65536] {
+            for s in [suggest(bits), suggest_pow(bits), suggest_ladder(bits)]
+                .into_iter()
+                .flatten()
+            {
+                assert_ne!(s.family(), Some(Family::Nmul));
+            }
+        }
+
+        // the shortest transform, the fewest digit bits
+        let first = lgs[0];
+        let top = lgs[lgs.len() - 1];
+        assert_eq!(suggest_nmul(1), Some(Shape::nmul(first, first + 4)));
+        assert_eq!(
+            suggest_nmul(nmul_max_bits()),
+            Some(Shape::nmul(top, (53 - top) / 2))
+        );
+        assert_eq!(suggest_nmul(nmul_max_bits() + 1), None);
+        assert_eq!(suggest_nmul(usize::MAX), None);
+        for bits in [14300, 14301, 16384, 32768, 49152, 65536] {
+            if let Some(s) = suggest_nmul(bits) {
+                assert!(is_compiled(s) && s.max_bits() >= bits, "{bits} bits: {s:?}");
+                // a shorter transform of the build does not hold it
+                for &lg in &lgs {
+                    if lg < s.nmul_lg() {
+                        let best = Shape::nmul(lg, (53 - lg) / 2);
+                        assert!(best.max_bits() < bits, "{bits} bits: {best:?}");
+                    }
+                }
+            }
+        }
+        // the default build: LG 10 to 12, 14300 to 81884 bits
+        if lgs == [10, 11, 12] {
+            assert_eq!(all.len(), 8 + 7 + 5);
+            assert_eq!(nmul_max_bits(), 81884);
+            assert_eq!(Shape::nmul(10, 14).max_bits(), 14300);
+            assert_eq!(suggest_nmul(16348), Some(Shape::nmul(10, 16)));
+            assert_eq!(suggest_nmul(16349), Some(Shape::nmul(10, 17)));
+            assert_eq!(suggest_nmul(16384), Some(Shape::nmul(10, 17)));
+            assert_eq!(suggest_nmul(32768), Some(Shape::nmul(11, 17)));
+            assert_eq!(suggest_nmul(65536), Some(Shape::nmul(12, 17)));
+        }
+    }
+
+    #[test]
     fn pow_windows_are_the_builds_variants() {
-        for s in compiled() {
+        for s in compiled().into_iter().chain(compiled_nmul()) {
             assert!((1..=4).contains(&pow_window(s).unwrap()), "{s}");
         }
         assert_eq!(pow_window(Shape::new(3, 4)), None);

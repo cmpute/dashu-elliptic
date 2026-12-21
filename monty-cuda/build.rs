@@ -5,6 +5,10 @@
 //! still JIT it).  The kernels are loaded at run time through the CUDA
 //! driver; nothing is linked.
 //!
+//! The families are solo, warp and wide (the schoolbook kernels of
+//! gpu_mont.cuh, L the limbs a thread holds) and the transform family
+//! (kernels/nmul_kernels.cuh), whose L is the log2 of the transform length.
+//!
 //! Environment:
 //!
 //! - `DASHU_MONTY_CUDA_ARCH`: target architectures, `89` or several
@@ -16,6 +20,10 @@
 //!   built for (default 16; 0 for none).
 //! - `DASHU_MONTY_CUDA_POW_W`: the window of the power kernels, for every
 //!   variant: 1 to 4 (default: what [`pow_window`] picks for the variant).
+//!
+//! The transform family is in both profiles, whatever the ladder limit;
+//! its ladder kernels follow the limit like the others' (its L is 10 to
+//! 12, so the default build has them).
 
 use std::collections::VecDeque;
 use std::env;
@@ -52,10 +60,17 @@ fn pow_window(family: u8, l: u32) -> u32 {
     }
 }
 
-/// The variants of a profile as (family, L): family 0 is solo, 1 warp, 2 wide.
+/// The transform lengths of the transform family, as their log2: 1024 to
+/// 4096 digits, one block of D / 8 threads an instance.  LG 10 to 12 take
+/// moduli from 14300 to 81884 bits (kernels/nmul_kernels.cuh).
+pub const NMUL_LGS: &[u32] = &[10, 11, 12];
+
+/// The variants of a profile as (family, L): family 0 is solo, 1 warp, 2
+/// wide, 3 the transform family.
 ///
 /// `min` stops at L = 16 and leaves out the wide family; `full` covers the
-/// ranges of the reference kernels (solo: odd L only up to 16).
+/// ranges of the reference kernels (solo: odd L only up to 16).  The
+/// transform family is in both.
 fn variants(profile: &str) -> Vec<(u8, u32)> {
     let (solo_max, warp_max, wide) = match profile {
         "min" => (16, 16, false),
@@ -72,6 +87,7 @@ fn variants(profile: &str) -> Vec<(u8, u32)> {
     if wide {
         v.extend((2..=warp_max).map(|l| (2, l)));
     }
+    v.extend(NMUL_LGS.iter().map(|&l| (3, l)));
     v
 }
 
@@ -80,6 +96,7 @@ fn family_letter(family: u8) -> &'static str {
         0 => "s",
         1 => "w",
         2 => "W",
+        3 => "n",
         _ => unreachable!(),
     }
 }

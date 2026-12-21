@@ -24,6 +24,24 @@ This crate contains code from other projects:
    operations and the bounds table unchanged.
    License: GNU General Public License, version 3 or later.
 
+3. kernels/gm/gpu_nmul.cuh
+   Products modulo a general N by number-theoretic transforms of the
+   numbers themselves (prime95 style): the transforms in shared memory,
+   the Montgomery product with R = B^D - 1, and the conversions between
+   limbs and digits.
+   Copyright 2026 Greg Childers.
+   From the same repository and commit, file gpu_nmul.cuh: its lines 1-864
+   (the device part), unchanged, followed by the file's closing #endif
+   (its last line).  The host part of the upstream file, which builds the
+   tables with GMP, is left out; src/nmul.rs computes the tables instead.
+   SHA-256 of the upstream file:
+   78a94b5ca32672183a3f69763216c52e8eeca53720909fa7cf58748428de906b
+   SHA-256 of upstream lines 1-864:
+   3abb8096de015e93a4815559c0cbf3df6654e76d73d8907745764946849f1a62
+   SHA-256 of this file:
+   2afde0e1091125cafd6b4db3f0a9991a3b23ac176c9b57eae2e21e815e38ec3e
+   License: GNU General Public License, version 3 or later.
+
 The rest of the crate is original to dashu-monty-cuda: kernels/frame.h,
 kernels/monty_ctx.cuh (the reduction, the zero test, the select and the
 memory access on top of gpu_mont.cuh), kernels/elementwise.cuh,
@@ -32,7 +50,10 @@ reference's conventions: the state (aX, aZ, bX, bZ) and the entry
 (P, 2P)), kernels/ladder_weier.cuh (the x-only ladder on a short
 Weierstrass curve, which GMP-ECM does not have), kernels/pow.cuh (the
 modular power: square and multiply, the factor chosen by a select),
-kernels/inst.cu, build.rs and everything under src/.
+kernels/nmul_kernels.cuh and kernels/nmul_inst.cuh (the kernels of the
+transform family built on gpu_nmul.cuh: the context of an instance, the
+halving, the elementwise operations, the power and the ladders on digit
+vectors), kernels/inst.cu, build.rs and everything under src/.
 
 Dependencies (not included): dashu-int and dashu-base (MIT OR Apache-2.0),
 cudarc (MIT OR Apache-2.0), the CUDA toolkit (NVIDIA license; only nvcc is

@@ -31,7 +31,7 @@ fn small(v: u32) -> UBig {
 
 /// [k]P = (X : Z) on the Montgomery curve with (A + 2) / 4 = a24 and
 /// P = (x0 : 1): the x-only ladder in its usual A, B, C, D form.
-fn monty_ladder(x0: &UBig, a24: &UBig, k: &UBig, n: &UBig) -> (UBig, UBig) {
+pub(crate) fn monty_ladder(x0: &UBig, a24: &UBig, k: &UBig, n: &UBig) -> (UBig, UBig) {
     let (zero, one_) = (UBig::from(0u8), one());
     if k.is_zero() {
         return (zero.clone(), zero);
@@ -87,7 +87,7 @@ fn monty_ladder(x0: &UBig, a24: &UBig, k: &UBig, n: &UBig) -> (UBig, UBig) {
 ///
 ///   x(2Q) = [(X² − aZ²)² − 8bXZ³] / [4Z (X³ + aXZ² + bZ³)]
 ///   x(Q+R) + x(Q−R) = [2 (xQ + xR)(xQ xR + a) + 4b] / (xQ − xR)²
-fn weier_ladder(x: &UBig, a: &UBig, b: &UBig, k: &UBig, n: &UBig) -> (UBig, UBig) {
+pub(crate) fn weier_ladder(x: &UBig, a: &UBig, b: &UBig, k: &UBig, n: &UBig) -> (UBig, UBig) {
     let (zero, one_) = (UBig::from(0u8), one());
     if k.is_zero() {
         return (zero.clone(), zero);
@@ -221,17 +221,17 @@ fn effort(bits: usize) -> (usize, usize) {
     }
 }
 
-fn max_bits(ks: &[UBig]) -> u64 {
+pub(crate) fn max_bits(ks: &[UBig]) -> u64 {
     ks.iter().map(|k| k.bit_len()).max().unwrap_or(0) as u64
 }
 
 /// Whether (x : z) and (x2 : z2) are the same point mod n.
-fn same_point(x: &UBig, z: &UBig, x2: &UBig, z2: &UBig, n: &UBig) -> bool {
+pub(crate) fn same_point(x: &UBig, z: &UBig, x2: &UBig, z2: &UBig, n: &UBig) -> bool {
     x * z2 % n == x2 * z % n
 }
 
 /// Runs the ladder and brings the result back: (X, Z) per instance.
-fn run(
+pub(crate) fn run(
     ring: &MontgomeryRing,
     s: &Arc<CudaStream>,
     input: &LadderInput<'_>,
@@ -247,7 +247,7 @@ fn run(
     )
 }
 
-fn check_points(
+pub(crate) fn check_points(
     ring: &MontgomeryRing,
     n: &UBig,
     got: &(Vec<UBig>, Vec<UBig>),
@@ -278,14 +278,14 @@ fn check_points(
 }
 
 /// The curve of a sigma: P = (2 : 1) and a24 = σ / 2³² mod n.
-fn sigma_curve(sigma: u32, n: &UBig) -> (UBig, UBig) {
+pub(crate) fn sigma_curve(sigma: u32, n: &UBig) -> (UBig, UBig) {
     let inv32 = inverse(&(one() << 32), n);
     (small(2), &inv32 * UBig::from(sigma) % n)
 }
 
 /// Checks the Montgomery ladder on `ks`, once by the sigma form and once
 /// by the general one (per-instance scalars), against monty_ladder.
-fn check_montgomery(
+pub(crate) fn check_montgomery(
     ring: &MontgomeryRing,
     s: &Arc<CudaStream>,
     n: &UBig,
@@ -500,7 +500,7 @@ fn montgomery_ladder_batch_lengths() {
 
 // ---- the Weierstrass ladder ------------------------------------------------
 
-fn check_weierstrass(
+pub(crate) fn check_weierstrass(
     ring: &MontgomeryRing,
     s: &Arc<CudaStream>,
     n: &UBig,
