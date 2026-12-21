@@ -40,11 +40,12 @@
 //!   the plan's own power (a root of −1, or z^q) is one instance more.  The
 //!   ladder of Tonelli–Shanks and the verifications are the host's.
 //!
-//! From 14300 bits on the kernels are the transform family's
-//! ([`shape::suggest_nmul`]): its products go through number-theoretic
-//! transforms, and at 20480 bits its power takes 0.9 s where the schoolbook
-//! kernel takes 1.8 s, at 81884 bits 6.9 s against 41 s (monty-cuda's
-//! PLAN.md, 13.9).  The family computes modulo B^D - 1, so a modulus that
+//! From 16384 bits on the ladders are the transform family's
+//! ([`shape::suggest_nmul`]), and the powers where its kernel is the
+//! cheaper one ([`pow_shape`]): its products go through number-theoretic
+//! transforms, and at 20480 bits its power takes 0.9 s for a few instances
+//! where the schoolbook kernel takes 1.8 s, at 81884 bits 6.9 s against
+//! 41 s (monty-cuda's PLAN.md, 13.9).  The family computes modulo B^D - 1, so a modulus that
 //! shares a factor with that number (one with a small factor) is left to the
 //! host in a batch of powers, and gets the schoolbook kernels in a batch of
 //! ladders: either way the answer is what it was.
@@ -289,37 +290,36 @@ const POW_WAVE: usize = 192;
 /// of [`shape::suggest`] is taken there instead, whose wave is flat to 192
 /// (24000 bits: 2.9 s at 48 and at 192, 4.1 s at 384).
 const WIDE_POW_BITS: usize = 18_000;
-/// From this many bits on, the power kernel is the transform family's
-/// ([`shape::suggest_nmul`]).  Measured on an L20 with 192 instances to a
-/// wave (`pow_bench`, monty-cuda's PLAN.md 13.9), against the schoolbook
-/// shape taken below [`WIDE_POW_BITS`]: 1.17 s against 1.78 s at 20480 bits,
-/// 2.6 against 3.0 at 24572, 3.5 against 11.9 at 32768, 12.8 against 41.2 at
-/// 49152, 21.4 against 122.7 at 81884.  Lower, down to [`NMUL_MIN_BITS`], a
-/// wave of 192 is a wash (0.94 s against 0.97 s at 16384) while a batch of
-/// up to [`NMUL_SMALL_BATCH`] takes 0.7 s against 0.97 s: there the family
-/// is taken for small batches only.
-const NMUL_POW_BITS: usize = 20_480;
-/// The batch up to which the transform family is the faster one below
-/// [`NMUL_POW_BITS`]: its kernel is flat to 64 instances, and takes 1.35 to
-/// 1.8 times as long for 192.
-const NMUL_SMALL_BATCH: usize = 64;
 /// The smallest size the transform family is taken at, for the powers and
 /// for the ladders alike: the smallest it was measured at (1.4 times the
 /// schoolbook kernels for one power at 16384 bits, 1.5 for one ladder); the
 /// shapes of the family hold smaller numbers too, which were not measured.
 const NMUL_MIN_BITS: usize = 16_384;
 
+/// The shape of the power kernel for a wave of `count` powers of `bits`
+/// bits: [`shape::suggest_pow`]'s, [`shape::suggest`]'s from
+/// [`WIDE_POW_BITS`] on, or the transform family's
+/// ([`shape::suggest_nmul`]) where that is the cheaper one ([`nmul_ms`]
+/// against [`KERNEL_POWER`], the rings included).  The kernel of the family
+/// does the same work for every number its shape holds, so its time is a
+/// step of the size: at 21495 bits the transform goes from 1024 to 2048
+/// digits, and from there a wave of 192 is dearer than the schoolbook
+/// kernel up to 24000 bits or so, where a few instances are cheaper from
+/// [`NMUL_MIN_BITS`] on.  Measured on an L20 (`pow_bench`, monty-cuda's
+/// PLAN.md 13.9), a wave of 192 against the schoolbook kernel: 0.94 s
+/// against 0.97 at 16384 bits, 1.2 against 1.8 at 20480, 2.6 against 2.4
+/// at 22488, 2.6 against 3.0 at 24572, 3.5 against 5.9 at 32768, 12.6
+/// against 41 at 49152, 21 against 123 at 81884; and 0.7 against 1.0 at
+/// 16384 bits for 64 instances.
 fn pow_shape(bits: usize, count: usize) -> Option<Shape> {
+    let count = count.max(1).min(POW_WAVE);
+    let schoolbook = if bits >= WIDE_POW_BITS { shape::suggest(bits) } else { shape::suggest_pow(bits) };
+    // the family where it was measured, and where its wave is the cheaper
     shape::suggest_nmul(bits)
-        .filter(|_| bits >= NMUL_MIN_BITS && (bits >= NMUL_POW_BITS || count <= NMUL_SMALL_BATCH))
-        .or_else(|| if bits >= WIDE_POW_BITS { shape::suggest(bits) } else { shape::suggest_pow(bits) })
+        .filter(|_| bits >= NMUL_MIN_BITS)
+        .filter(|shape| nmul_ms(count, *shape) + ring_ms(count, bits, true) <= power_of(&KERNEL_POWER, bits) + ring_ms(count, bits, false))
+        .or(schoolbook)
 }
-
-/// The time of one power of `bits` bits on the transform family's kernel
-/// for a wave of up to [`NMUL_SMALL_BATCH`] instances: the same `pow_bench`,
-/// 64 instances to a wave.
-const NMUL_POWER: [(usize, f64); 7] =
-    [(16384, 694.0), (20480, 871.0), (24572, 1449.0), (32768, 1923.0), (49152, 4167.0), (65536, 5551.0), (81884, 6940.0)];
 
 /// The time of one power of `bits` bits, in milliseconds: on a core of the
 /// host (dashu-int's, as the Miller–Rabin round of a cofactor runs it), and
@@ -347,40 +347,70 @@ fn power_of(table: &[(usize, f64)], bits: usize) -> f64 {
     y * (bits / x).powf(exponent)
 }
 
-/// What a batch of `count` powers of `bits` bits takes on the GPU, the ring
-/// and the results included, in milliseconds.  A ring of several moduli
-/// uploads a constant for every instance it could hold, a millisecond
-/// whatever the batch, and more for the R^2 of each of its moduli (the
-/// transform family's constants are more: 30 ms for 192 moduli of 16384
-/// bits, 210 ms of 81884).  On the transform family the batch is timed wave
-/// by wave ([`nmul_ms`]).
-fn gpu_ms(count: usize, bits: usize) -> f64 {
-    let ring = if count <= 1 { 0.1 } else { 0.9 + count as f64 * 0.9e-3 * (bits as f64 / 1000.0).powf(1.58) };
-    let power = match pow_shape(bits, count) {
-        Some(shape) if shape.family() == Some(shape::Family::Nmul) => nmul_ms(count, bits, shape.nmul_lg()),
-        _ => power_of(&KERNEL_POWER, bits),
-    };
-    power + ring + 0.15
+/// What the rings of a batch of `count` powers of `bits` bits cost, in
+/// milliseconds: a ring of several moduli uploads a constant for every
+/// instance it could hold, a millisecond whatever the batch, and more for
+/// the R^2 of each of its moduli; the constants of the transform family's
+/// rings are dearer ([`nmul_ring_ms`]).
+fn ring_ms(count: usize, bits: usize, nmul: bool) -> f64 {
+    if count <= 1 {
+        return 0.1;
+    }
+    let each = if nmul { nmul_ring_ms(bits) } else { 0.9e-3 * (bits as f64 / 1000.0).powf(1.58) };
+    0.9 + count as f64 * each
 }
 
-/// The time of `count` powers of `bits` bits on the transform family's
-/// kernel of transform length 2^`lg`: waves of at most [`POW_WAVE`], each
-/// the time of a wave of [`NMUL_SMALL_BATCH`] ([`NMUL_POWER`]) plus, from
-/// 64 to 192 instances, the part of the 35 % (LG 10) or 80 % (LG 11) more
-/// that 192 take (`pow_bench`); at LG 12 a ring holds 92, and takes the same
-/// for 64 and for 92.
-fn nmul_ms(count: usize, bits: usize, lg: u32) -> f64 {
-    let one = power_of(&NMUL_POWER, bits);
+/// The constants of a ring of the transform family, per modulus, in
+/// milliseconds at `bits` bits: the N^-1 mod (B^D - 1) of each (`gcd_ext`),
+/// the dearer part; 0.14 at 16384 bits (27 ms for 192 moduli), 1.1 at
+/// 81884 (210 ms).
+fn nmul_ring_ms(bits: usize) -> f64 {
+    0.14 * (bits as f64 / 16384.0).powf(1.28)
+}
+
+/// What a batch of `count` powers of `bits` bits takes on the GPU, the ring
+/// and the results included, in milliseconds: the kernel of the shape
+/// [`pow_shape`] takes, and the rings ([`ring_ms`]).  On the transform
+/// family the batch is timed wave by wave ([`nmul_ms`]).
+fn gpu_ms(count: usize, bits: usize) -> f64 {
+    let shape = pow_shape(bits, count);
+    let nmul = shape.is_some_and(|shape| shape.family() == Some(shape::Family::Nmul));
+    let power = match shape {
+        Some(shape) if nmul => nmul_ms(count, shape),
+        _ => power_of(&KERNEL_POWER, bits),
+    };
+    power + ring_ms(count, bits, nmul) + 0.15
+}
+
+/// The time of a wave of `count` powers on the transform family's kernel of
+/// the shape `shape`, in milliseconds (`pow_bench` on an L20, monty-cuda's
+/// PLAN.md 13.9).  The same for one instance and for 64: by the digits `b`
+/// of the shape at a transform length, 694 ms at (10, 17) and 871 at
+/// (10, 21), 1449 at (11, 15) and 1923 at (11, 17), 4167 at (12, 16), 5551
+/// at (12, 17) and 6940 at (12, 20).  From 64 to 192 instances 1.35 times
+/// that at LG 10 and 1.77 at LG 11; at LG 12 a ring holds 92, and takes the
+/// same for 64 and for 92.
+fn nmul_ms(count: usize, shape: Shape) -> f64 {
+    let lg = shape.nmul_lg();
+    let b = shape.nmul_b() as f64;
+    let one = match lg {
+        10 => 694.0 + 44.25 * (b - 17.0),
+        11 => 1449.0 + 237.0 * (b - 15.0),
+        _ if b <= 17.0 => 4167.0 + 1384.0 * (b - 16.0),
+        _ => 5551.0 + 463.0 * (b - 17.0),
+    };
     let wave = |n: usize| match lg {
         12 => one * n.max(1).div_ceil(92) as f64,
-        _ => {
-            let more = if lg >= 11 { 0.8 } else { 0.35 };
-            one * (1.0 + n.saturating_sub(NMUL_SMALL_BATCH).min(POW_WAVE - NMUL_SMALL_BATCH) as f64 * more / (POW_WAVE - NMUL_SMALL_BATCH) as f64)
-        }
+        11 => one * (1.0 + 0.77 * n.saturating_sub(NMUL_FLAT).min(POW_WAVE - NMUL_FLAT) as f64 / (POW_WAVE - NMUL_FLAT) as f64),
+        _ => one * (1.0 + 0.35 * n.saturating_sub(NMUL_FLAT).min(POW_WAVE - NMUL_FLAT) as f64 / (POW_WAVE - NMUL_FLAT) as f64),
     };
     let waves = count.max(1).div_ceil(POW_WAVE);
     wave(POW_WAVE) * (waves - 1) as f64 + wave(count - (waves - 1) * POW_WAVE)
 }
+
+/// Up to this many instances the transform family's power kernel at LG 10
+/// and 11 takes the time of one; more make it dearer (`pow_bench`).
+const NMUL_FLAT: usize = 64;
 
 /// The tests a level's cofactors take until the first probable prime, on the
 /// average: they are tested in the order of their score, and the first one
@@ -521,7 +551,11 @@ impl GpuEngine {
     /// Whether a batch of `count` powers of `bits` bits goes to the GPU: one
     /// kernel, whatever the batch up to a wave; against `rounds` rounds of
     /// powers on the threads, a thread a power.  The GPU is taken when it is
-    /// not the slower one.
+    /// not the slower one.  `count` is what is asked for: all there is when
+    /// every power is wanted, a wave when the first probable prime is looked
+    /// for ([`Self::probable_rounds`]), as a family whose kernel is dearer
+    /// for a wave than for a few instances would else be charged for the
+    /// waves it never runs.
     fn on_gpu(&self, count: usize, bits: usize, rounds: usize) -> bool {
         self.force_powers || gpu_ms(count, bits) <= rounds as f64 * power_of(&HOST_POWER, bits)
     }
@@ -657,14 +691,15 @@ impl Engine for GpuEngine {
             return Vec::new();
         }
         let bits = ns.iter().map(|n| n.bit_len()).max().expect("a batch");
-        if !self.on_gpu(ns.len(), bits, Self::probable_rounds(ns.len(), threads)) {
+        // a wave at a time, and no more once a probable prime is found
+        if !self.on_gpu(ns.len().min(POW_WAVE), bits, Self::probable_rounds(ns.len(), threads)) {
             return super::CpuEngine.probable_to_base_2(ns, threads);
         }
         self.gpu_probable_to_base_2(ns).unwrap_or_else(|| super::CpuEngine.probable_to_base_2(ns, threads))
     }
 
     fn power_batch(&self, count: usize, bits: usize, threads: usize) -> usize {
-        if self.on_gpu(count, bits, Self::probable_rounds(count, threads)) { count.min(POW_WAVE) } else { threads }
+        if self.on_gpu(count.min(POW_WAVE), bits, Self::probable_rounds(count, threads)) { count.min(POW_WAVE) } else { threads }
     }
 
     fn square_roots(&self, n: &UBig, values: &[IBig], threads: usize) -> Vec<Option<UBig>> {
@@ -805,8 +840,8 @@ mod tests {
         assert_eq!(ladder_shape(shape::max_bits() + 1), None);
     }
 
-    /// The ladders and the powers of a size the transform family holds are
-    /// its; the powers below 20480 bits only for a small batch.
+    /// The ladders of a size the transform family holds are its, and the
+    /// powers where its wave is the cheaper one.
     #[test]
     fn the_shapes_of_the_transform_family() {
         assert_eq!(ladder_shape(NMUL_MIN_BITS - 1), schoolbook_ladder_shape(NMUL_MIN_BITS - 1));
@@ -815,25 +850,29 @@ mod tests {
             assert_eq!(Some(shape), shape::suggest_nmul(bits), "{bits} bits");
             assert!(shape::has_ladders(shape) && shape.max_bits() >= bits, "{bits} bits: {shape}");
         }
+        // The powers: the family's where its wave is the cheaper one.  From
+        // 16384 bits a few instances are; a wave of 192 at 16384 (within a
+        // few per cent) and from 24572 bits on; between, the transform is
+        // 2048 digits long and the schoolbook kernel is the cheaper.
         assert_eq!(pow_shape(NMUL_MIN_BITS, 64), shape::suggest_nmul(NMUL_MIN_BITS));
         assert_eq!(pow_shape(NMUL_MIN_BITS - 1, 64), shape::suggest_pow(NMUL_MIN_BITS - 1));
-        assert_eq!(pow_shape(20480, 192), shape::suggest_nmul(20480));
+        assert_eq!(pow_shape(16384, 192), shape::suggest_nmul(16384));
+        assert_eq!(pow_shape(20000, 192), shape::suggest_nmul(20000));
+        assert_eq!(pow_shape(22488, 192), shape::suggest(22488));
+        assert_eq!(pow_shape(22488, 64), shape::suggest_nmul(22488));
+        assert_eq!(pow_shape(24572, 192), shape::suggest_nmul(24572));
         assert_eq!(pow_shape(81884, 300), shape::suggest_nmul(81884));
-        // a wave of 192 below 20480 bits, and everything the family does not hold: as before
-        assert_eq!(pow_shape(16384, 192), shape::suggest_pow(16384));
-        assert_eq!(pow_shape(20000, 192), shape::suggest(20000));
+        // everything the family does not hold: as before
         assert_eq!(pow_shape(1000, 192), shape::suggest_pow(1000));
         assert_eq!(pow_shape(90000, 64), shape::suggest(90000));
-        // the model follows the shape and the waves: 64 instances of 16384
-        // bits are the family's and cost less than the schoolbook kernel of
-        // 192; a wave of 192 costs 1.35 times one of 64 at 20480 bits, 1.8
-        // times at 32768, and twice one ring at 49152
-        let ring = |count: usize, bits: usize| 0.9 + count as f64 * 0.9e-3 * (bits as f64 / 1000.0).powf(1.58) + 0.15;
-        let kernel = |count: usize, bits: usize| gpu_ms(count, bits) - ring(count, bits);
-        assert!(kernel(64, 16384) < gpu_ms(192, 16384));
+        // the kernel of the family: the same for one instance and for 64,
+        // 1.35 times that for 192 at LG 10 and 1.77 at LG 11, and at LG 12
+        // twice the time for 93 as for 64 (two rings of 92)
+        let kernel = |count: usize, bits: usize| nmul_ms(count, pow_shape(bits, count).expect("a shape"));
         let close = |a: f64, b: f64| (a - b).abs() < 1e-6 * b.abs().max(1.0);
+        assert!(close(kernel(1, 20480), kernel(64, 20480)));
         assert!(close(kernel(192, 20480), 1.35 * kernel(64, 20480)));
-        assert!(close(kernel(192, 32768), 1.8 * kernel(64, 32768)));
+        assert!(close(kernel(192, 32768), 1.77 * kernel(64, 32768)));
         assert!(close(kernel(93, 49152), 2.0 * kernel(64, 49152)));
     }
 
@@ -981,6 +1020,13 @@ mod tests {
         let batch = gpu.power_batch(300, 5000, 24);
         assert!(batch == 192 || batch == 300, "{batch}");
         assert_eq!(gpu.power_batch(300, 24000, 24), 192);
+        // a level's whole batch of 851 cofactors of 22551 bits, and 2000 of
+        // 32768: the transform family's kernel is dearer for 192 instances
+        // than for 64, and all those would be more waves than the host's
+        // rounds; but the scan stops at the first probable prime, so a wave
+        // is what the GPU is charged for, and it is the faster one
+        assert_eq!(gpu.power_batch(851, 22551, 24), 192);
+        assert_eq!(gpu.power_batch(2000, 32768, 24), 192);
     }
 
     #[test]
