@@ -107,6 +107,10 @@ struct State {
     begun: bool,
     /// What the scans of all the levels did.
     scan: ScanTiming,
+    /// What the scans that found nothing did ([`Reporter::dropped`]), and
+    /// how many they were: their time is none of `scan`'s.
+    lost: ScanTiming,
+    drops: usize,
     /// The Lucas tests and the preparations of all the levels, in milliseconds.
     work: [f64; 2],
     /// The order checks: their instances and their time in milliseconds.
@@ -159,6 +163,8 @@ fn deaf() -> State {
         phase_since: now,
         begun: false,
         scan: ScanTiming::default(),
+        lost: ScanTiming::default(),
+        drops: 0,
         work: [0.0; 2],
         checks: (0, 0.0),
         failures: 0,
@@ -437,12 +443,18 @@ impl Reporter {
             rounds,
             tests,
             rounds_ms,
+            ..
         } = state.scan;
+        let ScanTiming { batches: lost_batches, roots: lost_roots, roots_ms: lost_roots_ms, cornacchia_ms: lost_cornacchia_ms, trees_ms: lost_trees_ms, rest_ms: lost_rest_ms, tests: lost_tests, rounds_ms: lost_rounds_ms, .. } = state.lost;
         let descent = format!(
             "descent_ms={:.0} levels={} scan_batches={batches} roots={roots} roots_ms={roots_ms:.0} cornacchia={cornacchia} cornacchia_ms={cornacchia_ms:.0} trees_ms={trees_ms:.0} rest_ms={rest_ms:.0} rounds={rounds} tests={tests} rounds_ms={rounds_ms:.0} enlarged={}",
             ms(state.took[0]),
             state.through.len(),
             state.enlarged
+        );
+        let lost = format!(
+            "lost_scans={} lost_batches={lost_batches} lost_roots={lost_roots} lost_roots_ms={lost_roots_ms:.0} lost_cornacchia_ms={lost_cornacchia_ms:.0} lost_trees_ms={lost_trees_ms:.0} lost_rest_ms={lost_rest_ms:.0} lost_tests={lost_tests} lost_rounds_ms={lost_rounds_ms:.0}",
+            state.drops
         );
         let realise = format!(
             "realise_ms={:.0} lucas_ms_sum={:.0} prepare_ms_sum={:.0} check_instances={} checks_ms_sum={:.0} failures={}",
@@ -456,6 +468,7 @@ impl Reporter {
         let verify = format!("verify_ms={:.0} outside_ms={:.0} total_ms={:.0} outcome={outcome}", ms(state.took[2]), ms(outside), ms(total));
         Self::write(&mut state, self.shared.start, "# summary");
         Self::write(&mut state, self.shared.start, &descent);
+        Self::write(&mut state, self.shared.start, &lost);
         Self::write(&mut state, self.shared.start, &realise);
         Self::write(&mut state, self.shared.start, &verify);
     }
@@ -520,7 +533,7 @@ impl DescentObserver for Reporter {
         self.draw(&mut state, false);
     }
 
-    fn dropped(&self, from: usize, n: &UBig) {
+    fn dropped(&self, from: usize, n: &UBig, scan: Option<&ScanTiming>, primes: usize) {
         let mut state = self.state();
         let now = Instant::now();
         // the level's scan found nothing: its time is told apart from the time of the scans that settled a level
@@ -536,7 +549,18 @@ impl DescentObserver for Reporter {
         if let Some(eta) = &mut state.eta {
             eta.dropped(from, n.bit_len(), lost);
         }
-        Self::write(&mut state, self.shared.start, &format!("drop={from} lost_ms={:.1}", ms(lost)));
+        let mut record = format!("drop={from} lost_ms={:.1}", ms(lost));
+        // what the scan of the level did that found nothing: the primes of the set that
+        // were squares modulo its number, what it tried, and where its time went
+        if let Some(scan) = scan {
+            state.lost.add(scan);
+            state.drops += 1;
+            record.push_str(&format!(
+                " scan_primes={primes} scan_batches={} scan_orders={} scan_cofactors={} scan_cornacchia={} scan_roots={} scan_parked={} scan_parked_cost={:.1} scan_parked_gain={} scan_any_gain={} scan_tests={} scan_roots_ms={:.1} scan_cornacchia_ms={:.1} scan_trees_ms={:.1} scan_rest_ms={:.1} scan_rounds_ms={:.1}",
+                scan.batches, scan.orders, scan.cofactors, scan.cornacchia, scan.roots, scan.parked, scan.parked_cost, scan.parked_gain, scan.any_gain, scan.tests, scan.roots_ms, scan.cornacchia_ms, scan.trees_ms, scan.rest_ms, scan.rounds_ms
+            ));
+        }
+        Self::write(&mut state, self.shared.start, &record);
     }
 
     fn end(&self, level: usize) {

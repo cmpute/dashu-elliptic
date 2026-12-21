@@ -27,7 +27,7 @@ LD_LIBRARY_PATH=… DASHU_MONTY_CUDA_TEST_GPU=1 cargo test --release -p dashu-mo
 - monty-cuda 的静态检查：`cargo clippy --release -p dashu-monty-cuda --all-targets -- -D warnings`、`cargo fmt -p dashu-monty-cuda -- --check`、`cargo doc -p dashu-monty-cuda`。
 - monty-cuda 的基准 `pow_bench`、`ladder_bench`、`shape_bench`（`cargo run --release -p dashu-monty-cuda --example 名字`）要在空闲的 GPU 上跑，机器被别的任务占着时量出来的数不能用。变换族（16384 位以上）的位数是 16384、20480、24572、32768、49152、65536、81884；`ladder_bench` 里 schoolbook 的 Weierstrass 梯乘一条曲线在 16384 位要 9 秒、50000 位以上要几分钟，用 `DASHU_MONTY_CUDA_BENCH_COUNTS=1,64`、`DASHU_MONTY_CUDA_BENCH_REPS=1`、`DASHU_MONTY_CUDA_BENCH_NOHOST=1` 限制，在变换族的形状上量用 `DASHU_MONTY_CUDA_BENCH_SHAPE=nLG,B`。
 - `.cargo/config.toml` 默认 `-C target-cpu=native`，且开了 dashu-int 的 `fma-ntt`：产物不可移植，换机器要重编。
-- 改动之后，证书是回归的硬标准：同一个 n、种子、线程数，证书的步骤段（`[1]`..`[n]`）必须逐字节相同；整份文件只差 `Created` 一行、`[Running Times (Wall-Clock)]` 段和 `[Comments]` 里的 Engine 行——`ecpp prove` 默认写这三处的实时内容（2026-12-21 起），时间和硬件每次都变。CPU 引擎和 GPU 引擎的证书在步骤段上也要逐字节相同（Engine 行随引擎而异）。`Certificate::to_primo()`（`PrimoInfo::default()`）仍然只写步骤，不带这三处。
+- 改动之后，证书的回归标准是**合法**：同一个 n、种子、线程数跑出来的证书要能通过 `ecpp verify`，步骤段（`[1]`..`[n]`）不要求逐字节相同（2026-12-21 放宽：动了扫描、评分或参数，路径就跟着变，都是合法的证书）。只动实现、不动数值的改动，步骤段照旧不变；变了要先说出是哪一处改的，再说没问题。整份文件本来就有三处每次都不同：`Created` 一行、`[Running Times (Wall-Clock)]` 段和 `[Comments]` 里的 Engine 行（`ecpp prove` 默认写实时内容，2026-12-21 起）。CPU 引擎和 GPU 引擎的步骤段要相同，引擎不该影响路径（Engine 行随引擎而异）。`Certificate::to_primo()`（`PrimoInfo::default()`）仍然只写步骤，不带这三处。
 - monty-cuda 的回归标准：GPU 测试逐项对照主机。动手之前先跑一遍记下当时的数（2026-12-21 是 50 项通过、1 项忽略，其中 `tests_nmul` 是变换族的），改完原有的一项都不能少。
 
 ## 规矩
@@ -47,7 +47,7 @@ fma-ntt 开）。改了乘法后端、GPU 内核、算法或换了机器，下�
 | 改了什么 | 要重 tune 的 | 在哪 | 怎么量 |
 |---|---|---|---|
 | 换机器 / 换 GPU 型号 | `eta.rs` 的全部表（`TOP_GPU/TOP_CPU`、`SHAPE_*`、`FIRST`、`POOL`、`CHECKS`、`VERIFY`、`GAIN`）；`AUTO_GPU_BITS`；`ALTERNATE_BITS` | `ecpp/src/eta.rs`、`engine/mod.rs`、`prove.rs` | 见下面"怎么量" |
-| dashu-int / fma-ntt / 大数乘除 | `TOP_CPU`、`SHAPE_CPU`、`POOL`、`FIRST`；`cst::tune` 的 tdivexp 列；`disc::scalar_multiplication` 的系数；`AUTO_GPU_BITS`（CPU 侧快了交叉点会移） | `eta.rs`、`params.rs`、`disc.rs`、`engine/mod.rs` | 整证明对照 + 微基准（乘、除、BPSW 对 GMP 的比值变了就要跟） |
+| dashu-int / fma-ntt / 大数乘除 | `TOP_CPU`、`SHAPE_CPU`、`POOL`、`FIRST`；`cst::tune` 的 tdivexp 列；`params::primorial_pieces`（剩余树按 e 的分片数，树快了最有的片数会变）；`disc::scalar_multiplication` 的系数；`AUTO_GPU_BITS`（CPU 侧快了交叉点会移） | `eta.rs`、`params.rs`、`disc.rs`、`engine/mod.rs` | 整证明对照 + 微基准（乘、除、BPSW 对 GMP 的比值变了就要跟） |
 | monty-cuda 的内核 | `TOP_GPU`、`SHAPE_GPU`、`CHECKS`；`gpu.rs` 的 `HOST_POWER`/`KERNEL_POWER`（挑批的代价模型）、`POW_WAVE`（一波平到 192；变换族的到 64 才平，最长的变换一个 ring 装 92）、`WIDE_POW_BITS`（18_000）、`NMUL_MIN_BITS` 和 `nmul_ms`/`ring_ms`（变换族按形状的代价表，`pow_shape` 拿它对 `KERNEL_POWER` 比着选形状）、`ladder_shape`；monty-cuda 自己的选型规则（`shape.rs` 的 `suggest`、`suggest_pow`、`suggest_ladder`、`suggest_nmul`）、窗口 `build.rs::pow_window`、变换族模幂的幂表存变换还是存数字（`kernels/nmul_kernels.cuh` 的 `dmc_nm_pow_table`，和 `shape::pow_table_hats` 必须一致） | `eta.rs`、`engine/gpu.rs`、`monty-cuda/src/shape.rs` | `pow_bench`（变换族也在里面）、`ladder_bench`（数记在 `monty-cuda/PLAN.md` 第 13 节）、一层的阶检验对 CPU 同层 |
 | 扫描 / 评分 / 池的算法 | `eta.rs::GAIN`（每层平均增益）；`scan.rs::PATIENCE`（40）、评分里扫描代价的权重；`params.rs::MIN_PRIME`（4.0）、`cst::tune`；`downrun.rs::BACKTRACKS`（1）；`scan.rs::delta`（tdivexp/2+1，最小增益） | `eta.rs`、`scan.rs`、`params.rs`、`downrun.rs` | 十个随机素数的平均/最慢（链长、下行、单步最贵），每改一个旋钮一组 |
 | 调度（交替 / 后台作业） | `ALTERNATE_BITS`（2048）；`Scheduler::limit_of`（`b_max` 只量过 threads/2）；抢占做没做（PERF.md 第 3 条） | `prove.rs`、`schedule.rs` | 两阶段对交替，同一批素数；4 线程和 24 线程都要 |

@@ -31,9 +31,25 @@ pub const fn dmax_bits(bits: usize) -> u32 {
     }
 }
 
-/// The primorial for the batch factoring is reduced in this many pieces when
-/// threads are used.
-pub const PRIMORIAL_CHUNKS: usize = 8;
+/// The number of pieces the primorial below 2^`e` is cut into for the batch
+/// factoring when threads are used ([`crate::nt::trees::remainder_tree_of_pieces`]):
+/// one up to 2^19, twice as many every two exponents, eight from 2^24 on.
+/// Measured on 24 threads, on 400 leaves of 8192 bits, 600 of 12288 and 1200
+/// of 22551: a piece pays for its division by the root of the tree, the
+/// dearer the larger it is, and goes down the whole tree, which the pieces
+/// make dearer.  With eight pieces throughout, as before, the trees of 2^23
+/// took 1.2 to 1.5 times the time of the best (4 pieces), those of 2^21 1.2
+/// to 2.7 (1 piece: 0.10 s against 0.26 at 22551 bits); from 2^24 on eight
+/// is the best count or within 3% of it (2^29, 1200 leaves of 22551 bits:
+/// 3.0 s against 2.95 for 16 and 4.7 for 4).
+pub const fn primorial_pieces(e: u32) -> usize {
+    match e {
+        0..=19 => 1,
+        20..=21 => 2,
+        22..=23 => 4,
+        _ => 8,
+    }
+}
 
 /// Largest number of odd prime factors of a discriminant of the pool.
 pub const DISC_MAXFAC: usize = 8;
@@ -115,6 +131,7 @@ mod tests {
             tune(10_usize.pow(6)),
             (1100 + 990_000 * 2 / 5, (116 + 990_000 / 80) as u32, 30)
         );
+        assert_eq!((primorial_pieces(16), primorial_pieces(19), primorial_pieces(20), primorial_pieces(21), primorial_pieces(22), primorial_pieces(23), primorial_pieces(24), primorial_pieces(26), primorial_pieces(30)), (1, 1, 2, 2, 4, 4, 8, 8, 8));
         assert_eq!(dmax_bits(1499), 20);
         assert_eq!(dmax_bits(1500), 21);
         assert_eq!(dmax_bits(3000), 22);

@@ -528,6 +528,13 @@ fn log_view(path: &str) {
         "descent {}ms: {} levels, {} dropped{}, {} enlarged, {} kept from a file",
         sum("descent_ms"), field(&summary, "levels").unwrap_or(&level_count), drops, lost, enlarges, kept
     );
+    // what the scans that found nothing did (logs since the drop lines say so)
+    if sum("lost_scans") != "-" {
+        println!(
+            "  their scans: {} tests, {} roots; rounds {}ms, roots {}ms, trees {}ms, cornacchia {}ms",
+            sum("lost_tests"), sum("lost_roots"), sum("lost_rounds_ms"), sum("lost_roots_ms"), sum("lost_trees_ms"), sum("lost_cornacchia_ms")
+        );
+    }
     println!(
         "realise {}ms: {} jobs ({} ready, {} failed, {} stale), {} order checks in {:.1}ms, lucas and prepare {:.1}ms",
         sum("realise_ms"), jobs, ready, failed, stale, checks, checks_ms, jobs_ms

@@ -18,7 +18,9 @@
 //! are removed with one remainder tree, and the admissible cofactors are
 //! sorted by their estimated cost per bit gained and tested in that order,
 //! each with a strong Miller–Rabin round to base 2: the first to pass is the
-//! candidate ([`Scan::next_candidate`]).  That is one half of the
+//! candidate ([`Scan::next_candidate`]).  When the prime set is exhausted
+//! without one, the cofactors of a gain below the minimum, which the batches
+//! kept apart, are tested before the scan gives up.  That is one half of the
 //! Baillie–PSW test, and a cofactor that passes it is a probable prime as far
 //! as this module goes.  The other half, the strong Lucas test, is run where
 //! the chain is realised, on the one cofactor of each level that it keeps
@@ -493,12 +495,21 @@ pub(crate) struct ScanTiming {
     pub rounds: usize,
     pub tests: usize,
     pub rounds_ms: f64,
+    /// The probable primes that were parked ([`Scan::unpark`]): beyond the
+    /// first size of the pool, or dearer than the scan's patience; with the
+    /// realisation cost of the cheapest of them and its gain in bits.
+    pub parked: usize,
+    pub parked_cost: f64,
+    pub parked_gain: usize,
+    /// The passes made with every gain accepted, after one found nothing
+    /// ([`Scan::next_candidate`]).
+    pub any_gain: usize,
 }
 
 impl ScanTiming {
     /// Adds what another scan did.
     pub(crate) fn add(&mut self, other: &Self) {
-        let Self { batches, roots, roots_ms, cornacchia, cornacchia_ms, orders, cofactors, trees_ms, rest_ms, rounds, tests, rounds_ms } = other;
+        let Self { batches, roots, roots_ms, cornacchia, cornacchia_ms, orders, cofactors, trees_ms, rest_ms, rounds, tests, rounds_ms, parked, parked_cost, parked_gain, any_gain } = other;
         self.batches += batches;
         self.roots += roots;
         self.roots_ms += roots_ms;
@@ -511,6 +522,12 @@ impl ScanTiming {
         self.rounds += rounds;
         self.tests += tests;
         self.rounds_ms += rounds_ms;
+        self.parked += parked;
+        if *parked_cost > 0.0 && (self.parked_cost == 0.0 || *parked_cost < self.parked_cost) {
+            self.parked_cost = *parked_cost;
+            self.parked_gain = *parked_gain;
+        }
+        self.any_gain += any_gain;
     }
 }
 
@@ -564,6 +581,10 @@ pub struct Scan<'a> {
     /// before the third size, the scan keeps them all parked and returns `None`
     /// so the descent can backtrack or enlarge it.
     parked: Vec<Entry>,
+    /// The cofactors below the minimum gain ([`Self::delta`]), untested:
+    /// what the pass with every gain accepted goes through when the scan has
+    /// nothing else, instead of running the pool again ([`Self::next_candidate`]).
+    reserve: Vec<Entry>,
     /// The q's already tried for this n.
     tried: Vec<UBig>,
     /// What the scan did, timed; taken by whoever follows the descent when a
@@ -621,6 +642,7 @@ impl<'a> Scan<'a> {
             bpos: 0,
             patience: PATIENCE,
             parked: Vec::new(),
+            reserve: Vec::new(),
             tried: Vec::new(),
             timing: ScanTiming::default(),
             frozen: false,
@@ -705,6 +727,12 @@ impl<'a> Scan<'a> {
     /// The number this scan works on.
     pub fn n(&self) -> &UBig {
         &self.n
+    }
+
+    /// The primes of the set that are squares modulo n: those whose
+    /// discriminants can be available ([`Scan::fill_batch`]).
+    pub(crate) fn active_primes(&self) -> usize {
+        self.active.iter().filter(|&&active| active).count()
     }
 
     /// The cofactor q of a candidate that did not work out: it is not
@@ -838,8 +866,10 @@ impl<'a> Scan<'a> {
     /// discriminants that become available are expected to yield about
     /// [`MIN_PRIME`] prime cofactors; then square roots, Cornacchia, removal
     /// of the small prime factors with one remainder tree, and the admissible
-    /// cofactors sorted by score.  Returns the number of cofactors, 0 when the
-    /// primes are exhausted.
+    /// cofactors sorted by score.  A cofactor of a gain below the minimum
+    /// waits in the reserve, for the pass with every gain accepted
+    /// ([`Scan::next_candidate`]).  Returns the number of cofactors, 0 when
+    /// the primes are exhausted.
     fn fill_batch(&mut self, primorial: &mut dyn FnMut(u32) -> Arc<Primorial>) -> usize {
         let from = Instant::now();
         let data = self.pool.data();
@@ -990,26 +1020,17 @@ impl<'a> Scan<'a> {
                 q /= &g;
                 g = Gcd::gcd(&q, &g);
             }
-            if q < self.qmin || q > self.qmax {
+            if q < self.qmin || self.tried.contains(&q) {
                 continue;
             }
-            if self.tried.contains(&q) {
-                continue;
+            let (cost, beyond) = self.cost_of(disc_index, veven);
+            let entry = Entry { m, q, disc: disc_index, veven, status: 0, cost, beyond };
+            if entry.q > self.qmax {
+                // a gain below the minimum: for the pass with every gain accepted, should it come to that
+                self.reserve.push(entry);
+            } else {
+                entries.push(entry);
             }
-            let disc = &data.discs[disc_index];
-            // what the proof computed of the numerics already, for a
-            // discriminant used at another level or in an earlier try: the
-            // tower of this v, or H_D and its genus factor where there is no
-            // tower.  The cache directory is not asked: the candidates of a
-            // proof do not depend on what it happens to hold.
-            let class = &self.pool.class;
-            let cached = match disc::use_tower(disc, veven) {
-                _ if self.frozen => None,
-                Some(tower) => class.tower_in_memory(tower),
-                None => class.hilbert_in_memory(disc.d).then_some(false),
-            };
-            let cost = disc::cost(disc, veven, self.bits, cached, Some(&self.nmodp));
-            entries.push(Entry { m, q, disc: disc_index, veven, status: 0, cost, beyond: beyond(self.bits, disc, cost) });
         }
         // the best candidate first: the first probable prime of the batch is then the
         // best of it, and no cofactor is tested beyond the round that finds it
@@ -1028,6 +1049,27 @@ impl<'a> Scan<'a> {
         timing.cornacchia_ms += cornacchia_ms;
         timing.trees_ms += trees_ms;
         self.batch.len()
+    }
+
+    /// The estimated realisation cost of a candidate for this n, of the
+    /// discriminant `disc` with this `veven`, in scalar multiplications; and
+    /// whether only a larger size of the pool admits the discriminant
+    /// ([`beyond`]).
+    fn cost_of(&self, disc: usize, veven: bool) -> (f64, bool) {
+        let disc = &self.pool.data().discs[disc];
+        // what the proof computed of the numerics already, for a discriminant
+        // used at another level or in an earlier try: the tower of this v, or
+        // H_D and its genus factor where there is no tower.  The cache
+        // directory is not asked: the candidates of a proof do not depend on
+        // what it happens to hold.
+        let class = &self.pool.class;
+        let cached = match disc::use_tower(disc, veven) {
+            _ if self.frozen => None,
+            Some(tower) => class.tower_in_memory(tower),
+            None => class.hilbert_in_memory(disc.d).then_some(false),
+        };
+        let cost = disc::cost(disc, veven, self.bits, cached, Some(&self.nmodp));
+        (cost, beyond(self.bits, disc, cost))
     }
 
     /// The next candidate for n: among the probable prime cofactors of the
@@ -1051,16 +1093,18 @@ impl<'a> Scan<'a> {
                     // The prime set is exhausted without a candidate: an n for which few
                     // discriminants are usable (n = 7 mod 8 excludes every D = -4m, -8m with
                     // m = 3 mod 4) and no cofactor happened to be prime.  Before giving up,
-                    // run the pool again with every gain accepted: the minimum gain is only
-                    // a speed heuristic.  The square roots are kept.
+                    // take every gain: the minimum gain is only a speed heuristic.  What the
+                    // batches left out for that is tested now, in the order of its score; the
+                    // square roots, the orders and what was tested stay as they are.
                     if self.delta > 1 {
                         self.delta = 1;
                         self.qmax = &self.n >> 1usize;
-                        self.pprime = 0;
-                        self.active.iter_mut().for_each(|a| *a = false);
-                        self.used.iter_mut().for_each(|u| *u = false);
-                        self.batch.clear();
+                        self.timing.any_gain += 1;
+                        let score = |entry: &Entry| entry.score(self.bits, self.threads);
+                        self.batch = std::mem::take(&mut self.reserve);
+                        self.batch.sort_unstable_by(|a, b| score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.q.cmp(&b.q)));
                         self.bpos = 0;
+                        self.timing.cofactors += self.batch.len();
                         continue;
                     }
                     // nothing of the first size with any gain: from the third
@@ -1102,7 +1146,14 @@ impl<'a> Scan<'a> {
                     if is_probable {
                         // (after [`Self::unpark`] nothing is parked any more)
                         if entry.cost > self.patience || entry.beyond {
+                            let (cost, gain) = (entry.cost, self.bits.saturating_sub(entry.q.bit_len()).max(1));
                             self.parked.push(entry.clone());
+                            let timing = &mut self.timing;
+                            timing.parked += 1;
+                            if timing.parked_cost == 0.0 || cost < timing.parked_cost {
+                                timing.parked_cost = cost;
+                                timing.parked_gain = gain;
+                            }
                         } else {
                             entry.status = 1;
                             found = true;

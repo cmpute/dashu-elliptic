@@ -46,8 +46,11 @@ pub(crate) trait DescentObserver: Sync {
     /// on with the number q of the candidate.
     fn down(&self, level: usize, n: &UBig, choice: &Choice, candidate: &Candidate, timing: &ScanTiming);
     /// The levels from `from` on do not count any more: the number `n` of the
-    /// level `from` is ruled out at the level above.
-    fn dropped(&self, from: usize, n: &UBig);
+    /// level `from` is ruled out at the level above.  When the level is given
+    /// up because its scan found nothing, `scan` is what that scan did and
+    /// `primes` how many primes of the set are squares modulo `n`; when a
+    /// realisation failed below it, `None`.
+    fn dropped(&self, from: usize, n: &UBig, scan: Option<&ScanTiming>, primes: usize);
     /// The chain is complete: the number of the level `level` is a prime
     /// below 2^64.
     fn end(&self, level: usize);
@@ -66,7 +69,7 @@ impl DescentObserver for Journal {
         self.down(level, n, choice);
     }
 
-    fn dropped(&self, from: usize, n: &UBig) {
+    fn dropped(&self, from: usize, n: &UBig, _: Option<&ScanTiming>, _: usize) {
         self.drop(from, n);
     }
 
@@ -91,9 +94,9 @@ impl DescentObserver for Followers<'_> {
         }
     }
 
-    fn dropped(&self, from: usize, n: &UBig) {
+    fn dropped(&self, from: usize, n: &UBig, scan: Option<&ScanTiming>, primes: usize) {
         for follower in self.0 {
-            follower.dropped(from, n);
+            follower.dropped(from, n, scan, primes);
         }
     }
 
@@ -120,15 +123,18 @@ impl DescentObserver for Followers<'_> {
 #[derive(Default)]
 pub struct Primorials {
     cache: Vec<Option<Arc<Primorial>>>,
-    pieces: usize,
+    /// Whether the primorials are cut into pieces for a parallel reduction
+    /// ([`crate::params::primorial_pieces`]): on more than one thread.
+    pieces: bool,
 }
 
 impl Primorials {
-    /// New and empty; the primorials are cut into `pieces` pieces for a parallel reduction.
-    pub fn new(pieces: usize) -> Self {
+    /// New and empty; on more than one thread the primorials are cut into
+    /// pieces for a parallel reduction.
+    pub fn new(threads: usize) -> Self {
         Self {
             cache: Vec::new(),
-            pieces,
+            pieces: threads > 1,
         }
     }
 
@@ -139,7 +145,7 @@ impl Primorials {
             self.cache.resize(e + 1, None);
         }
         self.cache[e]
-            .get_or_insert_with(|| Arc::new(Primorial::new(e as u32, self.pieces)))
+            .get_or_insert_with(|| Arc::new(Primorial::new(e as u32, if self.pieces { crate::params::primorial_pieces(e as u32) } else { 1 })))
             .clone()
     }
 }
@@ -219,7 +225,7 @@ impl<'a> Descent<'a, 'static> {
             threads,
             max_tries,
             engine,
-            primorials: Primorials::new(if threads > 1 { crate::params::PRIMORIAL_CHUNKS } else { 1 }),
+            primorials: Primorials::new(threads),
             levels: vec![Level::new(n.clone(), pool, tdivexp, threads, engine, false)],
             enlarged_at: Vec::new(),
             deepest: 1,
@@ -293,7 +299,7 @@ impl<'a, 'j> Descent<'a, 'j> {
                 // at most max_tries candidates are realised for one number
                 *given_up += 1;
                 if let Some(observer) = observer {
-                    observer.dropped(index, &level.n);
+                    observer.dropped(index, &level.n, Some(&level.scan.timing), level.scan.active_primes());
                 }
                 None
             } else {
@@ -307,7 +313,7 @@ impl<'a, 'j> Descent<'a, 'j> {
                         None if index > 0 && *given_up < BACKTRACKS => {
                             *given_up += 1;
                             if let Some(observer) = observer {
-                                observer.dropped(index, &level.n);
+                                observer.dropped(index, &level.n, Some(&level.scan.timing), level.scan.active_primes());
                             }
                             break None;
                         }
@@ -322,7 +328,7 @@ impl<'a, 'j> Descent<'a, 'j> {
                             let made = pool.attempt();
                             if !level.scan.enlarge() {
                                 if let Some(observer) = observer {
-                                    observer.dropped(index, &level.n);
+                                    observer.dropped(index, &level.n, Some(&level.scan.timing), level.scan.active_primes());
                                 }
                                 break None;
                             }
@@ -397,7 +403,7 @@ impl<'a, 'j> Descent<'a, 'j> {
         assert!(level < self.levels.len());
         let q = self.levels[level].candidate.as_ref().expect("a candidate").q.clone();
         if let Some(observer) = self.observer {
-            observer.dropped(level + 1, &q);
+            observer.dropped(level + 1, &q, None, 0);
         }
         self.levels.truncate(level + 1);
         self.levels[level].scan.exclude(&q);
