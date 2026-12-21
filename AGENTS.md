@@ -18,13 +18,14 @@ LD_LIBRARY_PATH=… DASHU_ECPP_TEST_GPU=1 cargo test --release --features gpu -p
 
 - **永远不跑 debug 测试**（慢两个数量级，若干测试在 debug 下直接超时）。
 - `.cargo/config.toml` 默认 `-C target-cpu=native`，且开了 dashu-int 的 `fma-ntt`：产物不可移植，换机器要重编。
-- 改动之后，证书是回归的硬标准：同一个 n、种子、线程数，证书必须逐字节相同（只差 `Created` 一行）；CPU 引擎和 GPU 引擎的证书也要逐字节相同。
+- 改动之后，证书是回归的硬标准：同一个 n、种子、线程数，证书的步骤段（`[1]`..`[n]`）必须逐字节相同；整份文件只差 `Created` 一行、`[Running Times (Wall-Clock)]` 段和 `[Comments]` 里的 Engine 行——`ecpp prove` 默认写这三处的实时内容（2026-12-21 起），时间和硬件每次都变。CPU 引擎和 GPU 引擎的证书在步骤段上也要逐字节相同（Engine 行随引擎而异）。`Certificate::to_primo()`（`PrimoInfo::default()`）仍然只写步骤，不带这三处。
 
 ## 规矩
 
 - `monty-cuda/` 一行不改（另有人维护；需要它配合的优化在 PERF.md 里标了"不在本仓库改"）。
 - 不对 `ecpp/` 的文件跑 rustfmt：风格照周围代码，注释是简短的英文，行长不设限；`monty-cuda/src/host.rs` 永远不格式化。
 - 不入 git 的：`.zcode/`、用户的 `cert*`、`check.gp` 等演示文件。提交：一行总结 + 正文（英文），**不 push**，除非明确说了。
+- 版本号各 crate 自己的：workspace 里不放 `version`，`ecpp/Cargo.toml` 和 `monty-cuda/Cargo.toml` 各写各的（0.2.1 起如此），发哪个 crate 的版就升哪个，两边不连坐。
 - 不在文件系统根目录下搜索（这台机器挂了网络目录，全盘 find/grep 会卡死）。
 - 上游 crate 用 git pin（工作区 `Cargo.toml` 的 `[patch.crates-io]`）；升上游要跑全套测试并重看"实现段的计时"（有过一次升级后单线程实现 60 s → 95 s 没定位的先例）。
 

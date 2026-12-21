@@ -8,7 +8,7 @@
 
 mod primo;
 
-pub use primo::PrimoInfo;
+pub use primo::{PrimoInfo, PrimoTimes};
 
 use dashu_base::{DivRem as _, RemEuclid as _, UnsignedAbs as _};
 use dashu_int::{IBig, Sign, UBig};

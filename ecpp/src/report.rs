@@ -250,6 +250,16 @@ impl Reporter {
         self.state().alone = true;
     }
 
+    /// The wall-clock of the three phases so far (descent, realisation,
+    /// verification), the one running closed on its clock: what a
+    /// certificate's running times are made of ([`crate::ProofStats`]).
+    pub(crate) fn times(&self) -> (Duration, Duration, Duration) {
+        let state = self.state();
+        let mut took = state.took;
+        took[state.phase as usize] += Instant::now() - state.phase_since;
+        (took[0], took[1], took[2])
+    }
+
     /// A proof gone on with: the levels it has are settled (`level`, the
     /// bits of its number and of the next one, its discriminant), and the
     /// time left is estimated from there.

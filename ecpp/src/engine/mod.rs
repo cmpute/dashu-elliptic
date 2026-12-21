@@ -96,6 +96,12 @@ pub trait Engine: Send + Sync {
         None
     }
 
+    /// The name of the GPU, as the driver says it; `None` without one.
+    /// What a certificate's hardware line says ([`crate::ProofStats`]).
+    fn device_name(&self) -> Option<String> {
+        None
+    }
+
     /// Whether [`check_orders`](Self::check_orders) is worth being given
     /// every check there is at once: the prover then prepares all the curves
     /// of its steps before asking for any outcome.  The jobs are independent,

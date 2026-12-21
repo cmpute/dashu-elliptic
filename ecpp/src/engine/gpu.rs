@@ -583,6 +583,10 @@ impl Engine for GpuEngine {
         // the name has spaces: the values of the log have none
         self.device.name().ok().map(|name| name.split_whitespace().collect::<Vec<_>>().join("_"))
     }
+
+    fn device_name(&self) -> Option<String> {
+        self.name().ok()
+    }
 }
 
 /// The shape of the ladders for a modulus of `bits` bits: one wave of a

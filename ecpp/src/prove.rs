@@ -194,6 +194,30 @@ impl ProveOptions {
     }
 }
 
+/// What a proof did besides its certificate ([`prove_with_stats`]): the
+/// times of its phases, and the engine and the threads it ran on — the
+/// making of the running times of a certificate ([`crate::PrimoTimes`])
+/// and of the hardware line in its comments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProofStats {
+    /// The wall-clock of the whole proof: the call of [`prove_with_stats`]
+    /// to its return.
+    pub total: Duration,
+    /// The descent, the first phase.
+    pub descent: Duration,
+    /// The realisation of the steps, the second phase.
+    pub realisation: Duration,
+    /// The verification of the certificate before it was returned.
+    pub verification: Duration,
+    /// The engine that multiplied the points: `cpu`, or `gpu0` — the one
+    /// that was taken, where [`ProveOptions::engine`] says `auto`.
+    pub engine: String,
+    /// The name of the GPU, as the driver says it, when the engine is one.
+    pub device: Option<String>,
+    /// The threads the proof ran on.
+    pub threads: usize,
+}
+
 /// A progress file that cannot be used: `message` says why.
 fn progress_error(path: &Path, message: impl std::fmt::Display) -> ProveError {
     ProveError::Progress(format!("{}: {message}", path.display()))
@@ -267,6 +291,16 @@ fn journal_failure(reporter: &Reporter, journal: Option<&Journal>) {
 
 /// Proves that n is prime.
 ///
+/// [`prove_with_stats`] without the [`ProofStats`]: the same proof, of
+/// which only the certificate is returned.
+pub fn prove(n: &UBig, options: &ProveOptions) -> Result<Certificate, ProveError> {
+    prove_with_stats(n, options).map(|(certificate, _)| certificate)
+}
+
+/// Proves that n is prime, and says what the proof did besides its
+/// certificate ([`ProofStats`]): the times of the phases, the engine that
+/// multiplied the points and its GPU, the threads.
+///
 /// n is a probable prime: a composite is usually recognised by the first
 /// test and never returns a certificate.  Below 2^64 the certificate is
 /// empty.  The proof runs in two phases ([`crate::Descent`], then the
@@ -281,10 +315,23 @@ fn journal_failure(reporter: &Reporter, journal: Option<&Journal>) {
 /// run of the same number wrote there; if a write to the file fails, the
 /// proof is carried through and the journal given up on (the warning is in
 /// the report of a verbose proof, and in the log).
-pub fn prove(n: &UBig, options: &ProveOptions) -> Result<Certificate, ProveError> {
+pub fn prove_with_stats(n: &UBig, options: &ProveOptions) -> Result<(Certificate, ProofStats), ProveError> {
     // below 2^64 the test is deterministic and the certificate is empty
     if n.bit_len() <= 64 {
-        return if dashu_ntheory::is_probable_prime(n) { Ok(Certificate::empty(n)) } else { Err(ProveError::Composite(None)) };
+        return if dashu_ntheory::is_probable_prime(n) {
+            let stats = ProofStats {
+                total: Duration::ZERO,
+                descent: Duration::ZERO,
+                realisation: Duration::ZERO,
+                verification: Duration::ZERO,
+                engine: options.engine.to_string(),
+                device: None,
+                threads: options.threads(),
+            };
+            Ok((Certificate::empty(n), stats))
+        } else {
+            Err(ProveError::Composite(None))
+        };
     }
     let start = Instant::now();
     let bits = n.bit_len();
@@ -318,12 +365,15 @@ pub fn prove(n: &UBig, options: &ProveOptions) -> Result<Certificate, ProveError
         Ok(certificate) => reporter.done(&format!("{} steps", certificate.steps.len()), true),
         Err(error) => reporter.abandoned(error),
     }
+    // the phases are closed on their clocks: what they took, and the proof
+    let (descent, realisation, verification) = reporter.times();
+    let stats = ProofStats { total: start.elapsed(), descent, realisation, verification, engine: engine.as_ref().describe(), device: engine.as_ref().device_name(), threads };
     if options.verbose {
         let certificate = result.as_ref().map(|certificate| certificate.steps.len()).unwrap_or(0);
         eprintln!("ecpp: {} bits, {certificate} steps, attempt {}, {threads} threads: {:.2?}", bits, pool.attempt(), start.elapsed());
     }
     journal_failure(&reporter, journal.as_ref());
-    result
+    result.map(|certificate| (certificate, stats))
 }
 
 /// Phase 1 of the proof of n alone ([`prove`]): the descent, kept in the

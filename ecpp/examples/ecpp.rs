@@ -9,8 +9,15 @@
 //!
 //! A number is decimal, or hexadecimal with a `0x` prefix.  `prove` writes
 //! the certificate in Primo's `Format=4` to `FILE` (`-` for the standard
-//! output, the default) after checking it with this crate's verifier; the
-//! file can be verified again with `verify`, or in Primo (`Menu > Verify`).
+//! output, the default), then reads it back and parses it: the format has
+//! to stand and the file has to say what the proof said, or the files are
+//! taken back and the exit is 1.  The mathematics itself the proof verified
+//! already; how far that is to be trusted is what the third parties are
+//! for — `verify` here, Primo (`Menu > Verify`), and the `primecertisvalid`
+//! of PARI/GP and the `ecpp-check` of CM on the gp file.
+//! The certificate says what the proof was and what it ran on: the running
+//! times in the `[Running Times (Wall-Clock)]` section, the engine with its
+//! GPU, the processor and the threads in `[Comments]`.
 //! The same certificate goes to `FILE` with the extension `gp` instead, as
 //! the vector of a `primecert` of PARI/GP: `primecertisvalid` of PARI/GP
 //! and the `ecpp-check` of CM take it.
@@ -49,10 +56,11 @@
 //! The exit code is 0 for a prime, 1 for a composite or an invalid
 //! certificate, and 2 for a wrong command line.
 
+use std::fmt::Write as _;
 use std::time::Instant;
 
 use dashu_base::BitTest as _;
-use dashu_ecpp::{descend, prove, verify_with_threads, Certificate, EngineChoice, Params, ProveOptions, Schedule, COMMIT, VERSION};
+use dashu_ecpp::{descend, prove, prove_with_stats, verify_with_threads, Certificate, EngineChoice, Params, PrimoInfo, PrimoTimes, ProveOptions, ProofStats, Schedule, COMMIT, VERSION};
 use dashu_int::UBig;
 
 const USAGE: &str = "usage:
@@ -184,28 +192,32 @@ fn main() {
                 cache_dir: options.cache_dir.clone(),
                 progress: options.progress.clone(),
             };
-            let certificate = match prove(&n, &prove_options) {
-                Ok(certificate) => certificate,
+            let (certificate, stats) = match prove_with_stats(&n, &prove_options) {
+                Ok(proved) => proved,
                 Err(error) => {
                     eprintln!("ecpp: {error}");
                     std::process::exit(1);
                 }
             };
             let proved = start.elapsed();
-            let start = Instant::now();
-            if let Err(error) = verify_with_threads(&n, &certificate, options.threads()) {
-                eprintln!("ecpp: the certificate does not verify: {error}");
-                std::process::exit(1);
-            }
-            eprintln!("ecpp: {} bits, {} steps, proved in {proved:.2?} with the {} engine, verified in {:.2?}", n.bit_len(), certificate.steps.len(), options.engine, start.elapsed());
+            // the certificate goes out before it is checked again: the proof
+            // verified it already, and the second check, which almost never
+            // fails, takes the files back when it does
             let pari = certificate.to_pari();
-            let certificate = certificate.to_primo();
+            // what the proof was and what it ran on, as Primo has it
+            let info = PrimoInfo {
+                comments: vec![hardware_comment(&stats, cpu_model().as_deref())],
+                times: Some(PrimoTimes { first_phase: stats.descent, second_phase: stats.realisation, total: stats.total }),
+                ..Default::default()
+            };
+            let mut primo = String::new();
+            certificate.write_primo(&mut primo, &info);
             match options.out.as_deref().filter(|out| *out != "-") {
                 Some(path) => {
-                    if let Err(error) = std::fs::write(path, &certificate) {
+                    if let Err(error) = std::fs::write(path, &primo) {
                         usage(&format!("{path}: {error}"));
                     }
-                    match pari {
+                    match pari.as_ref() {
                         // the same certificate with the extension gp, for the
                         // verification of PARI/GP and of CM's ecpp-check
                         Some(pari) => {
@@ -219,8 +231,48 @@ fn main() {
                         None => eprintln!("ecpp: no primecert vector for a certificate with an N-1 or an N+1 step"),
                     }
                 }
-                None => print!("{certificate}"),
+                None => print!("{primo}"),
             }
+            let start = Instant::now();
+            // the file is read back and parsed: the format has to stand, and
+            // it has to say what the proof said.  The mathematics itself the
+            // proof verified already; how far that is to be trusted is what
+            // the third parties are for — `verify` here, Primo, PARI/GP and
+            // CM's ecpp-check, which the gp file is written for.
+            let mut failure = None;
+            match options.out.as_deref().filter(|out| *out != "-") {
+                Some(path) => match std::fs::read_to_string(path) {
+                    Ok(text) => match Certificate::from_primo(&text) {
+                        // the file has to be, byte for byte, what was written,
+                        // and to parse to the number proved
+                        Ok(read) if text == primo && read.n == n => {}
+                        Ok(_) => failure = Some(format!("{path}: it does not read back as what was proved")),
+                        Err(error) => failure = Some(format!("{path}: {error}")),
+                    },
+                    Err(error) => failure = Some(format!("{path}: {error}")),
+                },
+                None => {
+                    if let Err(error) = Certificate::from_primo(&primo) {
+                        failure = Some(format!("the certificate printed does not parse: {error}"));
+                    }
+                }
+            }
+            if let Some(message) = failure {
+                // a certificate that does not read back is not left behind
+                if let Some(path) = options.out.as_deref().filter(|out| *out != "-") {
+                    let _ = std::fs::remove_file(path);
+                    if let Some(gp) = pari.as_ref().map(|_| std::path::Path::new(path).with_extension("gp")) {
+                        let _ = std::fs::remove_file(&gp);
+                        eprintln!("ecpp: {message}; {path} and {} are taken back", gp.display());
+                    } else {
+                        eprintln!("ecpp: {message}; {path} is taken back");
+                    }
+                } else {
+                    eprintln!("ecpp: {message}");
+                }
+                std::process::exit(1);
+            }
+            eprintln!("ecpp: {} bits, {} steps, proved in {proved:.2?} with the {} engine, the file read back in {:.2?}", n.bit_len(), certificate.steps.len(), stats.engine, start.elapsed());
         }
         "descend" => {
             let n = number(&one("descend"));
@@ -323,6 +375,31 @@ fn number(text: &str) -> UBig {
         None => (10, text),
     };
     UBig::from_str_radix(digits, radix).unwrap_or_else(|_| usage(&format!("not a number: {text}")))
+}
+
+/// The line the `[Comments]` of a certificate says the hardware with: the
+/// engine that was taken, its GPU, the processor, the threads.
+fn hardware_comment(stats: &ProofStats, cpu: Option<&str>) -> String {
+    let mut line = format!("Engine={}", stats.engine);
+    if let Some(device) = &stats.device {
+        let _ = write!(line, " ({device})");
+    }
+    if let Some(cpu) = cpu {
+        let _ = write!(line, ", {cpu}");
+    }
+    let _ = write!(line, ", {} threads", stats.threads);
+    line
+}
+
+/// The model name of the processor (`/proc/cpuinfo`, Linux); `None`
+/// elsewhere, or when the file cannot be read.
+fn cpu_model() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    text.lines()
+        .find_map(|line| line.split_once(':').filter(|(key, _)| key.trim() == "model name").map(|(_, value)| value.trim().to_string()))
 }
 
 /// The value of `key` in a record of the log, the fields of which are

@@ -4,7 +4,7 @@ members = ["ecpp", "monty-cuda"]
 default-members = ["ecpp"]
 
 [workspace.package]
-version = "0.2.0"
+# no version here: each crate carries its own, and releases do not move together
 license = "GPL-3.0-or-later"
 repository = "https://github.com/cmpute/dashu-elliptic"
 

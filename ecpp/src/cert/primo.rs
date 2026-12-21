@@ -52,6 +52,14 @@
 //! no published description of the format; the meaning of the fields is
 //! taken from the ecpp-verifier of tomato42 and from certificates written
 //! by Primo.
+//!
+//! Of the sections this crate writes beside the steps, `[Comments]` takes
+//! the lines of [`PrimoInfo::comments`] (free text, Primo writes its own
+//! remarks there), and `[Running Times (Wall-Clock)]` the times of
+//! [`PrimoInfo::times`] (the one of the two running-time sections that
+//! Primo fills with the wall-clock of the proof; the reader of this crate
+//! takes neither, as it takes `[Running Times (Processes)]`, which this
+//! crate never writes).
 
 use std::fmt::Write as _;
 
@@ -77,6 +85,9 @@ pub struct PrimoInfo {
     pub comments: Vec<String>,
     /// The `File` line.
     pub file: String,
+    /// The running times of the proof.  When `None` (the default), the
+    /// `[Running Times (Wall-Clock)]` section is not written.
+    pub times: Option<PrimoTimes>,
 }
 
 impl Default for PrimoInfo {
@@ -87,8 +98,24 @@ impl Default for PrimoInfo {
             created: String::new(),
             comments: Vec::new(),
             file: String::new(),
+            times: None,
         }
     }
+}
+
+/// The running times of a proof, as the `[Running Times (Wall-Clock)]`
+/// section has them: the wall-clock of the descent (the first phase), of
+/// the realisation of the steps (the second phase), and of the whole proof
+/// (which takes the class pool and the verification besides the two
+/// phases, as `Total` minus the two phases says).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrimoTimes {
+    /// The `1stPhase` line.
+    pub first_phase: std::time::Duration,
+    /// The `2ndPhase` line.
+    pub second_phase: std::time::Duration,
+    /// The `Total` line.
+    pub total: std::time::Duration,
 }
 
 /// A number as Primo writes it.
@@ -173,6 +200,17 @@ fn unix_time() -> u64 {
         .unwrap_or(0)
 }
 
+/// Seconds as Primo writes them in the running times: two decimals below
+/// ten (`0.08s`), whole seconds from there on (`21322s`).
+fn seconds(took: std::time::Duration) -> String {
+    let secs = took.as_secs_f64();
+    if secs < 10.0 {
+        format!("{secs:.2}s")
+    } else {
+        format!("{}s", secs as u64)
+    }
+}
+
 /// Writes the certificate in Primo's `Format=4`.
 pub(crate) fn write(cert: &Certificate, out: &mut String, info: &PrimoInfo) {
     let n = cert.n.as_ibig();
@@ -194,6 +232,14 @@ pub(crate) fn write(cert: &Certificate, out: &mut String, info: &PrimoInfo) {
     writeln!(out, "[Comments]").unwrap();
     for line in &info.comments {
         writeln!(out, "{line}").unwrap();
+    }
+
+    if let Some(times) = &info.times {
+        writeln!(out).unwrap();
+        writeln!(out, "[Running Times (Wall-Clock)]").unwrap();
+        writeln!(out, "1stPhase={}", seconds(times.first_phase)).unwrap();
+        writeln!(out, "2ndPhase={}", seconds(times.second_phase)).unwrap();
+        writeln!(out, "Total={}", seconds(times.total)).unwrap();
     }
 
     writeln!(out).unwrap();
@@ -525,6 +571,40 @@ mod tests {
         // 2100 is not a leap year
         assert_eq!(format_created(4_107_542_400), "Mar-1-2100 12:00:00 AM");
         assert_eq!(format_created(1_772_366_400), "Mar-1-2026 12:00:00 PM");
+    }
+
+    #[test]
+    fn running_times() {
+        assert_eq!(seconds(std::time::Duration::from_millis(80)), "0.08s");
+        assert_eq!(seconds(std::time::Duration::from_millis(9_950)), "9.95s");
+        assert_eq!(seconds(std::time::Duration::from_secs(10)), "10s");
+        assert_eq!(seconds(std::time::Duration::from_secs(22_460)), "22460s");
+        // the section is written between the comments and the candidate, as Primo has it
+        let n = UBig::from(101u8);
+        let step = Step::Ec { s: UBig::from(5u8), w: IBig::from(67), curve: Curve::J(IBig::from(60)), t: UBig::from(3u8) };
+        let cert = Certificate { n, steps: vec![step], discriminants: Vec::new() };
+        let info = PrimoInfo {
+            comments: vec!["Engine=gpu0 (NVIDIA L20), Intel Xeon, 24 threads".to_string()],
+            times: Some(PrimoTimes {
+                first_phase: std::time::Duration::from_millis(80),
+                second_phase: std::time::Duration::from_secs(1_138),
+                total: std::time::Duration::from_secs(22_460),
+            }),
+            ..PrimoInfo::default()
+        };
+        let mut written = String::new();
+        cert.write_primo(&mut written, &info);
+        assert!(
+            written.contains(
+                "[Comments]\nEngine=gpu0 (NVIDIA L20), Intel Xeon, 24 threads\n\n[Running Times (Wall-Clock)]\n1stPhase=0.08s\n2ndPhase=1138s\nTotal=22460s\n\n[Candidate]\n"
+            ),
+            "{written}"
+        );
+        // without times, no section; the reader takes neither the comments nor the
+        // section, so what it reads is the certificate alone, and writes it again
+        assert!(!cert.to_primo().contains("Running Times"));
+        let read = Certificate::from_primo(&written).unwrap();
+        assert_eq!(read.to_primo(), cert.to_primo());
     }
 
     #[test]

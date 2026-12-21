@@ -73,13 +73,13 @@ mod testutil;
 mod scan;
 mod verify;
 
-pub use cert::{Certificate, Curve, PrimoInfo, Step};
+pub use cert::{Certificate, Curve, PrimoInfo, PrimoTimes, Step};
 pub use downrun::{Descent, GaveUp, Level, Primorials};
 pub use engine::{Engine, EngineChoice, PointJob, PointOutcome, Twist};
 pub use error::{EngineError, ParseError, ProveError, VerifyError};
 pub use params::tune;
 pub use progress::{Choice, Journal, Progress, ProgressLevel};
-pub use prove::{descend, is_prime, prove, Params, ProveOptions, Schedule, ALTERNATE_BITS};
+pub use prove::{descend, is_prime, prove, prove_with_stats, Params, ProveOptions, ProofStats, Schedule, ALTERNATE_BITS};
 pub use rng::Rng;
 pub use scan::{cornacchia, shape, Candidate, Pool, PoolData, Primorial, Scan, Shape};
 pub use verify::{verify, verify_with_threads};
