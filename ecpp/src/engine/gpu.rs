@@ -40,6 +40,15 @@
 //!   the plan's own power (a root of −1, or z^q) is one instance more.  The
 //!   ladder of Tonelli–Shanks and the verifications are the host's.
 //!
+//! From 14300 bits on the kernels are the transform family's
+//! ([`shape::suggest_nmul`]): its products go through number-theoretic
+//! transforms, and at 20480 bits its power takes 0.9 s where the schoolbook
+//! kernel takes 1.8 s, at 81884 bits 6.9 s against 41 s (monty-cuda's
+//! PLAN.md, 13.9).  The family computes modulo B^D - 1, so a modulus that
+//! shares a factor with that number (one with a small factor) is left to the
+//! host in a batch of powers, and gets the schoolbook kernels in a batch of
+//! ladders: either way the answer is what it was.
+//!
 //! A power kernel is not faster than a core: for up to a wave of instances
 //! ([`POW_WAVE`]) it takes what one power takes a thread of the host, and
 //! that is where it wins, in the instances it takes at once.  So a batch
@@ -174,6 +183,25 @@ impl GpuEngine {
 }
 
 impl GpuEngine {
+    /// A ring of the moduli on the shape, for the ladders; the shape it was
+    /// made on.  The transform family needs every modulus coprime to B^D - 1:
+    /// one that is not gets the schoolbook shape instead, the whole ring with it.
+    fn ladder_ring(&self, moduli: &[(UBig, Shape)], no_shape: &dyn Fn() -> EngineError) -> Result<(MontgomeryRing, Shape), EngineError> {
+        let shape = moduli[0].1;
+        let make = |shape| match moduli.len() {
+            1 => self.device.ring(moduli[0].0.clone(), Some(shape)),
+            _ => self.device.ring_per_modulus(&moduli.iter().map(|(modulus, _)| modulus.clone()).collect::<Vec<_>>(), Some(shape)),
+        };
+        match make(shape) {
+            Ok(ring) => Ok((ring, shape)),
+            Err(Error::TransformNotCoprime { .. }) => {
+                let shape = schoolbook_ladder_shape(moduli[0].0.bit_len()).ok_or_else(no_shape)?;
+                make(shape).map(|ring| (ring, shape)).map_err(gpu_error)
+            }
+            Err(error) => Err(gpu_error(error)),
+        }
+    }
+
     /// The order checks of the jobs, at most `wave` twists to a ring.
     fn check(&self, jobs: &[PointJob<'_>], wave: Option<usize>) -> Result<Vec<PointOutcome>, EngineError> {
         // the twists with a point: the point (t l, l^2) on (a l^2, b l^3)
@@ -211,19 +239,23 @@ impl GpuEngine {
         let mut at = 0;
         while at < order.len() {
             let bits = instances[order[at]].modulus.bit_len();
-            let shape = ladder_shape(bits).ok_or_else(|| EngineError(format!("no shape with ladders holds a modulus of {bits} bits")))?;
-            let probe = self.device.ring(instances[order[at]].modulus.clone(), Some(shape)).map_err(gpu_error)?;
+            let no_shape = || EngineError(format!("no shape with ladders holds a modulus of {bits} bits"));
+            let mut shape = ladder_shape(bits).ok_or_else(no_shape)?;
+            let modulus = instances[order[at]].modulus.clone();
+            let probe = self.ladder_ring(&[(modulus, shape)], &no_shape)?;
+            shape = probe.1;
             let wave = match wave {
                 Some(wave) => wave,
-                None => (probe.ladder_capacity().map_err(gpu_error)? / 4).max(1),
+                None => (probe.0.ladder_capacity().map_err(gpu_error)? / 4).max(1),
             };
             let end = (at + wave).max(1).min(order.len());
             let members = &order[at..end];
             let ring = if members.len() == 1 {
-                probe
+                probe.0
             } else {
-                let moduli = members.iter().map(|&i| instances[i].modulus.clone()).collect::<Vec<_>>();
-                self.device.ring_per_modulus(&moduli, Some(shape)).map_err(gpu_error)?
+                let moduli: Vec<UBig> = members.iter().map(|&i| instances[i].modulus.clone()).collect();
+                let of: Vec<(UBig, Shape)> = moduli.into_iter().map(|modulus| (modulus, shape)).collect();
+                self.ladder_ring(&of, &no_shape)?.0
             };
             self.run(&ring, members, &instances, &mut verdicts)?;
             at = end;
@@ -257,10 +289,37 @@ const POW_WAVE: usize = 192;
 /// of [`shape::suggest`] is taken there instead, whose wave is flat to 192
 /// (24000 bits: 2.9 s at 48 and at 192, 4.1 s at 384).
 const WIDE_POW_BITS: usize = 18_000;
+/// From this many bits on, the power kernel is the transform family's
+/// ([`shape::suggest_nmul`]).  Measured on an L20 with 192 instances to a
+/// wave (`pow_bench`, monty-cuda's PLAN.md 13.9), against the schoolbook
+/// shape taken below [`WIDE_POW_BITS`]: 1.17 s against 1.78 s at 20480 bits,
+/// 2.6 against 3.0 at 24572, 3.5 against 11.9 at 32768, 12.8 against 41.2 at
+/// 49152, 21.4 against 122.7 at 81884.  Lower, down to [`NMUL_MIN_BITS`], a
+/// wave of 192 is a wash (0.94 s against 0.97 s at 16384) while a batch of
+/// up to [`NMUL_SMALL_BATCH`] takes 0.7 s against 0.97 s: there the family
+/// is taken for small batches only.
+const NMUL_POW_BITS: usize = 20_480;
+/// The batch up to which the transform family is the faster one below
+/// [`NMUL_POW_BITS`]: its kernel is flat to 64 instances, and takes 1.35 to
+/// 1.8 times as long for 192.
+const NMUL_SMALL_BATCH: usize = 64;
+/// The smallest size the transform family is taken at, for the powers and
+/// for the ladders alike: the smallest it was measured at (1.4 times the
+/// schoolbook kernels for one power at 16384 bits, 1.5 for one ladder); the
+/// shapes of the family hold smaller numbers too, which were not measured.
+const NMUL_MIN_BITS: usize = 16_384;
 
-fn pow_shape(bits: usize) -> Option<Shape> {
-    if bits >= WIDE_POW_BITS { shape::suggest(bits) } else { shape::suggest_pow(bits) }
+fn pow_shape(bits: usize, count: usize) -> Option<Shape> {
+    shape::suggest_nmul(bits)
+        .filter(|_| bits >= NMUL_MIN_BITS && (bits >= NMUL_POW_BITS || count <= NMUL_SMALL_BATCH))
+        .or_else(|| if bits >= WIDE_POW_BITS { shape::suggest(bits) } else { shape::suggest_pow(bits) })
 }
+
+/// The time of one power of `bits` bits on the transform family's kernel
+/// for a wave of up to [`NMUL_SMALL_BATCH`] instances: the same `pow_bench`,
+/// 64 instances to a wave.
+const NMUL_POWER: [(usize, f64); 7] =
+    [(16384, 694.0), (20480, 871.0), (24572, 1449.0), (32768, 1923.0), (49152, 4167.0), (65536, 5551.0), (81884, 6940.0)];
 
 /// The time of one power of `bits` bits, in milliseconds: on a core of the
 /// host (dashu-int's, as the Miller–Rabin round of a cofactor runs it), and
@@ -291,10 +350,36 @@ fn power_of(table: &[(usize, f64)], bits: usize) -> f64 {
 /// What a batch of `count` powers of `bits` bits takes on the GPU, the ring
 /// and the results included, in milliseconds.  A ring of several moduli
 /// uploads a constant for every instance it could hold, a millisecond
-/// whatever the batch, and more for the R^2 of each of its moduli.
+/// whatever the batch, and more for the R^2 of each of its moduli (the
+/// transform family's constants are more: 30 ms for 192 moduli of 16384
+/// bits, 210 ms of 81884).  On the transform family the batch is timed wave
+/// by wave ([`nmul_ms`]).
 fn gpu_ms(count: usize, bits: usize) -> f64 {
     let ring = if count <= 1 { 0.1 } else { 0.9 + count as f64 * 0.9e-3 * (bits as f64 / 1000.0).powf(1.58) };
-    power_of(&KERNEL_POWER, bits) + ring + 0.15
+    let power = match pow_shape(bits, count) {
+        Some(shape) if shape.family() == Some(shape::Family::Nmul) => nmul_ms(count, bits, shape.nmul_lg()),
+        _ => power_of(&KERNEL_POWER, bits),
+    };
+    power + ring + 0.15
+}
+
+/// The time of `count` powers of `bits` bits on the transform family's
+/// kernel of transform length 2^`lg`: waves of at most [`POW_WAVE`], each
+/// the time of a wave of [`NMUL_SMALL_BATCH`] ([`NMUL_POWER`]) plus, from
+/// 64 to 192 instances, the part of the 35 % (LG 10) or 80 % (LG 11) more
+/// that 192 take (`pow_bench`); at LG 12 a ring holds 92, and takes the same
+/// for 64 and for 92.
+fn nmul_ms(count: usize, bits: usize, lg: u32) -> f64 {
+    let one = power_of(&NMUL_POWER, bits);
+    let wave = |n: usize| match lg {
+        12 => one * n.max(1).div_ceil(92) as f64,
+        _ => {
+            let more = if lg >= 11 { 0.8 } else { 0.35 };
+            one * (1.0 + n.saturating_sub(NMUL_SMALL_BATCH).min(POW_WAVE - NMUL_SMALL_BATCH) as f64 * more / (POW_WAVE - NMUL_SMALL_BATCH) as f64)
+        }
+    };
+    let waves = count.max(1).div_ceil(POW_WAVE);
+    wave(POW_WAVE) * (waves - 1) as f64 + wave(count - (waves - 1) * POW_WAVE)
 }
 
 /// The tests a level's cofactors take until the first probable prime, on the
@@ -449,35 +534,66 @@ impl GpuEngine {
 
     /// a_i^e_i mod m_i for every i, in one power kernel: an instance a
     /// modulus (or the one modulus of the batch) with an exponent.  The
-    /// moduli are odd and the bases below them.
+    /// moduli are odd and the bases below them.  A modulus the shape's
+    /// family cannot compute with (one sharing a factor with B^D - 1, on the
+    /// transform family) gets the host's power, which comes to the same.
     fn powers(&self, moduli: &[UBig], bases: &[UBig], exponents: &[UBig]) -> Result<Vec<UBig>, Error> {
         if moduli.is_empty() {
             return Ok(Vec::new());
         }
         let stream = &self.stream;
         let bits = moduli.iter().map(|m| m.bit_len()).max().expect("a batch");
-        let shape = pow_shape(bits).ok_or(Error::ModulusTooLarge { bits, max_bits: self.device.max_bits() })?;
-        let mut out = Vec::with_capacity(moduli.len());
-        let mut at = 0;
-        let wave = POW_WAVE;
+        let shape = pow_shape(bits, moduli.len()).ok_or(Error::ModulusTooLarge { bits, max_bits: self.device.max_bits() })?;
+        // the transform family computes modulo B^D - 1, and a modulus that
+        // shares a factor with it (one with a small factor) cannot go in
+        let transform = shape.family() == Some(shape::Family::Nmul);
+        let mut out: Vec<Option<UBig>> = vec![None; moduli.len()];
+        // the instances still to go up, in the order of the batch
+        let mut pending: Vec<usize> = (0..moduli.len()).collect();
         let mut cap = usize::MAX;
-        while at < moduli.len() {
+        'outer: while !pending.is_empty() {
             // a wave of instances, the ring's capacity the limit
-            let count = wave.min(cap).min(moduli.len() - at);
-            let ring = match self.device.ring_per_modulus(&moduli[at..at + count], Some(shape)) {
-                Ok(ring) => ring,
-                Err(Error::BatchTooLarge { max, .. }) if max > 0 => {
-                    cap = max;
-                    continue;
+            let count = POW_WAVE.min(cap).min(pending.len());
+            let mut wave: Vec<usize> = pending.drain(..count).collect();
+            let mut mods: Vec<UBig> = wave.iter().map(|&i| moduli[i].clone()).collect();
+            let mut split = false;
+            let ring = loop {
+                match self.device.ring_per_modulus(&mods, Some(shape)) {
+                    Ok(ring) => break ring,
+                    // more instances than a ring holds: fewer, from the first again
+                    Err(Error::BatchTooLarge { max, .. }) if max > 0 && max < count => {
+                        cap = max;
+                        pending.splice(..0, wave);
+                        continue 'outer;
+                    }
+                    Err(Error::TransformNotCoprime { .. }) if transform && !split => {
+                        // the family cannot take some of them: those get the host's power,
+                        // the rest make the ring; once only, so that a ring that still
+                        // refuses one is an error
+                        split = true;
+                        let (stay, leave): (Vec<usize>, Vec<usize>) =
+                            wave.into_iter().partition(|&i| shape.nmul_coprime(&moduli[i]));
+                        for &i in &leave {
+                            out[i] = Some(host::pow_mod(&bases[i], &exponents[i], &moduli[i]));
+                        }
+                        if stay.is_empty() {
+                            continue 'outer;
+                        }
+                        wave = stay;
+                        mods = wave.iter().map(|&i| moduli[i].clone()).collect();
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
             };
-            let a = ring.from_ubig(stream, &bases[at..at + count])?;
-            let r = ring.pow(stream, &a, &exponents[at..at + count])?;
-            out.extend(ring.to_ubig(stream, &r)?);
-            at += count;
+            let up: Vec<UBig> = wave.iter().map(|&i| bases[i].clone()).collect();
+            let exps: Vec<UBig> = wave.iter().map(|&i| exponents[i].clone()).collect();
+            let a = ring.from_ubig(stream, &up)?;
+            let r = ring.pow(stream, &a, &exps)?;
+            for (i, value) in wave.into_iter().zip(ring.to_ubig(stream, &r)?) {
+                out[i] = Some(value);
+            }
         }
-        Ok(out)
+        Ok(out.into_iter().map(|value| value.expect("every instance is done")).collect())
     }
 
     /// The Miller–Rabin rounds to base 2 on the GPU; `None` when it could
@@ -589,12 +705,22 @@ impl Engine for GpuEngine {
     }
 }
 
-/// The shape of the ladders for a modulus of `bits` bits: one wave of a
+/// The shape of the ladders for a modulus of `bits` bits: from
+/// [`NMUL_MIN_BITS`] on, the transform family's where the build has one that
+/// holds the modulus (a batch of a few
+/// twists takes the latency of one ladder, 1.5 times shorter there at 16384
+/// bits, and more above: monty-cuda's PLAN.md, 13.9); else a schoolbook
+/// shape, [`schoolbook_ladder_shape`].
+fn ladder_shape(bits: usize) -> Option<Shape> {
+    (bits >= NMUL_MIN_BITS).then(|| shape::suggest_nmul(bits)).flatten().filter(|&shape| shape::has_ladders(shape)).or_else(|| schoolbook_ladder_shape(bits))
+}
+
+/// The shape of the ladders among the schoolbook kernels: one wave of a
 /// small batch takes the latency of one ladder, which is shortest with
 /// about five limbs to a thread (PLAN.md in the git history says why), so
 /// the fewest threads that leave as many, up to 32; where that has no
 /// ladders, the shape of [`shape::suggest_ladder`].
-fn ladder_shape(bits: usize) -> Option<Shape> {
+fn schoolbook_ladder_shape(bits: usize) -> Option<Shape> {
     let n = shape::min_limbs(bits);
     let mut tpi = 1u32;
     while tpi < 32 && n.div_ceil(tpi as usize) > 5 {
@@ -673,12 +799,42 @@ mod tests {
         assert_eq!(ladder_shape(4096), Some(Shape::new(32, 5)));
         assert_eq!(ladder_shape(8192), Some(Shape::new(32, 9)));
         // beyond: the shapes of suggest_ladder, which have ladders
-        for &bits in &[16384, 32768, 65532] {
-            let shape = ladder_shape(bits).expect("a shape");
-            assert_eq!(Some(shape), shape::suggest_ladder(bits));
-            assert!(shape::has_ladders(shape) && shape.max_bits() >= bits, "{bits} bits: {shape}");
+        for &bits in &[16384, 24572] {
+            assert_eq!(schoolbook_ladder_shape(bits), shape::suggest_ladder(bits));
         }
         assert_eq!(ladder_shape(shape::max_bits() + 1), None);
+    }
+
+    /// The ladders and the powers of a size the transform family holds are
+    /// its; the powers below 20480 bits only for a small batch.
+    #[test]
+    fn the_shapes_of_the_transform_family() {
+        assert_eq!(ladder_shape(NMUL_MIN_BITS - 1), schoolbook_ladder_shape(NMUL_MIN_BITS - 1));
+        for &bits in &[NMUL_MIN_BITS, 24572, 81884] {
+            let shape = ladder_shape(bits).expect("a shape");
+            assert_eq!(Some(shape), shape::suggest_nmul(bits), "{bits} bits");
+            assert!(shape::has_ladders(shape) && shape.max_bits() >= bits, "{bits} bits: {shape}");
+        }
+        assert_eq!(pow_shape(NMUL_MIN_BITS, 64), shape::suggest_nmul(NMUL_MIN_BITS));
+        assert_eq!(pow_shape(NMUL_MIN_BITS - 1, 64), shape::suggest_pow(NMUL_MIN_BITS - 1));
+        assert_eq!(pow_shape(20480, 192), shape::suggest_nmul(20480));
+        assert_eq!(pow_shape(81884, 300), shape::suggest_nmul(81884));
+        // a wave of 192 below 20480 bits, and everything the family does not hold: as before
+        assert_eq!(pow_shape(16384, 192), shape::suggest_pow(16384));
+        assert_eq!(pow_shape(20000, 192), shape::suggest(20000));
+        assert_eq!(pow_shape(1000, 192), shape::suggest_pow(1000));
+        assert_eq!(pow_shape(90000, 64), shape::suggest(90000));
+        // the model follows the shape and the waves: 64 instances of 16384
+        // bits are the family's and cost less than the schoolbook kernel of
+        // 192; a wave of 192 costs 1.35 times one of 64 at 20480 bits, 1.8
+        // times at 32768, and twice one ring at 49152
+        let ring = |count: usize, bits: usize| 0.9 + count as f64 * 0.9e-3 * (bits as f64 / 1000.0).powf(1.58) + 0.15;
+        let kernel = |count: usize, bits: usize| gpu_ms(count, bits) - ring(count, bits);
+        assert!(kernel(64, 16384) < gpu_ms(192, 16384));
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-6 * b.abs().max(1.0);
+        assert!(close(kernel(192, 20480), 1.35 * kernel(64, 20480)));
+        assert!(close(kernel(192, 32768), 1.8 * kernel(64, 32768)));
+        assert!(close(kernel(93, 49152), 2.0 * kernel(64, 49152)));
     }
 
     /// The Miller–Rabin rounds on the GPU are the CPU's: on primes, on
@@ -705,6 +861,61 @@ mod tests {
             let expected = CpuEngine.probable_to_base_2(&refs, 3);
             assert_eq!(gpu.probable_to_base_2(&refs, 3), expected, "{bits} bits");
             assert!(expected.iter().filter(|p| **p).count() >= 5, "some probable primes at {bits} bits");
+        }
+    }
+
+    /// An odd number of `bits` bits, every 23rd a multiple of one of the
+    /// factors of B^D - 1, which the transform family cannot compute with.
+    fn odd_composites(rng: &mut Rng, bits: usize, count: usize) -> Vec<UBig> {
+        let top = UBig::ONE << (bits - 1);
+        (0..count)
+            .map(|i| {
+                let n = (rng.next_below(&top) << 1usize) | &top | UBig::from(1u8);
+                match [3u32, 5, 17, 257].get(i / 23).filter(|_| i % 23 == 0) {
+                    Some(&f) => &n * f,
+                    None => n,
+                }
+            })
+            .collect()
+    }
+
+    /// The Miller–Rabin rounds of the transform family are the CPU's, on
+    /// odd composites of 16384 bits (a small batch: the family only below
+    /// 20480 bits) and of 20480 bits (one past a wave of 64).  The host
+    /// takes the ones with a factor of B^D - 1, with the CPU's answers.
+    #[test]
+    fn the_transform_family_agrees_with_the_cpu() {
+        let Some(mut gpu) = gpu() else { return };
+        gpu.force_powers = true;
+        let mut rng = Rng::from_seed(77);
+        for (bits, count) in [(16384, 60), (20480, 66)] {
+            let ns = odd_composites(&mut rng, bits, count);
+            assert_eq!(pow_shape(ns[0].bit_len(), count), shape::suggest_nmul(ns[0].bit_len()), "{bits} bits");
+            let refs: Vec<&UBig> = ns.iter().collect();
+            let expected = CpuEngine.probable_to_base_2(&refs, 24);
+            assert!(expected.iter().all(|&p| !p), "odd numbers are not probable primes");
+            assert_eq!(gpu.probable_to_base_2(&refs, 24), expected, "{bits} bits");
+        }
+    }
+
+    /// The powers of the transform family are the host's over its waves:
+    /// 130 moduli of 20480 bits in one ring, and 93 of 49152 bits, one more
+    /// than a ring of the longest transform holds, with short exponents (a
+    /// Miller–Rabin round of that size is half a minute on a core).
+    #[test]
+    fn the_waves_of_the_transform_family() {
+        let Some(mut gpu) = gpu() else { return };
+        gpu.force_powers = true;
+        let mut rng = Rng::from_seed(79);
+        for bits in [20480, 49152] {
+            let count = if bits == 20480 { 130 } else { 93 };
+            let ns = odd_composites(&mut rng, bits, count);
+            assert_eq!(pow_shape(ns[0].bit_len(), count), shape::suggest_nmul(ns[0].bit_len()), "{bits} bits");
+            assert!(ns.iter().any(|n| !shape::suggest_nmul(bits).expect("a shape").nmul_coprime(n)), "one the family cannot take");
+            let exps: Vec<UBig> = ns.iter().map(|_| (rng.next_below(&(UBig::ONE << 200)) << 1usize) | UBig::ONE).collect();
+            let got = gpu.powers(&ns, &vec![UBig::from(2u8); count], &exps).expect("the GPU engine");
+            let expected: Vec<UBig> = ns.iter().zip(&exps).map(|(n, e)| host::pow_mod(&UBig::from(2u8), e, n)).collect();
+            assert_eq!(got, expected, "{bits} bits");
         }
     }
 
