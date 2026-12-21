@@ -143,8 +143,11 @@ const TOP_CPU: [(usize, f64); 7] = [(1000, 9.0), (2000, 30.0), (3000, 80.0), (40
 const FIRST: [(usize, f64); 8] = [(1000, 70.0), (2000, 92.0), (3000, 84.0), (4096, 60.0), (5000, 140.0), (6646, 390.0), (8192, 1750.0), (10000, 4060.0)];
 
 /// The pool of the proof (the class data of its discriminants), built before
-/// the descent on one thread, in milliseconds, by the bits of the proof.
-const POOL: [(usize, f64); 5] = [(1000, 11.0), (2000, 21.0), (3000, 387.0), (4096, 2790.0), (10000, 2810.0)];
+/// the descent on every thread there are ([`crate::disc::class_data`]), in
+/// milliseconds, by the bits of the proof: the sieve of the class numbers up
+/// to the bound of the discriminants, which grows with it as its 3/2 power
+/// ([`crate::params::dmax_bits`]), then the table.
+const POOL: [(usize, f64); 7] = [(1000, 9.5), (2000, 15.3), (3000, 306.0), (4096, 311.0), (8192, 1765.0), (12288, 11900.0), (22551, 32800.0)];
 
 /// The bits a level takes off the number, on the average, by the bits of
 /// the number: the same proofs.

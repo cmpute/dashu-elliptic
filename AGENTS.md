@@ -23,6 +23,7 @@ LD_LIBRARY_PATH=… DASHU_MONTY_CUDA_TEST_GPU=1 cargo test --release -p dashu-mo
 ```
 
 - **永远不跑 debug 测试**（两个 crate 都是：慢两个数量级，若干测试在 debug 下直接超时）。
+- 不带 `--features gpu` 的 `cargo test -p dashu-ecpp` 会把 `target/release/examples/ecpp` 重编成没有 GPU 引擎的版本，之后再跑带 `--features gpu` 的 build 还报"已完成"不重编（`touch ecpp/examples/ecpp.rs` 再 build）：跑完 CPU 测试要量 GPU 的证明，先重编。
 - monty-cuda 的 GPU 测试用 `DASHU_MONTY_CUDA_TEST_DEVICE=n` 选卡；`agrees_with_gmp_ecm` 默认忽略（要 GMP-ECM 的残数文件，它的 README 写了用法）。
 - monty-cuda 的静态检查：`cargo clippy --release -p dashu-monty-cuda --all-targets -- -D warnings`、`cargo fmt -p dashu-monty-cuda -- --check`、`cargo doc -p dashu-monty-cuda`。
 - monty-cuda 的基准 `pow_bench`、`ladder_bench`、`shape_bench`（`cargo run --release -p dashu-monty-cuda --example 名字`）要在空闲的 GPU 上跑，机器被别的任务占着时量出来的数不能用。变换族（16384 位以上）的位数是 16384、20480、24572、32768、49152、65536、81884；`ladder_bench` 里 schoolbook 的 Weierstrass 梯乘一条曲线在 16384 位要 9 秒、50000 位以上要几分钟，用 `DASHU_MONTY_CUDA_BENCH_COUNTS=1,64`、`DASHU_MONTY_CUDA_BENCH_REPS=1`、`DASHU_MONTY_CUDA_BENCH_NOHOST=1` 限制，在变换族的形状上量用 `DASHU_MONTY_CUDA_BENCH_SHAPE=nLG,B`。
@@ -49,7 +50,7 @@ fma-ntt 开）。改了乘法后端、GPU 内核、算法或换了机器，下�
 | 换机器 / 换 GPU 型号 | `eta.rs` 的全部表（`TOP_GPU/TOP_CPU`、`SHAPE_*`、`FIRST`、`POOL`、`CHECKS`、`VERIFY`、`GAIN`）；`AUTO_GPU_BITS`；`ALTERNATE_BITS` | `ecpp/src/eta.rs`、`engine/mod.rs`、`prove.rs` | 见下面"怎么量" |
 | dashu-int / fma-ntt / 大数乘除 | `TOP_CPU`、`SHAPE_CPU`、`POOL`、`FIRST`；`cst::tune` 的 tdivexp 列；`params::primorial_pieces`（剩余树按 e 的分片数，树快了最有的片数会变）；`disc::scalar_multiplication` 的系数；`AUTO_GPU_BITS`（CPU 侧快了交叉点会移） | `eta.rs`、`params.rs`、`disc.rs`、`engine/mod.rs` | 整证明对照 + 微基准（乘、除、BPSW 对 GMP 的比值变了就要跟） |
 | monty-cuda 的内核 | `TOP_GPU`、`SHAPE_GPU`、`CHECKS`；`gpu.rs` 的 `HOST_POWER`/`KERNEL_POWER`（挑批的代价模型）、`POW_WAVE`（一波平到 192；变换族的到 64 才平，最长的变换一个 ring 装 92）、`WIDE_POW_BITS`（18_000）、`NMUL_MIN_BITS` 和 `nmul_ms`/`ring_ms`（变换族按形状的代价表，`pow_shape` 拿它对 `KERNEL_POWER` 比着选形状）、`ladder_shape`；monty-cuda 自己的选型规则（`shape.rs` 的 `suggest`、`suggest_pow`、`suggest_ladder`、`suggest_nmul`）、窗口 `build.rs::pow_window`、变换族模幂的幂表存变换还是存数字（`kernels/nmul_kernels.cuh` 的 `dmc_nm_pow_table`，和 `shape::pow_table_hats` 必须一致） | `eta.rs`、`engine/gpu.rs`、`monty-cuda/src/shape.rs` | `pow_bench`（变换族也在里面）、`ladder_bench`（数记在 `monty-cuda/PLAN.md` 第 13 节）、一层的阶检验对 CPU 同层 |
-| 扫描 / 评分 / 池的算法 | `eta.rs::GAIN`（每层平均增益）；`scan.rs::PATIENCE`（40）、评分里扫描代价的权重；`params.rs::MIN_PRIME`（4.0）、`cst::tune`；`downrun.rs::BACKTRACKS`（1）；`scan.rs::delta`（tdivexp/2+1，最小增益） | `eta.rs`、`scan.rs`、`params.rs`、`downrun.rs` | 十个随机素数的平均/最慢（链长、下行、单步最贵），每改一个旋钮一组 |
+| 扫描 / 评分 / 池的算法 | `eta.rs::GAIN`（每层平均增益）、`eta.rs::POOL`（建池时间）；`params::dmax_bits`（判别式上界，cm 的规则；`class_data` 的代价按它的 3/2 次方涨）、`POOL_HMAX`/`POOL_OMAX`（准入，池的大小卡在这里）；`scan.rs::PATIENCE`（40）、评分里扫描代价的权重；`params.rs::MIN_PRIME`（4.0）、`cst::tune`；`downrun.rs::BACKTRACKS`（1）；`scan.rs::delta`（tdivexp/2+1，最小增益） | `eta.rs`、`scan.rs`、`params.rs`、`downrun.rs` | 十个随机素数的平均/最慢（链长、下行、单步最贵），每改一个旋钮一组 |
 | 调度（交替 / 后台作业） | `ALTERNATE_BITS`（2048）；`Scheduler::limit_of`（8192 位上量过 6 到 24：12 以上是平的，以下作业排队；大尺寸和 4 线程上没量）；抢占做没做（PERF.md 第 3 条） | `prove.rs`、`schedule.rs` | 两阶段对交替，同一批素数；4 线程和 24 线程都要 |
 | 扫描里一批要试多少个候选（命中位置的分布） | `POW_WAVE`：变换族的波越大每个实例越便宜，但平均第 64 个候选就命中（PERF.md 第 9 条） | `ecpp/src/engine/gpu.rs` | 整证明对照，16384 位以上，波 64 对 192 |
 | 验证器 | `eta.rs::VERIFY` | `eta.rs` | 整证明的 verify_ms（注意它超线性：4096 位 0.37 s → 10000 位 9.5 s） |

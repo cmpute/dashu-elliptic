@@ -21,6 +21,7 @@
 
 use crate::classpoly::kummer::DEGREES;
 use crate::params::{self as cst, DISC_MAXFAC};
+use crate::par;
 
 /// One discriminant of the pool.
 #[derive(Debug, Clone, PartialEq)]
@@ -468,77 +469,90 @@ struct Classes {
 ///
 /// Every reduced form is counted, imprimitive ones included: for a
 /// fundamental d they are the class group; for 4d, d odd, the forms of d
-/// come besides the h(4d) proper ones.
+/// come besides the h(4d) proper ones.  A count is kept at 65535 when it
+/// passes it: no discriminant of a pool has such a class number.
 ///
 /// Class numbers are obtained by counting the reduced forms (a, b, c) of
 /// discriminant b^2 - 4ac = -d, i.e. |b| <= a <= c with b >= 0 when |b| = a
 /// or a = c, in one pass over all (a, b, c): for fixed (a, b) the
 /// discriminants 4ac - b^2, c >= a, form an arithmetic progression with
-/// step 4a.  The range of d is processed in chunks that fit in the cache, as
-/// in Enge's CM library.  (Enumerating the forms of every discriminant of
-/// the pool instead takes minutes: `reduced_forms` walks all a up to
-/// sqrt(|D|/3).)
+/// step 4a.  The range of d is processed in chunks that fit in a cache, as
+/// in Enge's CM library, on every thread there are
+/// ([`crate::par::default_threads`]): the chunks are independent, and the
+/// sieve is what making a pool costs, once.  (Enumerating the forms of
+/// every discriminant of the pool instead takes minutes: `reduced_forms`
+/// walks all a up to sqrt(|D|/3).)
 pub fn class_data(dmax: u64) -> (Vec<u16>, Vec<f32>) {
-    let mut sieve = vec![Classes { h: 0, lgh: 0.0 }; dmax as usize + 1];
-    let amax = ((dmax as f64 / 3.0).sqrt() as u64) + 1;
     const CHUNK: u64 = 1 << 16;
-    let mut lo = 0u64;
-    while lo <= dmax {
+    let parts = par::map((dmax / CHUNK) as usize + 1, par::default_threads(), |k| {
+        let lo = k as u64 * CHUNK;
         let hi = (lo + CHUNK).min(dmax + 1);
-        let chunk = &mut sieve[lo as usize..hi as usize];
-        for a in 1..=amax {
-            let step = 4 * a;
-            let aa = 4 * a * a;
-            // every form found adds 1/a to lgh
-            let inv = 1f32 / a as f32;
-            // b = 0 and b = a: once each, c >= a
-            for b in [0u64, a] {
-                let d0 = aa - b * b;
-                if d0 >= hi {
-                    continue;
-                }
-                let mut d = if d0 < lo {
-                    d0 + step * (lo - d0).div_ceil(step)
-                } else {
-                    d0
-                };
-                while d < hi {
-                    let slot = &mut chunk[(d - lo) as usize];
-                    slot.h += 1;
-                    slot.lgh += inv;
-                    d += step;
-                }
-            }
-            // 0 < b < a: c = a once, c > a twice (b and -b)
-            for b in 1..a {
-                let d0 = aa - b * b;
-                if d0 >= hi {
-                    continue;
-                }
-                let mut d = d0;
-                if d0 >= lo {
-                    let slot = &mut chunk[(d0 - lo) as usize];
-                    slot.h += 1;
-                    slot.lgh += inv;
-                    d += step;
-                } else {
-                    d += step * (lo - d0).div_ceil(step);
-                }
-                while d < hi {
-                    let slot = &mut chunk[(d - lo) as usize];
-                    slot.h += 2;
-                    slot.lgh += inv + inv;
-                    d += step;
-                }
-            }
-        }
-        lo = hi;
+        let mut chunk = vec![Classes { h: 0, lgh: 0.0 }; (hi - lo) as usize];
+        sieve_chunk(&mut chunk, lo);
+        let h = chunk.iter().map(|slot| slot.h).collect::<Vec<u16>>();
+        let lgh = chunk.iter().map(|slot| slot.lgh).collect::<Vec<f32>>();
+        (h, lgh)
+    });
+    let mut h = Vec::with_capacity(dmax as usize + 1);
+    let mut lgh = Vec::with_capacity(dmax as usize + 1);
+    for (hs, ls) in parts {
+        h.extend(hs);
+        lgh.extend(ls);
     }
-    let h = sieve.iter().map(|slot| slot.h).collect();
-    let lgh = sieve.iter().map(|slot| slot.lgh).collect();
     (h, lgh)
 }
 
+/// The forms of the discriminants -d for lo <= d < lo + chunk.len() counted
+/// into `chunk` ([`class_data`]).
+fn sieve_chunk(chunk: &mut [Classes], lo: u64) {
+    let hi = lo + chunk.len() as u64;
+    // a form has 4ac - b^2 >= 3a^2: none of this chunk's has a past sqrt(hi / 3)
+    let amax = (hi / 3).isqrt() + 1;
+    for a in 1..=amax {
+        let step = 4 * a;
+        let aa = 4 * a * a;
+        // every form found adds 1/a to lgh
+        let inv = 1f32 / a as f32;
+        // b = 0 and b = a: once each, c >= a
+        for b in [0u64, a] {
+            let d0 = aa - b * b;
+            if d0 >= hi {
+                continue;
+            }
+            let mut d = if d0 < lo {
+                d0 + step * (lo - d0).div_ceil(step)
+            } else {
+                d0
+            };
+            while d < hi {
+                let slot = &mut chunk[(d - lo) as usize];
+                slot.h = slot.h.saturating_add(1);
+                slot.lgh += inv;
+                d += step;
+            }
+        }
+        // 0 < b < a: c = a once, c > a twice (b and -b); only the b whose c = a form is below hi count
+        let bmin = if aa <= hi { 1 } else { (aa - hi).isqrt() + 1 };
+        for b in bmin..a {
+            let d0 = aa - b * b;
+            let mut d = d0;
+            if d0 >= lo {
+                let slot = &mut chunk[(d0 - lo) as usize];
+                slot.h = slot.h.saturating_add(1);
+                slot.lgh += inv;
+                d += step;
+            } else {
+                d += step * (lo - d0).div_ceil(step);
+            }
+            while d < hi {
+                let slot = &mut chunk[(d - lo) as usize];
+                slot.h = slot.h.saturating_add(2);
+                slot.lgh += inv + inv;
+                d += step;
+            }
+        }
+    }
+}
 /// The pool: the fundamental discriminants D, -dmax <= D < 0, whose odd
 /// prime factors are among `primes` (odd, increasing), with class number at
 /// most `hmax` and odd part at most `omax`, or else with a cheap realisation
@@ -558,25 +572,30 @@ pub(crate) fn table_with(classes: &(Vec<u16>, Vec<f32>), primes: &[u64], dmax: u
     let lgh = &lgh[..=dmax as usize];
     let lgh = |abs_d: u64| lgh[abs_d as usize] as f64;
 
-    // rem[d] = d with the 2's and the primes of the set divided out
-    let mut rem: Vec<u32> = (0..=dmax as u32).collect();
-    for r in rem.iter_mut().skip(2).step_by(2) {
-        while *r % 2 == 0 {
-            *r /= 2;
-        }
-    }
-    for &p in primes {
-        for r in rem.iter_mut().skip(p as usize).step_by(p as usize) {
-            while *r as u64 % p == 0 {
-                *r /= p as u32;
+    // rem[d] = d with the 2's and the primes of the set divided out: the
+    // smooth d are told from the others without factoring them.  Past the
+    // range of a u32 there is no such table, and the factoring below decides.
+    let rem = (dmax <= u32::MAX as u64).then(|| {
+        let mut rem: Vec<u32> = (0..=dmax as u32).collect();
+        for r in rem.iter_mut().skip(2).step_by(2) {
+            while *r % 2 == 0 {
+                *r /= 2;
             }
         }
-    }
+        for &p in primes {
+            for r in rem.iter_mut().skip(p as usize).step_by(p as usize) {
+                while *r as u64 % p == 0 {
+                    *r /= p as u32;
+                }
+            }
+        }
+        rem
+    });
 
     let mut table = Vec::new();
     for abs_d in 3..=dmax {
         let hd = h[abs_d as usize];
-        if hd == 0 || hd as u32 > hmax || rem[abs_d as usize] != 1 {
+        if hd == 0 || hd as u32 > hmax || rem.as_ref().is_some_and(|rem| rem[abs_d as usize] != 1) {
             continue;
         }
         // fundamental: -d = 1 mod 4 squarefree, or -d = 4m with m = 2, 3 mod 4 squarefree
