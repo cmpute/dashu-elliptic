@@ -8,7 +8,10 @@
 //! One [`Scheduler`] per proof, on the thread that calls [`crate::prove`].  It
 //! follows the descent ([`DescentObserver`]): every settled level gets a job,
 //! every level given up takes its job away, and a job's result counts only
-//! for the candidate it was given (`generation`).  The jobs run on at most
+//! for the candidate it was given (`generation`).  A level's job waits for
+//! the level below to be settled: until the scan below found a candidate,
+//! the number of the level may still be ruled out, and its job would be
+//! stale.  The jobs run on at most
 //! [`Scheduler::limit`] background threads, which a proof starts around its
 //! descent ([`Scheduler::worker`]) and which wait for work.
 //!
@@ -82,6 +85,11 @@ struct Work {
 
 /// Where a settled level is.
 enum State {
+    /// Settled, but its number may still be ruled out: the scan of the level
+    /// below it has not found a candidate yet ([`Scheduler::down`]).  Its job
+    /// would be stale if that scan found nothing, as it does for a number in
+    /// five at the sizes measured; so it waits for the level below.
+    Held,
     /// Waiting for a thread the descent leaves.
     Queued,
     /// On a thread.
@@ -227,7 +235,9 @@ impl<'a> Scheduler<'a> {
     fn take(&self) -> Option<usize> {
         let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            let queued = shared.work.iter().position(|work| matches!(work.state, State::Queued));
+            // through with the descent, a held level is one more to do: nothing below it will settle
+            let ready = |state: &State| matches!(state, State::Queued) || (shared.closed && matches!(state, State::Held));
+            let queued = shared.work.iter().position(|work| ready(&work.state));
             if shared.closed && queued.is_none() {
                 return None;
             }
@@ -386,7 +396,7 @@ impl<'a> Scheduler<'a> {
             self.run(level);
         }
         // those on the background threads end there; the line goes on meanwhile
-        let ended = |shared: &Shared| shared.work.iter().all(|work| !matches!(work.state, State::Queued | State::Running));
+        let ended = |shared: &Shared| shared.work.iter().all(|work| !matches!(work.state, State::Queued | State::Held | State::Running));
         while !ended(&self.shared.lock().unwrap_or_else(PoisonError::into_inner)) {
             let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = self.changed.wait_timeout(shared, Duration::from_millis(100)).unwrap_or_else(PoisonError::into_inner);
@@ -499,12 +509,19 @@ impl DescentObserver for Scheduler<'_> {
         shared.work.truncate(level);
         shared.generations += 1;
         let generation = shared.generations;
-        shared.work.push(Work { generation, n: n.clone(), candidate: candidate.clone(), submitted: Instant::now(), state: State::Queued });
+        // held until the level below has a candidate: until then its job could be stale
+        shared.work.push(Work { generation, n: n.clone(), candidate: candidate.clone(), submitted: Instant::now(), state: State::Held });
+        // the level above is told that its number has a step below it: its job may start
+        if let Some(above) = level.checked_sub(1).and_then(|above| shared.work.get_mut(above)) {
+            if matches!(above.state, State::Held) {
+                above.state = State::Queued;
+            }
+        }
         drop(shared);
         self.changed.notify_all();
     }
 
-    fn dropped(&self, from: usize, _: &UBig) {
+    fn dropped(&self, from: usize, _: &UBig, _: Option<&ScanTiming>, _: usize) {
         // the results coming for these levels are dropped: their generations are gone with them
         let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         shared.work.truncate(from);
@@ -605,6 +622,48 @@ mod tests {
                 assert_eq!(said(&alternating), said(&two_phase), "batches {}, {threads} threads", engine.batches());
             }
         }
+    }
+
+    #[test]
+    fn a_job_waits_for_the_level_below() {
+        // The job of a settled level is held until the level below is settled:
+        // the scan there may find nothing, and the level above takes another
+        // candidate.  Released, the job is queued; what is held when the
+        // descent is through starts with the rest.
+        let (_, descent) = chain();
+        let reporter = Reporter::silent();
+        let scheduler = Scheduler::new(descent.pool, &CpuEngine, 5, 4, None, &reporter);
+        let settled = |level: usize| {
+            let candidate = descent.levels[level].candidate.clone().expect("a settled level");
+            let choice = Choice { d: 0, m: candidate.m.clone(), q: candidate.q.clone(), veven: candidate.veven };
+            (descent.levels[level].n.clone(), choice, candidate)
+        };
+        let (n, choice, candidate) = settled(0);
+        scheduler.down(0, &n, &choice, &candidate, &ScanTiming::default());
+        {
+            let shared = scheduler.shared.lock().unwrap();
+            assert!(matches!(shared.work[0].state, State::Held), "nothing below the level is settled");
+            assert!(shared.work.iter().all(|work| !matches!(work.state, State::Queued)));
+        }
+        let (n, choice, candidate) = settled(1);
+        scheduler.down(1, &n, &choice, &candidate, &ScanTiming::default());
+        {
+            let shared = scheduler.shared.lock().unwrap();
+            assert!(matches!(shared.work[0].state, State::Queued), "released by the level below");
+            assert!(matches!(shared.work[1].state, State::Held));
+        }
+        // the level below has nothing: the level takes another candidate, and its job is held again
+        scheduler.dropped(1, &descent.levels[1].n, None, 0);
+        let (n, choice, candidate) = settled(0);
+        scheduler.down(0, &n, &choice, &candidate, &ScanTiming::default());
+        {
+            let shared = scheduler.shared.lock().unwrap();
+            assert_eq!(shared.work.len(), 1);
+            assert!(matches!(shared.work[0].state, State::Held));
+        }
+        // the descent is through: the held job is one to run
+        scheduler.close();
+        assert_eq!(scheduler.take(), Some(0));
     }
 
     #[test]
