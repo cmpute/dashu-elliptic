@@ -410,36 +410,19 @@ impl<'a> Scheduler<'a> {
         if let Some(payload) = poisoned {
             resume_unwind(payload);
         }
-        // the checks, all at once for an engine that batches
-        let mut jobs: Vec<(usize, PointJob<'_>)> = Vec::new();
-        if self.at_once {
-            let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            for level in 0..count {
-                if done[level] {
-                    continue;
-                }
-                if let State::Done(Ok(ready)) = &shared.work[level].state {
-                    let candidate = descent.levels[level].candidate.as_ref().expect("a settled level");
-                    for curve in &ready.curves {
-                        let job = PointJob { modulus: &descent.levels[level].n, twists: curve.twists.clone(), m: &candidate.m, q: &candidate.q };
-                        jobs.push((level, job));
-                    }
-                }
-            }
-        }
-        if !jobs.is_empty() {
-            let (levels, point_jobs): (Vec<usize>, Vec<PointJob<'_>>) = jobs.into_iter().unzip();
-            let mut rngs: Vec<Rng> = levels.iter().map(|&level| level_rng(self.seed, level)).collect();
-            let start = Instant::now();
-            let outcomes = self.engine.check_orders(&point_jobs, &mut rngs);
-            let took = start.elapsed();
-            self.reporter.checks(point_jobs.len(), took);
+        // the checks, all at once for an engine that batches: the predicted
+        // twist of every level first, alone — the engine multiplies every
+        // twist it is given, and the fallbacks are wasted work once the
+        // prediction holds; the levels it leaves go on with their other
+        // curves, in one call more
+        let settled_by = |jobs: &[(usize, PointJob<'_>)], took: Duration, outcomes: Result<Vec<PointOutcome>, EngineError>| {
+            self.reporter.checks(jobs.len(), took);
             let outcomes: Vec<Result<PointOutcome, EngineError>> = match outcomes {
                 Ok(outcomes) => outcomes.into_iter().map(Ok).collect(),
-                Err(error) => vec![Err(error); point_jobs.len()],
+                Err(error) => vec![Err(error); jobs.len()],
             };
             let mut tried: Vec<Vec<Result<PointOutcome, EngineError>>> = vec![Vec::new(); count];
-            for (&level, outcome) in levels.iter().zip(outcomes) {
+            for (&level, outcome) in jobs.iter().map(|(level, _)| level).zip(outcomes) {
                 tried[level].push(outcome);
             }
             let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -449,7 +432,81 @@ impl<'a> Scheduler<'a> {
                 }
                 let State::Done(Ok(ready)) = &mut shared.work[level].state else { continue };
                 ready.checks += took;
-                ready.outcomes = tried.into_iter().collect();
+                let appended = match tried.iter().find_map(|outcome| outcome.as_ref().err()) {
+                    // the engine failed in this batch: its error decides
+                    Some(error) => Err(error.clone()),
+                    None => match std::mem::replace(&mut ready.outcomes, Err(EngineError("the checks never ran".to_string()))) {
+                        Ok(mut kept) => {
+                            for outcome in tried.into_iter().flatten() {
+                                kept.push(outcome);
+                            }
+                            Ok(kept)
+                        }
+                        Err(error) => Err(error),
+                    },
+                };
+                ready.outcomes = appended;
+            }
+        };
+        let mut jobs: Vec<(usize, PointJob<'_>)> = Vec::new();
+        if self.at_once {
+            let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            for level in 0..count {
+                if done[level] {
+                    continue;
+                }
+                if let State::Done(Ok(ready)) = &shared.work[level].state {
+                    if ready.curves.is_empty() {
+                        continue;
+                    }
+                    let candidate = descent.levels[level].candidate.as_ref().expect("a settled level");
+                    let curve = &ready.curves[0];
+                    let job = PointJob { modulus: &descent.levels[level].n, twists: curve.twists.clone(), m: &candidate.m, q: &candidate.q };
+                    jobs.push((level, job));
+                }
+            }
+        }
+        if !jobs.is_empty() {
+            let (levels, point_jobs): (Vec<usize>, Vec<PointJob<'_>>) = jobs.into_iter().unzip();
+            let mut rngs: Vec<Rng> = levels.iter().map(|&level| level_rng(self.seed, level)).collect();
+            let start = Instant::now();
+            let outcomes = self.engine.check_orders(&point_jobs, &mut rngs);
+            let took = start.elapsed();
+            settled_by(
+                &levels.iter().zip(point_jobs).map(|(&level, job)| (level, job)).collect::<Vec<_>>(),
+                took,
+                outcomes,
+            );
+            // the levels the prediction did not settle: their other curves
+            let mut jobs: Vec<(usize, PointJob<'_>)> = Vec::new();
+            {
+                let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                for level in 0..count {
+                    if done[level] {
+                        continue;
+                    }
+                    if let State::Done(Ok(ready)) = &shared.work[level].state {
+                        let candidate = descent.levels[level].candidate.as_ref().expect("a settled level");
+                        if matches!(decided(&descent.levels[level].n, candidate, &ready.curves, &ready.outcomes), Err(RealiseError::Failed)) && ready.outcomes.as_ref().map_or(true, |outcomes| outcomes.len() < ready.curves.len()) {
+                            for curve in &ready.curves[ready.outcomes.as_ref().map_or(0, |outcomes| outcomes.len())..] {
+                                let job = PointJob { modulus: &descent.levels[level].n, twists: curve.twists.clone(), m: &candidate.m, q: &candidate.q };
+                                jobs.push((level, job));
+                            }
+                        }
+                    }
+                }
+            }
+            if !jobs.is_empty() {
+                let (levels, point_jobs): (Vec<usize>, Vec<PointJob<'_>>) = jobs.into_iter().unzip();
+                let mut rngs: Vec<Rng> = levels.iter().map(|&level| level_rng(self.seed, level)).collect();
+                let start = Instant::now();
+                let outcomes = self.engine.check_orders(&point_jobs, &mut rngs);
+                let took = start.elapsed();
+                settled_by(
+                    &levels.iter().zip(point_jobs).map(|(&level, job)| (level, job)).collect::<Vec<_>>(),
+                    took,
+                    outcomes,
+                );
             }
         }
         // the results, by level; the steps realised go to the journal

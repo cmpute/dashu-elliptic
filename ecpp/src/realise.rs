@@ -15,7 +15,9 @@
 //! four, of the orders n + 1 - w for the six (four) traces w that Cornacchia
 //! offers.  They are the twists by powers of a non-square g (a non-cube too
 //! for D = -3) of the curves (0, 1) and (1, 0), each with its quadratic
-//! twist.
+//! twist.  Their characters place the order m among the twists, without
+//! multiplying ([`twist_of_order`]): the predicted twist goes first and, a
+//! batching engine being given just that one, the others wait.
 //!
 //! The steps depend on their level only, so they are realised in parallel,
 //! the largest numbers first; and the order checks of all of them can go to
@@ -29,7 +31,7 @@
 
 use std::cmp::Reverse;
 
-use dashu_base::{BitTest as _, Gcd};
+use dashu_base::{BitTest as _, Gcd, UnsignedAbs as _};
 use dashu_int::monty::{Montgomery, MontgomeryRepr};
 use dashu_int::{IBig, UBig};
 use num_modular::ModularSymbols as _;
@@ -41,9 +43,11 @@ use crate::downrun::Descent;
 use crate::engine::{Engine, PointJob, PointOutcome, Twist};
 use crate::error::EngineError;
 use crate::nt::bpsw::strong_lucas_probable_prime;
+use crate::nt::inverse_mod;
 use crate::progress::Journal;
 use crate::report::{Job, Reporter};
 use crate::rng::Rng;
+use crate::scan::cornacchia;
 use crate::scan::Candidate;
 
 /// A realised step.
@@ -93,21 +97,33 @@ pub(crate) struct Curves {
 }
 
 /// What a level needs before its order checks ([`realise_chain`]): its base
-/// curves in the order to try them, D = -3 and D = -4 having several.
+/// curves in the order to try them, D = -3 and D = -4 having several — their
+/// predicted twist first, alone, and the others after it.
 pub(crate) fn prepare(n: &UBig, disc: &Disc, candidate: &Candidate, class: &ClassData, rng: &mut Rng) -> Result<Vec<Curves>, RealiseError> {
     let d = disc.d;
     let ring = MontgomeryRepr::new(n.clone());
     // the base curves and what the certificate says of them
     let bases: Vec<(IBig, IBig, Curve)> = match d {
         -3 | -4 => {
-            let g = generator(&ring, d, rng);
-            if d == -3 {
-                // y^2 = x^3 + g^i, i < 3
-                [IBig::ONE, g.clone(), &g * &g].iter().map(|b| (IBig::ZERO, b.clone(), Curve::Ab { a: IBig::ZERO, b: b.clone() })).collect()
+            let (g, zeta) = generator(&ring, d, rng);
+            // the twist that has the order m, by the characters; the other
+            // twists of the same base curves follow as the fallback
+            let (a0, b0, character) = twist_of_order(&ring, d, &candidate.m, &g, zeta.as_ref(), candidate.sqrts.first().ok_or(RealiseError::Failed)?)?;
+            let mut curves = vec![Curves { a: a0.clone(), b: b0.clone(), curve: Curve::Ab { a: a0.clone(), b: b0.clone() }, twists: vec![Twist { a: a0.clone(), b: b0.clone(), t: abscissa(&ring, &a0, &b0, character, rng)? }] }];
+            let bases: Vec<(IBig, IBig)> = if d == -3 {
+                vec![(IBig::ZERO, IBig::ONE), (IBig::ZERO, g.clone()), (IBig::ZERO, &g * &g)]
             } else {
-                // y^2 = x^3 + g^i x, i < 2
-                [IBig::ONE, g].iter().map(|a| (a.clone(), IBig::ZERO, Curve::Ab { a: a.clone(), b: IBig::ZERO })).collect()
+                vec![(IBig::ONE, IBig::ZERO), (g, IBig::ZERO)]
+            };
+            for (a, b) in bases {
+                let twists = [1i8, -1]
+                    .into_iter()
+                    .filter(|&ch| !(a == a0 && b == b0 && ch == character))
+                    .map(|ch| Ok(Twist { a: a.clone(), b: b.clone(), t: abscissa(&ring, &a, &b, ch, rng)? }))
+                    .collect::<Result<Vec<_>, RealiseError>>()?;
+                curves.push(Curves { twists, a: a.clone(), b: b.clone(), curve: Curve::Ab { a, b } });
             }
+            return Ok(curves);
         }
         _ => {
             let sqrts: Vec<Montgomery<'_>> = candidate.sqrts.iter().map(|root| ring.reduce(root.clone())).collect();
@@ -151,10 +167,13 @@ pub(crate) fn step_of(n: &UBig, m: &UBig, q: &UBig, curves: &[Curves], outcomes:
 }
 
 /// A generator g of the twists of the curves with j = 0 and 1728: a
-/// non-square modulo the prime n, and a non-cube for D = -3.
-fn generator(ring: &MontgomeryRepr, d: i64, rng: &mut Rng) -> IBig {
+/// non-square modulo the prime n, and a non-cube for D = -3.  For D = -3 its
+/// sextic character ζ = g^((n−1)/6) comes back too ([`twist_of_order`] uses
+/// it; a cube says ζ² = 1, the test the third power made).
+fn generator(ring: &MontgomeryRepr, d: i64, rng: &mut Rng) -> (IBig, Option<UBig>) {
     let n = ring.reduce(1u8).modulus();
     let one = ring.reduce(1u8);
+    let sixth = (&n - UBig::ONE) / UBig::from(6u8);
     loop {
         let g = rng.next_below(&n);
         if g.as_ibig().checked_jacobi(&n) != Some(-1) {
@@ -162,13 +181,149 @@ fn generator(ring: &MontgomeryRepr, d: i64, rng: &mut Rng) -> IBig {
         }
         // g^((n-1)/3) = 1 for a cube; n = 1 (mod 3) since -3 is a square modulo n
         if d == -3 {
-            let third = (&n - UBig::ONE) / UBig::from(3u8);
-            if ring.reduce(g.clone()).pow(&third) == one {
+            let zeta = ring.reduce(g.clone()).pow(&sixth);
+            if zeta.sqr() == one {
                 continue;
             }
+            return (g.as_ibig().clone(), Some(zeta.residue()));
         }
-        return g.as_ibig().clone();
+        return (g.as_ibig().clone(), None);
     }
+}
+
+/// The residue of the signed `x` in `[0, n)`.
+fn residue_of(x: &IBig, n: &UBig) -> UBig {
+    let r = x % n.as_ibig();
+    if r < IBig::ZERO {
+        (r + n.as_ibig()).unsigned_abs()
+    } else {
+        r.unsigned_abs()
+    }
+}
+
+/// The inverse of the signed `b` modulo n; `None` with the factor of n that
+/// blocked it in `factor` (a denominator not invertible: n is composite).
+fn inverse_of(b: &IBig, n: &UBig) -> Result<IBig, Option<UBig>> {
+    let u = inverse_mod(&b.unsigned_abs(), n).ok_or_else(|| {
+        let factor = Gcd::gcd(&b.unsigned_abs(), n);
+        Some(factor).filter(|factor| *factor > UBig::ONE && *factor < *n)
+    })?;
+    Ok(if *b < IBig::ZERO { IBig::from(n.clone()) - IBig::from(u) } else { IBig::from(u) })
+}
+
+/// The base curve (a, b) of the twist that has the order m and the character
+/// (1 or −1) of its abscissa, for D = −3 and D = −4: the four (six) twists
+/// are the orbits of the units of Z[i] (Z[ω]) on the curves y² = x³ + cx
+/// (y² = x³ + c), their traces the values 2 Re(u π) over the units u, π the
+/// Cornacchia solution as an algebraic integer, and the character χ of a
+/// twist's coefficient places the order m among them — without multiplying.
+/// One modular power does it for D = −4 (the quartic character of g), two
+/// for D = −3 (the sextic character ζ of g and the cubic character of 2).
+/// The conventions — the Gauss-primary (a ≡ 1 (mod 4)) associate for D = −4,
+/// the associate ≡ 1 (mod 3) and the cubic character of 2 for D = −3 — are
+/// pinned down by
+/// [`the_character_predicts_the_twist_order`](mod@tests).
+fn twist_of_order(ring: &MontgomeryRepr, d: i64, m: &UBig, g: &IBig, zeta: Option<&UBig>, sqrt_d: &UBig) -> Result<(IBig, IBig, i8), RealiseError> {
+    let n = ring.reduce(1u8).modulus();
+    let w = n.as_ibig() + IBig::ONE - m.as_ibig(); // the trace: m = n + 1 − w
+    let (t, v) = cornacchia(&n, d, sqrt_d).ok_or(RealiseError::Failed)?;
+    match d {
+        -4 => {
+            // 4n = t² + 4v²: (a, b) the odd, even coordinates of n = a² + b²,
+            // made Gauss-primary (a ≡ 1 (mod 4)); ι, the image of i, has
+            // a + b ι ≡ 0; the twists' traces: χ = 1 ↦ 2a, −1 ↦ −2a,
+            // ι ↦ 2b, −ι ↦ −2b
+            let half = &t >> 1usize;
+            let (mut a, mut b) = if half.bit(0) { (IBig::from(half), IBig::from(v)) } else { (IBig::from(v), IBig::from(half)) };
+            let four = IBig::from(4u8);
+            let r = &a % &four;
+            if (if r < IBig::ZERO { r + &four } else { r }) == IBig::from(3u8) {
+                a = -a;
+                b = -b;
+            }
+            let binv = inverse_of(&b, &n).map_err(RealiseError::Composite)?;
+            let iota = residue_of(&-(a.clone() * binv), &n);
+            let e = ring.reduce(g.clone()).pow(&((&n - UBig::ONE) / UBig::from(4u8))).residue();
+            let (two_a, two_b) = (IBig::from(2u8) * &a, IBig::from(2u8) * &b);
+            if w == two_a {
+                return Ok((IBig::ONE, IBig::ZERO, 1));
+            }
+            if w == -two_a {
+                return Ok((IBig::ONE, IBig::ZERO, -1));
+            }
+            // the twists of (g, 0) carry the character of g: e or −e, as e
+            // sits on ι or −ι
+            let base_char = if e == iota { (two_b.clone(), -two_b) } else { (-two_b.clone(), two_b) };
+            if w == base_char.0 {
+                return Ok((g.clone(), IBig::ZERO, 1));
+            }
+            if w == base_char.1 {
+                return Ok((g.clone(), IBig::ZERO, -1));
+            }
+            Err(RealiseError::Failed)
+        }
+        -3 => {
+            let zeta = zeta.expect("the sextic character of the generator");
+            // 4n = t² + 3v²: (a, b) = ((t + v)/2, v) of norm n; α₁, the
+            // associate of a + b ω with α₁ ≡ 1 (mod 3); ω₀ = −a₁/b₁, the
+            // image of ω, and G = −ω₀, the image of the unit generator
+            // γ = −ω.  The cubic character of 2 sits on G^{m₂}, the
+            // character ζ^k of the twist of class k on G^{δk} with
+            // δ = ±1 the way ζ leans on G; the trace of the twist of class
+            // k is 2 Re(γ^(−m₂ − δk) α₁).
+            let a = IBig::from(&t + &v) >> 1usize;
+            let b = IBig::from(v);
+            let associates = [(a.clone(), b.clone()), (b.clone(), &b - &a), (&b - &a, -a.clone()), (-a.clone(), -b.clone()), (-b.clone(), &a - &b), (&a - &b, a.clone())];
+            let three = IBig::from(3u8);
+            let (x, y) = associates
+                .iter()
+                .find(|(x, y)| {
+                    let (rx, ry) = (x % &three, y % &three);
+                    let (rx, ry) = (if rx < IBig::ZERO { rx + &three } else { rx }, if ry < IBig::ZERO { ry + &three } else { ry });
+                    rx == IBig::ONE && ry == IBig::ZERO
+                })
+                .ok_or(RealiseError::Failed)?;
+            let binv = inverse_of(y, &n).map_err(RealiseError::Composite)?;
+            let w0 = residue_of(&-(x * binv), &n);
+            let gamma_image = (&n - &w0) % &n;
+            let delta: i64 = if zeta == &gamma_image {
+                1
+            } else if zeta == &mul_pow(&gamma_image, 5, &n) {
+                -1
+            } else {
+                return Err(RealiseError::Failed);
+            };
+            let cub2 = ring.reduce(2u8).pow(&((&n - UBig::ONE) / UBig::from(3u8))).residue();
+            let images: Vec<UBig> = (0..6u32).map(|i| if i < 3 { mul_pow(&gamma_image, i, &n) } else { &n - mul_pow(&gamma_image, i - 3, &n) }).collect();
+            let m2 = images.iter().position(|image| image == &cub2).ok_or(RealiseError::Failed)? as i64;
+            // 2 Re(γ^j α₁), j < 6: ω(x + yω) = −y + (x − y)ω,
+            // ω²(x + yω) = (y − x) − xω
+            let two = IBig::from(2u8);
+            let reals = [(two.clone() * x, y.clone()), (two.clone() * y, y.clone() - x.clone()), (two.clone() * (y - x), -x.clone()), (-(two.clone() * x), -y.clone()), (-(two.clone() * y), x.clone() - y.clone()), (two * (x - y), x.clone())].map(|(cx, cy)| cx - cy);
+            let powers = [IBig::ONE, g.clone(), g * g];
+            for i in 0..3usize {
+                for epsq in 0..2i64 {
+                    // the character of the twist of base g^i and abscissa
+                    // character εq is ζ^(i + 3 εq)
+                    let exponent = (6 - m2 - delta * (i as i64 + 3 * epsq)).rem_euclid(6) as usize;
+                    if reals[exponent] == w {
+                        return Ok((IBig::ZERO, powers[i].clone(), if epsq == 0 { 1 } else { -1 }));
+                    }
+                }
+            }
+            Err(RealiseError::Failed)
+        }
+        _ => unreachable!("twist_of_order is for D = −3 and D = −4"),
+    }
+}
+
+/// `x^e mod n`, `e < 6`: a few multiplications.
+fn mul_pow(x: &UBig, e: u32, n: &UBig) -> UBig {
+    let mut acc = UBig::ONE % n;
+    for _ in 0..e {
+        acc = acc * x % n;
+    }
+    acc
 }
 
 /// A random abscissa t with l = t^3 + a t + b of the quadratic character
@@ -297,8 +452,15 @@ pub(crate) fn realise_chain(
                 settled[position] = Some(Err(RealiseError::Failed));
                 continue;
             }
-            // all the curves at once for an engine that batches, else one
-            let stop = if at_once { curves.len() } else { next[position] + 1 };
+            // all the curves at once for an engine that batches, else one —
+            // but the predicted twist of the level alone in the first round:
+            // the engine multiplies every twist it is given, and the
+            // fallbacks are wasted work once the prediction holds
+            let stop = if at_once {
+                if next[position] == 0 { 1 } else { curves.len() }
+            } else {
+                next[position] + 1
+            };
             let candidate = candidate_of(level);
             for (base, curve) in curves.iter().enumerate().skip(next[position]).take(stop - next[position]) {
                 round.push((position, base));
@@ -365,6 +527,7 @@ pub(crate) fn realise_chain(
         }
     }
 
+
     // 3. the results by level; the steps realised go to the journal
     for (position, &level) in order.iter().enumerate() {
         let discriminant = descent.pool.data().discs[candidate_of(level).disc].d;
@@ -398,7 +561,224 @@ pub(crate) fn realise_chain(
 pub(crate) mod tests {
     use super::*;
     use crate::engine::CpuEngine;
+    use crate::scan::cornacchia;
     use crate::testutil::small_step;
+
+    /// The traces of y² = x³ + a x + b over F_p, by trial.
+    fn trace_of(a: i64, b: i64, p: u64) -> i64 {
+        let mut square = vec![false; p as usize];
+        for y in 0..p {
+            square[(y * y % p) as usize] = true;
+        }
+        let mut count = 1i64; // the point at infinity
+        for x in 0..p as i64 {
+            let v = (x * x % p as i64 * x % p as i64 + a * x + b).rem_euclid(p as i64) as usize;
+            if square[v] {
+                count += if v == 0 { 1 } else { 2 };
+            }
+        }
+        p as i64 + 1 - count
+    }
+
+    fn pow_mod(base: u64, exponent: u64, p: u64) -> u64 {
+        let (mut acc, mut base, mut exponent) = (1u64, base % p, exponent);
+        while exponent > 0 {
+            if exponent & 1 == 1 {
+                acc = acc * base % p;
+            }
+            base = base * base % p;
+            exponent >>= 1;
+        }
+        acc
+    }
+
+    /// The Legendre symbol, as 1 or −1; `p` prime.
+    fn legendre(x: u64, p: u64) -> i64 {
+        let symbol = pow_mod(x, (p - 1) / 2, p);
+        if symbol == 1 { 1 } else { -1 }
+    }
+
+    fn inv_of(x: u64, p: u64) -> u64 {
+        let n = UBig::from(p);
+        u64::try_from(crate::nt::inverse_mod(&UBig::from(x), &n).expect("invertible")).unwrap()
+    }
+
+    /// What the twist order m wants, for j = 1728 and j = 0, stated and
+    /// checked on small primes.  The traces of the four (six) curves are the
+    /// values ±2 Re(u π) over the units u of Z[i] (Z[ω]), π an associate of
+    /// the Cornacchia solution, and the character χ of the curve's
+    /// coefficient is the image of u under i ↦ ι (ω ↦ ω₀), the root with
+    /// a + b ι ≡ 0.  The unit conventions (which associate, which direction)
+    /// are pinned down here, exhaustively over the small candidates.
+    #[test]
+    fn the_character_predicts_the_twist_order() {
+        let mut fours = 0usize;
+        let mut sixes = 0usize;
+        for p in 7u64..12000 {
+            let mut prime = true;
+            for f in 2u64.. {
+                if f * f > p {
+                    break;
+                }
+                if p % f == 0 {
+                    prime = false;
+                    break;
+                }
+            }
+            if !prime {
+                continue;
+            }
+            let n = UBig::from(p);
+
+            // D = −4: 4p = t² + 4v², (a, b) the odd, even coordinates of
+            // p = a² + b², made Gauss-primary (a ≡ 1 mod 4), ι the image of i
+            if p % 4 == 1 {
+                fours += 1;
+                let s = (2..p).find(|&r| r * r % p == p - 1).expect("a root of −1");
+                let (t, v) = cornacchia(&n, -4, &UBig::from(2 * s % p)).expect("cornacchia");
+                let (t, v) = (u64::try_from(t).unwrap(), u64::try_from(v).unwrap());
+                assert_eq!(t * t + 4 * v * v, 4 * p, "4p = t² + 4v²");
+                assert_eq!(t % 2, 0, "t is even");
+                let (mut a, mut b) = if t / 2 % 2 == 1 { ((t / 2) as i64, v as i64) } else { (v as i64, (t / 2) as i64) };
+                assert_eq!(a * a + b * b, p as i64, "p = a² + b²");
+                if a.rem_euclid(4) == 3 {
+                    (a, b) = (-a, -b);
+                }
+                assert_eq!(a.rem_euclid(4), 1, "Gauss-primary");
+                let iota = (p as i64 - a * inv_of(b.unsigned_abs(), p) as i64 * b.signum()).rem_euclid(p as i64) as u64;
+                assert_eq!((a + b * iota as i64).rem_euclid(p as i64), 0, "a + b ι ≡ 0");
+                let g = (2..p).find(|&g| legendre(g, p) == -1).expect("a non-square");
+                let e = pow_mod(g, (p - 1) / 4, p);
+                let images = [1u64, p - 1, iota, (p - iota) % p];
+                let traces = [2 * a, -2 * a, 2 * b, -(2 * b)];
+                let mut c = 1u64;
+                for _ in 0..4 {
+                    let chi = pow_mod(c, (p - 1) / 4, p);
+                    let tau = trace_of(c as i64, 0, p);
+                    let Some(k) = images.iter().position(|&image| image == chi) else {
+                        panic!("χ = {chi} is no image of a unit (p = {p}, g = {g}, c = {c})")
+                    };
+                    assert_eq!(tau, traces[k], "p = {p}, g = {g}, c = {c}");
+                    c = c * g % p;
+                }
+            }
+
+            // D = −3: 4p = t² + 3v², the traces ±{t, (t±3v)/2}; fit the rule
+            if p % 3 == 1 {
+                sixes += 1;
+                let s = (2..p).find(|&r| r * r % p == p - 3).expect("a root of −3");
+                let (t, v) = cornacchia(&n, -3, &UBig::from(s)).expect("cornacchia");
+                let (t, v) = (u64::try_from(t).unwrap(), u64::try_from(v).unwrap());
+                assert_eq!(t * t + 3 * v * v, 4 * p, "4p = t² + 3v²");
+                assert_eq!(t % 2, v % 2, "t ≡ v (mod 2)");
+                assert_eq!(cornacchia(&n, -3, &UBig::from(p - s)).map(|(t, v)| (u64::try_from(t).unwrap(), u64::try_from(v).unwrap())), Some((t, v)));
+                let a = ((t + v) / 2) as i64;
+                let b = v as i64;
+                assert_eq!(a * a - a * b + b * b, p as i64, "the norm of {a} + {b} ω is p");
+                let g = (2..p).find(|&g| legendre(g, p) == -1 && pow_mod(g, (p - 1) / 3, p) != 1).expect("a non-square non-cube");
+                let zeta = pow_mod(g, (p - 1) / 6, p);
+                // (χ, τ) of the six classes, χ = ζ^k in the order of c = g^k
+                let mut classes = [(0u64, 0i64); 6];
+                let mut c = 1u64;
+                for class in classes.iter_mut() {
+                    *class = (pow_mod(c, (p - 1) / 6, p), trace_of(0, c as i64, p));
+                    c = c * g % p;
+                }
+                // The primary associate α₁ (≡ 1 mod 3), the coordinates of
+                // γ^m α₁, and the affine rule τ(ζ^k) = 2 Re(γ^(e₁ + δ'k) α₁)
+                let coords_a: [(i64, i64); 6] = [(a, b), (b, b - a), (b - a, -a), (-a, -b), (-b, a - b), (a - b, a)];
+                let Some((m1, alpha)) = coords_a.iter().enumerate().find(|(_, xy)| xy.0.rem_euclid(3) == 1 && xy.1.rem_euclid(3) == 0).map(|(i, &xy)| (i, xy)) else {
+                    panic!("no primary associate (p = {p}, a = {a}, b = {b})")
+                };
+                let w0 = (p as i64 - alpha.0 * inv_of(alpha.1.unsigned_abs(), p) as i64 * alpha.1.signum()).rem_euclid(p as i64) as u64;
+                let gamma_image = (p - w0) % p;
+                let delta: i64 = if zeta == gamma_image {
+                    1
+                } else if zeta == pow_mod(gamma_image, 5, p) {
+                    -1
+                } else {
+                    panic!("ζ = {zeta} is no image of a unit (p = {p}, −ω₀ = {gamma_image})")
+                };
+                let (x, y) = alpha;
+                let coords: [(i64, i64); 6] = [(x, y), (y, y - x), (y - x, -x), (-x, -y), (-y, x - y), (x - y, x)];
+                let reals = coords.map(|(cx, cy)| 2 * cx - cy);
+                // where 2's cubic character sits among the unit images
+                let two = pow_mod(2, (p - 1) / 3, p);
+                let images: Vec<u64> = (0..6)
+                    .map(|m| if m < 3 { pow_mod(gamma_image, m as u64, p) } else { p - pow_mod(gamma_image, (m - 3) as u64, p) })
+                    .collect();
+                let Some(m2) = images.iter().position(|&image| image == two) else {
+                    panic!("2's cubic character {two} is no unit image (p = {p})")
+                };
+                let mut e1: Option<usize> = None;
+                for (k, (_, tau)) in classes.iter().enumerate() {
+                    let m = ((delta * k as i64).rem_euclid(6)) as usize;
+                    let Some(e) = reals.iter().position(|&real| real == *tau) else {
+                        panic!("τ = {tau} is no 2 Re(u α₁) (p = {p}, k = {k})")
+                    };
+                    let of_prime = ((e + m) % 6) as usize;
+                    match e1 {
+                        Some(same) => assert_eq!(same, of_prime, "the affine rule fails at k = {k} (p = {p})"),
+                        None => e1 = Some(of_prime),
+                    }
+                }
+                let e1 = e1.expect("six classes");
+                // the closed form: e₁ = −m₂ (mod 6), the correction by the
+                // cubic character of 2
+                assert_eq!(e1, (6 - m2) % 6, "e₁ = −m₂ fails (p = {p}, m₂ = {m2}, e₁ = {e1})");
+                }
+            }
+        assert!(fours > 100 && sixes > 100, "{fours} primes of −4, {sixes} of −3");
+        println!("{fours} primes of −4 (rule verified), {sixes} primes of −3 (rule verified)");
+    }
+
+    /// The predicted twist of every D = −3 and D = −4 level of real chains
+    /// has the order m: the first curve of [`prepare`], alone, is found by
+    /// the order check.  This tests the runtime path of
+    /// [`twist_of_order`], which [`the_character_predicts_the_twist_order`]
+    /// pins down on small primes by brute force.
+    #[test]
+    fn the_predicted_twist_has_the_order() {
+        let mut rng = Rng::from_seed(41);
+        let mut covered = [0usize; 2];
+        let mut classes: [Vec<(IBig, IBig)>; 2] = [Vec::new(), Vec::new()];
+        for bits in [100usize, 200, 330, 512, 750] {
+            for seed in 5u64..9 {
+                let n = crate::point::tests::prime(&mut rng, bits);
+                let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &crate::ProveOptions::default().params, None);
+                let mut descent = Descent::new(&n, &pool, tdivexp, 1, crate::params::MAX_TRIES, &CpuEngine);
+                descent.continue_from_last().expect("a chain");
+                for level in &descent.levels {
+                    let candidate = level.candidate.as_ref().expect("a settled level");
+                    let disc = &pool.data().discs[candidate.disc];
+                    let which = match disc.d {
+                        -3 => 0,
+                        -4 => 1,
+                        _ => continue,
+                    };
+                    let curves = prepare(&level.n, disc, candidate, pool.class(), &mut rng).expect("curves");
+                    assert_eq!(curves[0].twists.len(), 1, "the prediction is one twist");
+                    let job = PointJob { modulus: &level.n, twists: curves[0].twists.clone(), m: &candidate.m, q: &candidate.q };
+                    let outcome = CpuEngine.check_order(&job, &mut rng).expect("the engine");
+                    assert_eq!(outcome, PointOutcome::Found(0), "the prediction missed: d = {}, n = {}, level = {}", disc.d, level.n, jobtwist_debug(&curves[0]));
+                    classes[which].push((curves[0].a.clone(), curves[0].b.clone()));
+                    covered[which] += 1;
+                }
+            }
+        }
+        assert!(covered[0] >= 10 && covered[1] >= 10, "covered only {covered:?} D = −3/−4 levels");
+        // the predictions must not be stuck on one twist: the six (four)
+        // classes are equidistributed over the levels
+        for (which, list) in classes.iter().enumerate() {
+            let distinct = list.iter().map(|(a, b)| (a.clone(), b.clone())).collect::<std::collections::HashSet<_>>().len();
+            println!("d = {}{}: {} levels, {} distinct predicted curves", if which == 0 { "" } else { "-" }, if which == 0 { 3 } else { 4 }, list.len(), distinct);
+            assert!(distinct >= 3, "the predictions are stuck: {list:?}");
+        }
+    }
+
+    fn jobtwist_debug(curve: &Curves) -> String {
+        format!("a = {}, b = {}, t = {}", curve.a, curve.b, curve.twists[0].t)
+    }
 
     /// The two twists of the test step: the abscissa with l a square and the
     /// one with l a non-square.
@@ -577,3 +957,4 @@ pub(crate) mod tests {
         }
     }
 }
+// (appended marker)
