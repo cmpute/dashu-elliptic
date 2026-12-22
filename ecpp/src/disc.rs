@@ -294,7 +294,7 @@ const ROOT_TWENTY_THREE: [(f64, f64); 7] = [(256.0, 126.0), (512.0, 77.1), (1024
 /// of 5 or more by the integer products ([`ROOT_FIVE`]), below by the
 /// powers of `dashu-poly`, which multiplies and reduces degree-p
 /// polynomials with p^2 multiplications.
-fn root_finding(degree: u32, bits: usize) -> f64 {
+pub(crate) fn root_finding(degree: u32, bits: usize) -> f64 {
     match degree {
         0 | 1 => 0.0,
         2 => 0.1,
@@ -313,11 +313,6 @@ fn root_finding(degree: u32, bits: usize) -> f64 {
     }
 }
 
-/// The descent through a level of a class field tower by its Kummer data:
-/// a primitive p-th root of unity, the p-th root of A, and the (p - 1)^2
-/// evaluations of Hecke numerators, in units of one scalar multiplication.
-const KUMMER_ROOT: f64 = 1.0;
-
 /// Whether the tower of the fundamental discriminant `tower` of `d` can
 /// carry Kummer data: not the tower of 4D of an odd D with D = 1 (mod 8).
 /// Asked for, their numerators do not round to the order of K there: of
@@ -334,11 +329,11 @@ fn carries_data(d: &Disc, tower: i64) -> bool {
 /// them, as it is for v odd — from [`cst::KUMMER_BITS`] on, n = +-1
 /// (mod p) at a level of degree p, and the class number small enough for j
 /// ([`use_tower`] with v odd).  The class field is the same, h(4D) = h(D);
-/// only the numerics are dearer.  `nmodp` are the residues of n modulo
-/// 5, 7, 11 and 13.
-pub fn step_tower(d: &Disc, veven: bool, bits: usize, nmodp: Option<&[u64; 4]>) -> Option<i64> {
+/// only the numerics are dearer.  `nmodp2` are the residues of n modulo
+/// the squares of 5, 7, 11 and 13.
+pub fn step_tower(d: &Disc, veven: bool, bits: usize, nmodp2: Option<&[u64; 4]>) -> Option<i64> {
     let tower = use_tower(d, veven)?;
-    if veven && !carries_data(d, tower) && use_tower(d, false) == Some(d.d) && bits >= cst::KUMMER_BITS && nmodp.is_some_and(|nmodp| kummer_spared(d.h, bits, nmodp) > 0.0) {
+    if veven && !carries_data(d, tower) && use_tower(d, false) == Some(d.d) && bits >= cst::KUMMER_BITS && nmodp2.is_some_and(|nmodp2| kummer_spared(d.h, bits, nmodp2) > 0.0) {
         Some(d.d)
     } else {
         Some(tower)
@@ -353,27 +348,82 @@ fn tower_of(d: &Disc, tower: i64) -> (u32, bool, usize) {
     if tower == 4 * d.d { (d.h4(), true, 1) } else { (d.h, use_weber(d.d, false), 0) }
 }
 
+/// The descent through a level of a class field tower by its Kummer data in
+/// F_n, for n = 1 (mod p) with p dividing n - 1 exactly once: a primitive
+/// p-th root of unity, the p-th root of A, and the (p - 1)^2 evaluations of
+/// Hecke numerators, in units of one scalar multiplication.  Two powers of
+/// n; 0.14 to 0.25 of a scalar multiplication from 1024 to 16384 bits, the
+/// same at the degrees 5, 7, 11 and 13.  Measured on this machine
+/// (`classpoly::tower::tests::the_time_of_a_kummer_descent`).
+const ROOT_IN_F: f64 = 0.17;
+
+/// The same with p^2 dividing n - 1: the p-th root is a discrete logarithm
+/// in the p-Sylow subgroup, with two powers more.
+const ROOT_IN_F_TWICE: f64 = 0.34;
+
+/// The same in F_(n^2), for n = -1 (mod p) with p dividing n + 1 exactly
+/// once: two powers there, one of the length of n and one of n^2, each
+/// product in three of F_n; the same at every degree.  Above 4096 bits
+/// about one scalar multiplication, which the powers of a degree-5
+/// polynomial cost at 16384.
+const ROOT_IN_F2: [(f64, f64); 6] = [(1024.0, 1.29), (2048.0, 1.17), (4096.0, 0.97), (8192.0, 1.09), (12_288.0, 1.11), (16_384.0, 1.18)];
+
+/// The same with p^2 dividing n + 1: the discrete logarithm, two powers
+/// more: two to three times the descent by the power.
+const ROOT_IN_F2_TWICE: [(f64, f64); 6] = [(1024.0, 3.0), (2048.0, 2.53), (4096.0, 2.13), (8192.0, 2.5), (12_288.0, 2.59), (16_384.0, 2.7)];
+
+/// Whether the Kummer data of a level of degree `p` serve n of the residue
+/// `residue` modulo p^2: n = +-1 (mod p), the only residues they serve
+/// ([`classpoly::kummer`]).
+fn served(p: usize, residue: u64) -> bool {
+    residue % p as u64 == 1 || residue % p as u64 == (p - 1) as u64
+}
+
+/// The price of the descent through the Kummer data of a level of degree `p`
+/// for n of `bits` bits with the residue `residue` modulo p^2, which serves
+/// it ([`served`]): in F_n for n = 1 (mod p) ([`ROOT_IN_F`]), in F_(n^2)
+/// for n = -1 (mod p) ([`ROOT_IN_F2`]), with p^2 dividing n - 1 or n + 1
+/// by the discrete logarithm ([`ROOT_IN_F_TWICE`], [`ROOT_IN_F2_TWICE`]).
+pub(crate) fn kummer_root(p: usize, bits: usize, residue: u64) -> f64 {
+    let in_f2 = residue % p as u64 == (p - 1) as u64;
+    let twice = residue == if in_f2 { (p * p - 1) as u64 } else { 1 };
+    match (in_f2, twice) {
+        (false, false) => ROOT_IN_F,
+        (false, true) => ROOT_IN_F_TWICE,
+        (true, false) => between(&ROOT_IN_F2, bits as f64),
+        (true, true) => between(&ROOT_IN_F2_TWICE, bits as f64),
+    }
+}
+
+/// What the Kummer data spare at a level of degree `p` they serve, with n
+/// of `bits` bits and the residue `residue` modulo p^2: the powers of its
+/// polynomial, less the descent ([`root_finding`], [`kummer_root`]); nothing
+/// when the descent is the dearer of the two, the polynomial being taken
+/// then ([`level_cost`], `Kummer::descent`).
+fn spared(p: usize, bits: usize, residue: u64) -> f64 {
+    (root_finding(p as u32, bits) - kummer_root(p, bits, residue)).max(0.0)
+}
+
 /// What the Kummer data of the tower of class number `h` spare at a step
-/// with n of `bits` bits, in units of one scalar multiplication: a p-th
-/// root instead of the powers ([`root_finding`]) at every level of degree
-/// p among 5, 7, 11 and 13 with n = +-1 (mod p) in `nmodp`, the only
-/// residues they serve.  The bottom polynomial of degree p is not a level
-/// ([`levels`]).
-fn kummer_spared(h: u32, bits: usize, nmodp: &[u64; 4]) -> f64 {
+/// with n of `bits` bits, in units of one scalar multiplication: what they
+/// spare at a level ([`spared`]) at every level of degree p among 5, 7, 11
+/// and 13 with n = +-1 (mod p) in `nmodp2`, the residues of n modulo their
+/// squares.  The bottom polynomial of degree p is not a level ([`levels`]).
+fn kummer_spared(h: u32, bits: usize, nmodp2: &[u64; 4]) -> f64 {
     let bottom = (2..).find(|p| h % p == 0).expect("h > 1");
     DEGREES
         .iter()
         .copied()
-        .zip(nmodp.iter().copied())
-        .filter(|&(p, residue)| residue == 1 || residue as usize == p - 1)
-        .map(|(p, _)| {
+        .zip(nmodp2.iter().copied())
+        .filter(|&(p, residue)| served(p, residue))
+        .map(|(p, residue)| {
             let (mut rest, mut levels) = (h, 0);
             while rest % p as u32 == 0 {
                 rest /= p as u32;
                 levels += 1;
             }
             levels -= usize::from(p as u32 == bottom);
-            levels as f64 * (root_finding(p as u32, bits) - KUMMER_ROOT)
+            levels as f64 * spared(p, bits, residue)
         })
         .sum()
 }
@@ -385,22 +435,21 @@ fn kummer_spared(h: u32, bits: usize, nmodp: &[u64; 4]) -> f64 {
 /// they are built, with the Weber invariant or for a small class number;
 /// and when they pay for themselves in one step: the numerics they add,
 /// at the precision their numerators need ([`classpoly::kummer_precision`]),
-/// cost less than the p-th roots by powers they spare
-/// ([`kummer_spared`]).  The tower without the data being in the cache
-/// already (`plain_cached`), all the numerics with them are added.  So a
-/// tower whose numerators are much taller than its class polynomial, at the
-/// degree 11 with a large D, keeps its powers.  `nmodp` are the residues
-/// of n modulo these primes.  The tower is that of the step
-/// ([`step_tower`]).
-pub fn kummer_wanted(d: &Disc, veven: bool, bits: usize, nmodp: &[u64; 4], plain_cached: bool) -> bool {
+/// cost less than the powers they spare ([`kummer_spared`]).  The tower
+/// without the data being in the cache already (`plain_cached`), all the
+/// numerics with them are added.  So a tower whose numerators are much
+/// taller than its class polynomial, at the degree 11 with a large D, keeps
+/// its powers.  `nmodp2` are the residues of n modulo the squares of these
+/// primes.  The tower is that of the step ([`step_tower`]).
+pub fn kummer_wanted(d: &Disc, veven: bool, bits: usize, nmodp2: &[u64; 4], plain_cached: bool) -> bool {
     if bits < cst::KUMMER_BITS {
         return false;
     }
-    let Some(tower) = step_tower(d, veven, bits, Some(nmodp)) else {
+    let Some(tower) = step_tower(d, veven, bits, Some(nmodp2)) else {
         return false;
     };
     let (h, weber, slot) = tower_of(d, tower);
-    let spared = kummer_spared(h, bits, nmodp);
+    let spared = kummer_spared(h, bits, nmodp2);
     if spared <= 0.0 || !(weber || h <= 64) || !carries_data(d, tower) {
         return false;
     }
@@ -411,17 +460,17 @@ pub fn kummer_wanted(d: &Disc, veven: bool, bits: usize, nmodp: &[u64; 4], plain
 }
 
 /// The price of a level of degree `p` at `bits` bits: [`root_finding`],
-/// except for a descent through the Kummer data, which needs `kummer` (the
-/// data are built for this n, [`kummer_wanted`]) and n = +-1 (mod p).
-fn level_cost(p: u32, bits: usize, nmodp: Option<&[u64; 4]>, kummer: bool) -> f64 {
+/// less what the Kummer data spare ([`spared`]) when the level has them
+/// (`kummer`: the data are built for this n, [`kummer_wanted`]) and n
+/// serves them; from [`cst::KUMMER_BITS`] on, the data being priced below
+/// it whatever a tower in the cache holds.
+fn level_cost(p: u32, bits: usize, nmodp2: Option<&[u64; 4]>, kummer: bool) -> f64 {
     let powering = root_finding(p, bits);
-    let served = nmodp.is_some_and(|nmodp| {
-        DEGREES.iter().copied().zip(nmodp.iter().copied()).any(|(degree, residue)| degree == p as usize && (residue == 1 || residue as usize == degree - 1))
-    });
-    if bits < cst::KUMMER_BITS || !kummer || !served {
-        return powering;
+    let residue = DEGREES.iter().copied().zip(nmodp2.into_iter().flatten().copied()).find(|&(degree, _)| degree == p as usize).map(|(_, residue)| residue);
+    match residue {
+        Some(residue) if bits >= cst::KUMMER_BITS && kummer && served(p as usize, residue) => powering - spared(p as usize, bits, residue),
+        _ => powering,
     }
-    KUMMER_ROOT
 }
 
 /// The price of the levels of a tower of class number `h`: one
@@ -429,7 +478,7 @@ fn level_cost(p: u32, bits: usize, nmodp: Option<&[u64; 4]>, kummer: bool) -> f6
 /// degree is the smallest prime factor of h (the composition series puts
 /// the large primes on top): always by its powers, there being no level
 /// below to carry Kummer data.
-fn levels(h: u32, bits: usize, nmodp: Option<&[u64; 4]>, kummer: bool) -> f64 {
+fn levels(h: u32, bits: usize, nmodp2: Option<&[u64; 4]>, kummer: bool) -> f64 {
     let mut cost = 0.0;
     let mut p: u32 = 2;
     let mut rest = h;
@@ -437,7 +486,7 @@ fn levels(h: u32, bits: usize, nmodp: Option<&[u64; 4]>, kummer: bool) -> f64 {
     while rest > 1 {
         while rest % p == 0 {
             rest /= p;
-            cost += level_cost(p, bits, if bottom { None } else { nmodp }, kummer);
+            cost += level_cost(p, bits, if bottom { None } else { nmodp2 }, kummer);
             bottom = false;
         }
         p += 1;
@@ -449,10 +498,10 @@ fn levels(h: u32, bits: usize, nmodp: Option<&[u64; 4]>, kummer: bool) -> f64 {
 /// data for a step with n: those in the cache serve whatever they cost
 /// (`cached`, as for [`cost`]); a tower to build gets them when they pay
 /// for themselves ([`kummer_wanted`]).
-pub(crate) fn kummer_used(d: &Disc, veven: bool, bits: usize, nmodp: Option<&[u64; 4]>, cached: Option<bool>) -> bool {
+pub(crate) fn kummer_used(d: &Disc, veven: bool, bits: usize, nmodp2: Option<&[u64; 4]>, cached: Option<bool>) -> bool {
     match cached {
-        Some(true) => nmodp.is_some(),
-        _ => nmodp.is_some_and(|nmodp| kummer_wanted(d, veven, bits, nmodp, cached == Some(false))),
+        Some(true) => nmodp2.is_some(),
+        _ => nmodp2.is_some_and(|nmodp2| kummer_wanted(d, veven, bits, nmodp2, cached == Some(false))),
     }
 }
 
@@ -465,14 +514,15 @@ pub(crate) fn kummer_used(d: &Disc, veven: bool, bits: usize, nmodp: Option<&[u6
 ///
 /// `cached` says what the cache holds of the class polynomial numerics of
 /// D: `None` nothing, `Some(kummer)` the tower of the step
-/// ([`step_tower`]), with its Kummer data or without.  `nmodp`, the
-/// residues of n modulo 5, 7, 11 and 13, tell the levels the Kummer data of
-/// the tower serve ([`kummer_wanted`]), which then count as p-th roots;
-/// without them every level costs its powers, and the tower is priced
-/// without the data.  The bottom polynomial of the tower has the smallest
-/// prime factor of the class number for its degree: it is always by its
-/// powers.
-pub fn cost(d: &Disc, veven: bool, bits: usize, cached: Option<bool>, nmodp: Option<&[u64; 4]>) -> f64 {
+/// ([`step_tower`]), with its Kummer data or without.  `nmodp2`, the
+/// residues of n modulo the squares of 5, 7, 11 and 13, tell the levels the
+/// Kummer data of the tower serve ([`kummer_wanted`]) and what the descent
+/// through them costs there ([`kummer_root`]): the less of it and of the
+/// powers ([`level_cost`]); without them every level costs its powers, and
+/// the tower is priced without the data.  The bottom polynomial of the
+/// tower has the smallest prime factor of the class number for its degree:
+/// it is always by its powers.
+pub fn cost(d: &Disc, veven: bool, bits: usize, cached: Option<bool>, nmodp2: Option<&[u64; 4]>) -> f64 {
     // the twists are tried in turn: 6 for D = -3, 4 for D = -4, 2 else; a
     // full scalar multiplication each, the last one in half of the cases
     let mut cost = match d.d {
@@ -483,8 +533,8 @@ pub fn cost(d: &Disc, veven: bool, bits: usize, cached: Option<bool>, nmodp: Opt
     if d.h == 1 {
         return cost;
     }
-    let kummer = kummer_used(d, veven, bits, nmodp, cached);
-    let numerics = if let Some(tower) = step_tower(d, veven, bits, nmodp) {
+    let kummer = kummer_used(d, veven, bits, nmodp2, cached);
+    let numerics = if let Some(tower) = step_tower(d, veven, bits, nmodp2) {
         // The class field tower.  Odd D with v even goes through the order
         // of conductor 2, of discriminant 4D: three times the class number
         // for |D| = 3 mod 8; the same for |D| = 1 mod 8.
@@ -498,7 +548,7 @@ pub fn cost(d: &Disc, veven: bool, bits: usize, cached: Option<bool>, nmodp: Opt
             }
             tower_numerics(tower, h, prec as f64, weber, kummer)
         };
-        cost += levels(h, bits, nmodp, kummer);
+        cost += levels(h, bits, nmodp2, kummer);
         numerics
     } else {
         // No tower (j and h > 48): a root of the factor of H_D over the
@@ -867,18 +917,18 @@ mod tests {
     }
 
     /// The cost without its numerics: the twists and the levels of `h` at
-    /// `bits` bits for the residues `nmodp` of n (`degree` 0), or of one
+    /// `bits` bits for the residues `nmodp2` of n (`degree` 0), or of one
     /// root of degree `degree`.
-    fn skeleton(h: u32, degree: u32, twists: f64, bits: usize, nmodp: Option<&[u64; 4]>, kummer: bool) -> f64 {
-        twists + levels(h, bits, nmodp, kummer) + root_finding(degree, bits)
+    fn skeleton(h: u32, degree: u32, twists: f64, bits: usize, nmodp2: Option<&[u64; 4]>, kummer: bool) -> f64 {
+        twists + levels(h, bits, nmodp2, kummer) + root_finding(degree, bits)
     }
 
-    /// The tower numerics at 4096 bits for the residues `nmodp` of n,
+    /// The tower numerics at 4096 bits for the residues `nmodp2` of n,
     /// with the Kummer data when they pay for themselves there.
-    fn numerics(d: &Disc, veven: bool, nmodp: Option<&[u64; 4]>) -> f64 {
-        let tower = step_tower(d, veven, 4096, nmodp).expect("a tower");
+    fn numerics(d: &Disc, veven: bool, nmodp2: Option<&[u64; 4]>) -> f64 {
+        let tower = step_tower(d, veven, 4096, nmodp2).expect("a tower");
         let (h, weber, slot) = tower_of(d, tower);
-        let kummer = nmodp.is_some_and(|nmodp| kummer_wanted(d, veven, 4096, nmodp, false));
+        let kummer = nmodp2.is_some_and(|nmodp2| kummer_wanted(d, veven, 4096, nmodp2, false));
         let mut prec = d.tower_precision[slot];
         if kummer {
             prec = crate::classpoly::kummer_precision(tower, h, prec as usize, weber) as u32;
@@ -886,8 +936,16 @@ mod tests {
         tower_numerics(tower, h, prec as f64, weber, kummer) / scalar_multiplication(4096)
     }
 
-    /// n = 1 (mod 5), 7, 11 and 13: a Kummer descent at every such level.
-    const KUMMER: [u64; 4] = [1, 1, 1, 1];
+    /// The residues of n modulo 25, 49, 121 and 169.  n = 1 (mod p) with p
+    /// dividing n - 1 exactly once: a Kummer descent in F_n at every such
+    /// level.
+    const KUMMER: [u64; 4] = [6, 8, 12, 14];
+    /// n = 1 (mod p^2): the same, by a discrete logarithm in the p-Sylow subgroup.
+    const KUMMER_TWICE: [u64; 4] = [1, 1, 1, 1];
+    /// n = -1 (mod p) with p dividing n + 1 exactly once: in F_(n^2).
+    const KUMMER_MINUS: [u64; 4] = [4, 6, 10, 12];
+    /// n = -1 (mod p^2): in F_(n^2), by the discrete logarithm.
+    const KUMMER_MINUS_TWICE: [u64; 4] = [24, 48, 120, 168];
     /// n = 2 (mod 5), 7, 11 and 13: the powers everywhere.
     const POWERING: [u64; 4] = [2, 2, 2, 2];
 
@@ -967,37 +1025,90 @@ mod tests {
     }
 
     #[test]
+    fn the_price_of_a_kummer_descent() {
+        // n = +-1 (mod p), read from the residue modulo p^2: the only
+        // residues the data serve
+        for (p, residue) in [(5usize, 6u64), (5, 1), (5, 4), (5, 24), (13, 14), (13, 168), (13, 12)] {
+            assert!(served(p, residue), "n = {residue} mod {}", p * p);
+        }
+        for (p, residue) in [(5usize, 2u64), (5, 22), (13, 11), (13, 0)] {
+            assert!(!served(p, residue), "n = {residue} mod {}", p * p);
+        }
+        // the field by n = +-1 (mod p), the discrete logarithm by p^2
+        // dividing n -/+ 1; the same at every degree
+        for p in [5usize, 7, 11, 13] {
+            let p2 = (p * p) as u64;
+            assert_eq!(kummer_root(p, 4096, 1 + p as u64), ROOT_IN_F);
+            assert_eq!(kummer_root(p, 4096, 1), ROOT_IN_F_TWICE);
+            assert_eq!(kummer_root(p, 4096, (p - 1) as u64), between(&ROOT_IN_F2, 4096.0));
+            assert_eq!(kummer_root(p, 4096, p2 - 1), between(&ROOT_IN_F2_TWICE, 4096.0));
+        }
+        // the prices measured at 4096 bits, to a quarter: 37 ms in F_n and
+        // 91 ms by the logarithm (0.14 to 0.25 of a scalar multiplication
+        // from 1024 to 16384 bits in F_n), 0.25 s in F_(n^2)
+        let at = scalar_multiplication(4096);
+        assert!((ROOT_IN_F * at / 0.037 - 1.0).abs() < 0.25 && (ROOT_IN_F_TWICE * at / 0.091 - 1.0).abs() < 0.25);
+        assert!((between(&ROOT_IN_F2, 4096.0) * at / 0.252 - 1.0).abs() < 0.2);
+        // the descent in F_(n^2) by the logarithm against the powers of a
+        // degree-5 polynomial: the data at 8192 bits, the polynomial at 16384
+        assert!(kummer_root(5, 8192, 24) < root_finding(5, 8192) && kummer_root(5, 16_384, 24) > root_finding(5, 16_384));
+        assert!((spared(5, 8192, 24) - (root_finding(5, 8192) - kummer_root(5, 8192, 24))).abs() < 1e-12);
+        assert_eq!(spared(5, 16_384, 24), 0.0);
+        // a level the data serve costs the less of the two; the powers
+        // without the data, unserved, below KUMMER_BITS, or at the bottom
+        let (residues, powers) = ([24, 2, 2, 2], root_finding(5, 4096));
+        assert!((level_cost(5, 4096, Some(&residues), true) - (powers - spared(5, 4096, 24))).abs() < 1e-12);
+        assert_eq!(level_cost(5, 4096, Some(&residues), false), powers);
+        assert_eq!(level_cost(5, 4096, Some(&POWERING), true), powers);
+        assert_eq!(level_cost(5, 4096, None, true), powers);
+        assert_eq!(level_cost(5, KUMMER_BITS - 1, Some(&residues), true), root_finding(5, KUMMER_BITS - 1));
+        assert!((levels(25, 4096, Some(&residues), true) - (root_finding(5, 4096) + powers - spared(5, 4096, 24))).abs() < 1e-12);
+        // what a tower spares: h = 25 its one level of degree 5 for n = -1 (mod 25), h = 50 its two
+        assert!((kummer_spared(25, 4096, &[24, 2, 2, 2]) - spared(5, 4096, 24)).abs() < 1e-12);
+        assert!((kummer_spared(50, 4096, &[24, 2, 2, 2]) - 2.0 * spared(5, 4096, 24)).abs() < 1e-12);
+        assert!((kummer_spared(25, 4096, &[4, 2, 2, 2]) - spared(5, 4096, 4)).abs() < 1e-12);
+    }
+
+    #[test]
     fn the_kummer_data_pay_for_themselves() {
         // The numerators at the degree 11 are much taller than the class
         // polynomial: 7819 bits where 4500 do for the polynomials of
         // -990120 (h = 352 = 2^5 . 11), 14.5 s of numerics where 1.3 s do.
-        // A p-th root spares 8.6 scalar multiplications (2.2 s at 4096
-        // bits): the data do not pay for themselves in one step.
+        // The descent spares 9 scalar multiplications (2.7 s at 4096 bits):
+        // the data do not pay for themselves in one step.
         let d = Disc::describe(-990120);
         assert_eq!((d.h, use_weber(d.d, false), d.tower_precision), (352, true, [4500, 4500]));
         assert_eq!(crate::classpoly::kummer_precision(-990120, 352, 4500, true), 7819);
-        assert_eq!(kummer_spared(352, 4096, &[2, 2, 1, 2]), root_finding(11, 4096) - KUMMER_ROOT);
+        // n = 1 (mod 121): in F_n, by a discrete logarithm
+        assert_eq!(kummer_spared(352, 4096, &[2, 2, 1, 2]), spared(11, 4096, 1));
         assert!(!kummer_wanted(&d, false, 3000, &[2, 2, 1, 2], false));
         assert!(!kummer_wanted(&d, false, 4096, &[2, 2, 1, 2], false));
         // at the degree 13 (h = 312 = 2^3 . 3 . 13) they did while the powers
         // were dashu-poly's, sparing 49.7 scalar multiplications: 4.9 s of
-        // numerics more, against 10.3 of them (2.7 s at 4096 bits), no more
+        // numerics more, against 1.9 of them (the descent in F_(n^2), n = 12
+        // mod 169: 0.6 s at 4096 bits), no more
         let d = Disc::describe(-3690520);
         assert_eq!((d.h, crate::classpoly::kummer_precision(-3690520, 312, 2398, true)), (312, 5250));
+        assert_eq!(kummer_spared(312, 4096, &[2, 2, 2, 12]), spared(13, 4096, 12));
         assert!(!kummer_wanted(&d, false, 3000, &[2, 2, 2, 12], false));
         assert!(!kummer_wanted(&d, false, 4096, &[2, 2, 2, 12], false));
+        // nor by the logarithm, at twice the price
+        assert!(!kummer_wanted(&d, false, 4096, &KUMMER_MINUS_TWICE, false));
         // at the degree 7 (h = 336 = 2^4 . 3 . 7): 1.9 s more of numerics
-        // against 5.8 scalar multiplications of roots: 0.65 s at 3000 bits,
-        // 1.5 s at 4096 bits
+        // against 5.6 scalar multiplications of roots: 0.7 s at 3000 bits,
+        // 1.7 s at 4096 bits
         let d = Disc::describe(-1996332);
         assert_eq!(d.h, 336);
         assert!(!kummer_wanted(&d, false, 3000, &[2, 1, 2, 2], false));
         assert!(!kummer_wanted(&d, false, 4096, &[2, 1, 2, 2], false));
-        // a small tower pays at the degree 13: h = 26 = 2 . 13
+        // a small tower pays at the degree 13: h = 26 = 2 . 13, in F_n or in
+        // F_(n^2), p^2 dividing n + 1 or not
         let d = Disc::describe(-1256);
         assert_eq!((d.h, use_weber(d.d, false)), (26, true));
         assert!(kummer_wanted(&d, false, 3000, &[2, 2, 2, 12], false));
         assert!(kummer_wanted(&d, false, 4096, &[2, 2, 2, 12], false));
+        assert!(kummer_wanted(&d, false, 3000, &KUMMER_MINUS_TWICE, false));
+        assert!(kummer_wanted(&d, false, 16_384, &KUMMER_MINUS_TWICE, false));
         // the residues decide: n = 3 (mod 7) has the powers whatever the cost
         assert!(!kummer_wanted(&d, false, 8192, &[2, 3, 2, 2], false));
         // without the Weber invariant, only a small class number has the data
@@ -1049,12 +1160,12 @@ mod tests {
         assert!(tower_numerics(-47, 5, 3000.0, false, true) > tower_numerics(-47, 5, 3000.0, false, false));
         assert!((cost(&d, false, 4096, Some(true), Some(&KUMMER)) - skeleton(5, 0, 1.5, 4096, Some(&KUMMER), true)).abs() < 1e-12);
         // h = 25: the bottom polynomial of degree 5 by its powers, the level
-        // of degree 5 by the Kummer data for n = 1 (mod 5)
+        // of degree 5 by the Kummer data for n = 1 (mod 25)
         let d25 = Disc::describe(-479);
         assert_eq!(d25.h, 25);
-        assert!(!kummer_wanted(&d25, false, 4096, &POWERING, false) && kummer_wanted(&d25, false, 4096, &[1, 2, 2, 2], false));
-        assert!((kummer_spared(25, 4096, &[1, 2, 2, 2]) - (root_finding(5, 4096) - KUMMER_ROOT)).abs() < 1e-12);
-        assert!((cost(&d25, false, 4096, None, Some(&[1, 2, 2, 2])) - (skeleton(25, 0, 1.5, 4096, Some(&[1, 2, 2, 2]), true) + numerics(&d25, false, Some(&[1, 2, 2, 2])))).abs() < 1e-9);
+        assert!(!kummer_wanted(&d25, false, 4096, &POWERING, false) && kummer_wanted(&d25, false, 4096, &KUMMER_TWICE, false));
+        assert!((kummer_spared(25, 4096, &KUMMER_TWICE) - spared(5, 4096, 1)).abs() < 1e-12);
+        assert!((cost(&d25, false, 4096, None, Some(&KUMMER_TWICE)) - (skeleton(25, 0, 1.5, 4096, Some(&KUMMER_TWICE), true) + numerics(&d25, false, Some(&KUMMER_TWICE)))).abs() < 1e-9);
 
         // Odd D with v even and D = 1 (mod 8): the tower of 4D carries no
         // Kummer data, the tower of D itself does; a step that could use
@@ -1089,7 +1200,7 @@ mod tests {
         let d = Disc { h: 20, g: 3, o: 5, ..Disc::describe(-40) };
         assert!(use_weber(d.d, false));
         assert!((cost(&d, false, 4096, None, None) - (average(20, 1.5) + numerics(&d, false, None))).abs() < 1e-12);
-        let minus = [4, 2, 2, 2];
+        let minus = KUMMER_MINUS;
         let data = kummer_wanted(&d, false, 4096, &minus, false);
         assert!(data);
         assert!((cost(&d, false, 4096, None, Some(&minus)) - (skeleton(20, 0, 1.5, 4096, Some(&minus), data) + numerics(&d, false, Some(&minus)))).abs() < 1e-12);

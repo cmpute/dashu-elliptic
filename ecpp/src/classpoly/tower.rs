@@ -405,7 +405,7 @@ impl Tower {
             let mut f: Vec<_> = level.hecke[..level.m].iter().map(|w| poly::eval_mod(ring, w, &value) * &denominator).collect();
             f.push(ring.reduce(1u8));
             r = match level.kummer.as_ref().zip(sqrt_d.as_ref()) {
-                // by the Kummer data when n = +-1 (mod p); else, or when they do not fit n, by the polynomial
+                // by the Kummer data when n = +-1 (mod p) and cheaper than the powers; else, or when they do not fit n, by the polynomial
                 Some((kummer, sqrt_d)) => {
                     let site = Site { ring, n: n.clone(), value, denominator, f };
                     match kummer.descent(&site, &ring.reduce(sqrt_d.clone()), rng) {
@@ -589,7 +589,7 @@ mod tests {
     /// How a level is descended: through its Kummer data in F_n or in
     /// F_(n^2), by the polynomial, or anyway ([`Any`]: for data that need not
     /// be integral).
-    #[derive(Clone, Copy, PartialEq)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     enum Way {
         InFn,
         InF2,
@@ -668,6 +668,16 @@ mod tests {
         check_kummer(&tower, -296, 5, (25, 1), Way::InFn);
         let tower = Tower::new(-404, true).unwrap();
         check_kummer(&tower, -404, 7, (49, 1), Way::InFn);
+        // and in F_(n^2): p^2 and p^3 divide n + 1.  A level is descended by
+        // the data when they are the cheaper there ([`disc::kummer_root`]),
+        // by the polynomial otherwise; here they are
+        for (d, p) in [(-119i64, 5usize), (-215, 7), (-591, 11), (-296, 5), (-404, 7), (-1256, 13)] {
+            let tower = Tower::new(d, true).unwrap();
+            let way = |residue: u64| if crate::disc::kummer_root(p, 150, residue) < crate::disc::root_finding(p as u32, 150) { Way::InF2 } else { Way::Polynomial };
+            check_kummer(&tower, d, p, ((p * p) as u64, (p * p - 1) as u64), way((p * p - 1) as u64));
+            check_kummer(&tower, d, p, ((p * p * p) as u64, (p * p * p - 1) as u64), way((p * p * p - 1) as u64));
+            assert_eq!(way((p * p - 1) as u64), Way::InF2);
+        }
     }
 
     /// The tower as the cache keeps it.
@@ -676,6 +686,73 @@ mod tests {
         let mut encoder = Encoder::new();
         tower.encode(&mut encoder);
         encoder.finish()
+    }
+
+    /// The time of one descent through the Kummer data of the level of degree
+    /// `p` of the tower of `d`, on one thread: in F_n when n = 1 (mod p) and
+    /// in F_(n^2) when n = -1 (mod p), with p dividing n -/+ 1 exactly once
+    /// (a power) or twice (a discrete logarithm in the p-Sylow subgroup).
+    /// The levels below it are descended as [`Tower::descend`] does, untimed.
+    #[test]
+    #[ignore = "minutes in a release build"]
+    fn the_time_of_a_kummer_descent() {
+        // the least of at least three runs with as many seeds, for two
+        // seconds at least: the search for zeta repeats with probability
+        // 1 / p, a twentieth more at the degree 13 and a twelfth at the 5
+        fn time(mut run: impl FnMut(u64) -> bool) -> f64 {
+            let (mut best, mut total, mut reps) = (f64::MAX, 0.0, 0);
+            while reps < 3 || total < 2.0 {
+                let start = std::time::Instant::now();
+                assert!(run(reps));
+                best = best.min(start.elapsed().as_secs_f64());
+                total += start.elapsed().as_secs_f64();
+                reps += 1;
+            }
+            best
+        }
+        for (d, p, sizes) in [
+            (-119i64, 5usize, &[1024, 2048, 4096, 8192, 12_288, 16_384][..]),
+            (-215, 7, &[2048, 4096, 8192][..]),
+            (-591, 11, &[2048, 4096, 8192][..]),
+            (-1256, 13, &[1024, 2048, 4096, 8192, 12_288, 16_384][..]),
+        ] {
+            let tower = Tower::new(d, true).unwrap();
+            assert!(tower.levels.iter().filter(|level| level.m == p).count() == 1, "D = {d}");
+            for &bits in sizes {
+                for (modulus, residue, name) in [((p * p) as u64, 1 + p as u64, "F_n, p | n-1"), ((p * p) as u64, 1, "F_n, p^2 | n-1"), ((p * p) as u64, (p - 1) as u64, "F_(n^2), p | n+1"), ((p * p) as u64, (p * p - 1) as u64, "F_(n^2), p^2 | n+1")] {
+                    let n = splitting_prime_of_size(d, bits, modulus, residue);
+                    let ring = MontgomeryRepr::new(n);
+                    let fp = poly::roots::fp_ring(&ring).unwrap();
+                    let mut r = poly::roots::root_of(&fp, &poly::monic_mod(&ring, &tower.bottom).unwrap()).unwrap();
+                    let sqrt_d = ring.reduce(IBig::from(tower.d)).sqrt().unwrap().residue();
+                    for level in tower.levels.iter() {
+                        let value = ring.reduce(r.clone());
+                        let denominator = poly::eval_mod(&ring, &level.generator.1, &value).inv().unwrap();
+                        let mut f: Vec<_> = level.hecke[..level.m].iter().map(|w| poly::eval_mod(&ring, w, &value) * &denominator).collect();
+                        f.push(ring.reduce(1u8));
+                        r = match level.kummer.as_ref() {
+                            Some(kummer) if level.m == p => {
+                                let n = ring.reduce(1u8).modulus();
+                                // the descent itself, whatever its price against the polynomial,
+                                // with one sign: either serves ([`Kummer::descent`])
+                                let descent = |kummer: &Kummer, site: &Site<'_>, sqrt_d: &dashu_int::monty::Montgomery<'_>, rng: &mut Rng| {
+                                    if residue % p as u64 == 1 { kummer.in_fn(site, sqrt_d, rng) } else { kummer.in_f2(site, sqrt_d, rng) }
+                                };
+                                let seconds = time(|seed| {
+                                    let site = Site { ring: &ring, n: n.clone(), value: value.clone(), denominator: denominator.clone(), f: f.clone() };
+                                    descent(kummer, &site, &ring.reduce(sqrt_d.clone()), &mut Rng::from_seed(seed)).is_some()
+                                });
+                                eprintln!("degree {p} at {bits} bits, {name}: {:.3} s", seconds);
+                                let site = Site { ring: &ring, n, value: value.clone(), denominator: denominator.clone(), f: f.clone() };
+                                descent(kummer, &site, &ring.reduce(sqrt_d.clone()), &mut Rng::from_seed(0)).unwrap()
+                            }
+                            Some(kummer) => kummer.descent(&Site { ring: &ring, n: ring.reduce(1u8).modulus(), value, denominator, f }, &ring.reduce(sqrt_d.clone()), &mut Rng::from_seed(3)).unwrap().0,
+                            None => poly::roots::root_of(&fp, &f).unwrap(),
+                        };
+                    }
+                }
+            }
+        }
     }
 
     #[test]

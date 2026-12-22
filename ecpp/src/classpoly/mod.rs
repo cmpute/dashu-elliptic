@@ -336,12 +336,12 @@ impl ClassData {
         let fp = poly::roots::fp_ring(ring).ok_or(RootError::NotInvertible)?;
         let d = disc.d;
         let n = ring.reduce(1u8).modulus();
-        let nmodp = crate::classpoly::kummer::DEGREES.map(|p| crate::scan::mod_small(&n, p as u64));
+        let nmodp2 = crate::classpoly::kummer::residues(&n);
         // the Kummer data pay from KUMMER_BITS on, only for a step whose n
         // is +-1 (mod p) at a level of degree p; those in the cache serve
         // whatever they cost
         let cached = tower.and_then(|tower| self.tower_cached(tower));
-        let kummer = disc::kummer_used(disc, tower == Some(4 * d), n.bit_len(), Some(&nmodp), cached);
+        let kummer = disc::kummer_used(disc, tower == Some(4 * d), n.bit_len(), Some(&nmodp2), cached);
         // the tower may fail for this n: it divides the discriminant of one of
         // its polynomials, or a coefficient was not identified
         if let Some(tower) = tower.and_then(|tower| self.tower(tower, kummer)) {
@@ -486,6 +486,8 @@ mod tests {
             (-119, big, (5, 1), big >= crate::params::KUMMER_BITS),
             (-296, big, (5, 2), false),
             (-1256, big, (13, 12), big >= crate::params::KUMMER_BITS),
+            // p^2 dividing n + 1: in F_(n^2) all the same
+            (-1256, big, (169, 168), big >= crate::params::KUMMER_BITS),
         ] {
             let disc = Disc::describe(d);
             let data = ClassData::new();
@@ -511,12 +513,12 @@ mod tests {
         let disc = Disc::describe(d);
         let data = ClassData::new();
         let n = splitting_prime_of_size(d, big, 5, 1);
-        let nmodp = crate::classpoly::kummer::DEGREES.map(|p| crate::scan::mod_small(&n, p as u64));
+        let nmodp2 = crate::classpoly::kummer::residues(&n);
         let ring = MontgomeryRepr::new(n);
         let pstar = pstar(d);
         let sqrts: Vec<_> = pstar.iter().map(|&p| ring.reduce(IBig::from(p)).sqrt().expect("a square modulo n")).collect();
         let expected = poly::monic_mod(&ring, &data.hilbert(d).unwrap()).unwrap();
-        let tower = disc::step_tower(&disc, true, big, Some(&nmodp));
+        let tower = disc::step_tower(&disc, true, big, Some(&nmodp2));
         assert_eq!(tower, Some(d));
         let mut rng = Rng::from_seed(9);
         let j = data.root(&ring, &disc, tower, &pstar, &sqrts, &mut rng).unwrap();

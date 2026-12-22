@@ -25,7 +25,7 @@
 //! degree-p polynomial.  The root is taken in F_n when n = 1 (mod p) and in
 //! F_(n^2) when n = -1 (mod p).
 
-use dashu_base::Sign;
+use dashu_base::{BitTest as _, Sign};
 use dashu_ball::{Ball, CBall};
 use dashu_int::monty::{Montgomery, MontgomeryRepr};
 use dashu_int::{IBig, UBig};
@@ -74,6 +74,13 @@ impl KPoly {
 
 /// The prime degrees of the levels that carry Kummer data.
 pub(crate) const DEGREES: [usize; 4] = [5, 7, 11, 13];
+
+/// The residues of n modulo the squares of the [`DEGREES`]: 1 and p - 1
+/// modulo p tell which field the descent takes ([`Kummer::descent`]), and
+/// whether p^2 divides n -/+ 1 what it costs ([`crate::disc::kummer_root`]).
+pub(crate) fn residues(n: &UBig) -> [u64; 4] {
+    DEGREES.map(|p| mod_small(n, (p * p) as u64))
+}
 
 /// The number of vectors that the Kummer data adds to the Hecke tree of a
 /// level of degree p: (p - 1) + (p - 2)(p - 1).
@@ -197,13 +204,19 @@ impl Kummer {
 
     /// A root of the relative polynomial of the level through the Kummer
     /// data, for the prime `site.n`; `sqrt_d` is a square root of D modulo
-    /// n, and either sign goes with one of the two conjugate data sets, so
-    /// both are tried.  The root is taken in F_n when n = 1 (mod p) and in
-    /// F_(n^2) when n = -1 (mod p); `None` when neither, or when the data do
-    /// not fit this n (the caller falls back on the polynomial).  With
-    /// whether F_(n^2) was used.
+    /// n: the two signs are the two primes of K above n, either gives a
+    /// root, and the other is tried when the first does not.  The root is
+    /// taken in F_n when n = 1 (mod p) and in F_(n^2) when n = -1 (mod p);
+    /// `None` when neither, when the powers of the polynomial are the
+    /// cheaper there (`disc::kummer_root`), or when the data do not fit
+    /// this n: the caller falls back on the polynomial.  With whether
+    /// F_(n^2) was used.
     pub(super) fn descent(&self, site: &Site<'_>, sqrt_d: &Montgomery<'_>, rng: &mut Rng) -> Option<(UBig, bool)> {
         let p = self.p();
+        let bits = site.n.bit_len();
+        if crate::disc::kummer_root(p, bits, mod_small(&site.n, (p * p) as u64)) >= crate::disc::root_finding(p as u32, bits) {
+            return None;
+        }
         let minus = &site.ring.reduce(0u8) - sqrt_d;
         match mod_small(&site.n, p as u64) {
             1 => self.in_fn(site, sqrt_d, rng).or_else(|| self.in_fn(site, &minus, rng)).map(|root| (root, false)),
@@ -237,7 +250,7 @@ impl Kummer {
 
     /// The descent in F_n, for n = 1 (mod p): the p-th root of A by Adleman,
     /// Manders and Miller.
-    fn in_fn(&self, site: &Site<'_>, sqrt_d: &Montgomery<'_>, rng: &mut Rng) -> Option<UBig> {
+    pub(super) fn in_fn(&self, site: &Site<'_>, sqrt_d: &Montgomery<'_>, rng: &mut Rng) -> Option<UBig> {
         let p = self.p();
         let ring = site.ring;
         let one = ring.reduce(1u8);
@@ -278,35 +291,33 @@ impl Kummer {
     }
 
     /// The descent through F_(n^2) = F_n[s] / (s^2 - c) for a non-residue c,
-    /// when n = -1 (mod p) and p divides n + 1 exactly once: the p-th roots
-    /// of unity are in F_(n^2), and the p-th root of a p-th power A is A^e
-    /// with p e = 1 (mod (n^2 - 1) / p); x = (tr + sum_s theta_s) / p lies
-    /// in F_n.
-    fn in_f2(&self, site: &Site<'_>, sqrt_d: &Montgomery<'_>, rng: &mut Rng) -> Option<UBig> {
+    /// when n = -1 (mod p): the p-th roots of unity are in F_(n^2), the p-th
+    /// root of a p-th power A by Adleman, Manders and Miller there (a power
+    /// when p divides n + 1 exactly once, a discrete logarithm in the
+    /// p-Sylow subgroup as in F_n when p^2 divides it); x = (tr + sum_s
+    /// theta_s) / p lies in F_n.
+    pub(super) fn in_f2(&self, site: &Site<'_>, sqrt_d: &Montgomery<'_>, rng: &mut Rng) -> Option<UBig> {
         let p = self.p();
         let (ring, n) = (site.ring, &site.n);
         let big = UBig::from(p as u64);
-        // p must divide n + 1 exactly once
-        let rest = (n + UBig::ONE) / &big;
-        if (&rest % &big).is_zero() {
-            return None;
-        }
-        // a non-residue c
-        let c = (0..100).find_map(|_| {
-            let c = rng.next_below(n);
-            (c.as_ibig().checked_jacobi(n) == Some(-1)).then_some(c)
-        })?;
+        // the least non-residue c among -1, 2, 3, ...: the s^2 terms then
+        // reduce by a negation or by a small number, not by a product
+        let c = std::iter::once(n - UBig::ONE).chain((2u64..).map(UBig::from)).find(|c| c.as_ibig().checked_jacobi(n) == Some(-1))?;
         let field = QuadraticExt::new(ring, ring.reduce(c))?;
-        // a primitive p-th root of unity zeta = g^((n^2 - 1) / p)
-        let e = &(n * n - UBig::ONE) / &big;
+        // a primitive p-th root of unity zeta = g^((n + 1) / p) for an
+        // element g of norm 1, whose group has the order n + 1, where p lies
+        let e = &(n + UBig::ONE) / &big;
         let is_one = |x: &QuadraticExtElem<_>| x.sub(&field.one()).is_zero();
         let mut zeta = None;
         for _ in 0..100 {
-            // a random element of F_(n^2): both coordinates, an element of F_n alone
-            // has an order dividing n - 1 and is killed by the exponent
-            let g = field.elem(ring.reduce(rng.next_below(n)), ring.reduce(rng.next_below(n)));
+            // a random element of F_(n^2), both coordinates: an element of
+            // F_n alone gives g = 1
+            let u = field.elem(ring.reduce(rng.next_below(n)), ring.reduce(rng.next_below(n)));
+            let Some(norm) = field.norm(&u).inv() else { continue };
+            // g = u / conj(u) = u^2 / (u conj(u))
+            let g = field.mul(&field.sqr(&u), &field.from_base(norm));
             let candidate = field.pow(&g, &e);
-            if !candidate.is_zero() && !is_one(&candidate) {
+            if !is_one(&candidate) {
                 zeta = Some(candidate);
                 break;
             }

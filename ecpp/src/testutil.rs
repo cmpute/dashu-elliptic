@@ -74,32 +74,45 @@ pub(crate) fn splitting_prime(d: i64, y: u64, start: u64) -> UBig {
         .expect("a prime of the principal form")
 }
 
-/// A prime of exactly `bits` bits represented by the principal form of the
-/// discriminant d < 0, n = x^2 + |d| y^2 / 4 or x^2 + x y + (1 + |d|) y^2 / 4,
-/// in the class `residue` modulo `modulus`: x runs in a class modulo
-/// `modulus`, for y = 1, 2, ... until a prime turns up.
+/// A prime of exactly `bits` bits (`bits` even), represented by the
+/// principal form of the discriminant d < 0, n = x^2 + |d| y^2 / 4 or
+/// x^2 + x y + (1 + |D|) y^2 / 4, in the class `residue` modulo `modulus`:
+/// for y = 1, 2, ... the values of 400 steps of x in every class modulo
+/// `modulus` with n = `residue` there, sieved by the primes below 10^4 (n
+/// depends on x modulo them), the survivors tested to the base 2 on twelve
+/// threads at most, the first that passes tested whole.
 pub(crate) fn splitting_prime_of_size(d: i64, bits: usize, modulus: u64, residue: u64) -> UBig {
     let (c, cross) = if d % 4 == 0 { ((-d / 4) as u64, 0u64) } else { (((1 - d) / 4) as u64, 1) };
     // from there x^2 is between 2^(bits-1) and 2^bits: (3/4 2^(bits/2))^2
     let base = UBig::from(3u8) << (bits / 2 - 2);
-    let step = UBig::from(modulus);
-    let below = crate::scan::mod_small(&base, modulus);
+    let small = dashu_ntheory::primes_up_to(10_000);
+    let threads = crate::par::default_threads().min(12);
     for y in 1u64.. {
-        let value = |x: &UBig| x * x + UBig::from(cross * y) * x + UBig::from(c * y * y);
-        // n(x) = n(x0) (mod modulus) for x = x0 (mod modulus)
-        let class = |x: u64| (x * x + cross * y * x + c * y * y) % modulus;
-        for x0 in (0..modulus).filter(|&x| class(x) == residue) {
-            // the smallest x >= base in the class of x0
-            let start = &base + UBig::from((x0 + modulus - below) % modulus);
-            let mut x = start;
-            for _ in 0..400 {
-                let n = value(&x);
-                if n.bit_len() == bits && n.bit(0) && dashu_ntheory::is_probable_prime(&n) {
-                    assert_eq!(crate::scan::mod_small(&n, modulus), residue);
-                    return n;
+        let n_of = |x: u64, m: u64| (x * x + cross * y * x + c * y * y) % m;
+        // x = base + offset; the offsets of the x whose n is in the class,
+        // 400 steps of the modulus from the smallest such x
+        let starts: Vec<u64> = (0..modulus).filter(|&x0| n_of(x0, modulus) == residue).map(|x0| (x0 + modulus - crate::scan::mod_small(&base, modulus)) % modulus).collect();
+        let offsets: Vec<u64> = starts.iter().flat_map(|&start| (0..400u64).map(move |j| start + modulus * j)).collect();
+        // sieved[i]: a prime below 10^4 divides n(x)
+        let mut sieved = vec![false; offsets.len()];
+        for &p in small.iter() {
+            let p = p as u64;
+            let bad: Vec<bool> = (0..p).map(|x| n_of(x, p) == 0).collect();
+            let base_mod = crate::scan::mod_small(&base, p);
+            for (marked, &offset) in sieved.iter_mut().zip(offsets.iter()) {
+                if bad[((base_mod + offset % p) % p) as usize] {
+                    *marked = true;
                 }
-                x += &step;
             }
+        }
+        let survivors: Vec<UBig> = offsets.iter().zip(sieved.iter()).filter(|(_, marked)| !**marked).map(|(offset, _)| &base + UBig::from(*offset)).collect();
+        let value = |x: &UBig| x * x + UBig::from(cross * y) * x + UBig::from(c * y * y);
+        let tests = crate::par::map(survivors.len(), threads, |i| crate::nt::bpsw::strong_probable_prime_to_base_2(&value(&survivors[i])));
+        if let Some(i) = tests.into_iter().position(|passed| passed) {
+            let n = value(&survivors[i]);
+            assert!(dashu_ntheory::is_probable_prime(&n) && n.bit_len() == bits);
+            assert_eq!(crate::scan::mod_small(&n, modulus), residue);
+            return n;
         }
     }
     unreachable!()

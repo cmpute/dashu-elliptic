@@ -525,14 +525,14 @@ pub(crate) fn candidate_again(pool: &Pool, n: &UBig, choice: &crate::progress::C
         // 2 sqrt(q0) for q0 = -4, 8, -8
         sqrts.push((ring.reduce(IBig::from(d.q0)).sqrt()?.residue() << 1usize) % n);
     }
-    let nmodp = crate::classpoly::kummer::DEGREES.map(|p| mod_small(n, p as u64));
+    let nmodp2 = crate::classpoly::kummer::residues(n);
     Some(Candidate {
         disc,
         m: choice.m.clone(),
         q: choice.q.clone(),
         veven: choice.veven,
-        cost: disc::cost(d, choice.veven, n.bit_len(), None, Some(&nmodp)),
-        tower: disc::step_tower(d, choice.veven, n.bit_len(), Some(&nmodp)),
+        cost: disc::cost(d, choice.veven, n.bit_len(), None, Some(&nmodp2)),
+        tower: disc::step_tower(d, choice.veven, n.bit_len(), Some(&nmodp2)),
         pstar,
         sqrts,
     })
@@ -612,9 +612,9 @@ pub struct Scan<'a> {
     sym: Vec<i8>,
     /// (-4 / n), (8 / n), (-8 / n).
     sym2: [i8; 3],
-    /// n mod 5, 7, 11 and 13: which levels of a class field tower a Kummer
-    /// descent can take ([`disc::kummer_wanted`]).
-    nmodp: [u64; 4],
+    /// n mod 25, 49, 121 and 169: which levels of a class field tower a
+    /// Kummer descent can take, and what it costs there ([`disc::kummer_wanted`]).
+    nmodp2: [u64; 4],
     /// The square roots of the p^* and of -1, 2, -2.
     sqrt: Vec<Root>,
     sqrt2: [Root; 3],
@@ -695,7 +695,7 @@ impl<'a> Scan<'a> {
             chain_tdivexp,
             sym: vec![0; count],
             sym2,
-            nmodp: crate::classpoly::kummer::DEGREES.map(|p| mod_small(n, p as u64)),
+            nmodp2: crate::classpoly::kummer::residues(n),
             sqrt: vec![Root::Unknown; count],
             sqrt2: std::array::from_fn(|_| Root::Unknown),
             active: vec![false; count],
@@ -1130,12 +1130,12 @@ impl<'a> Scan<'a> {
         // directory is not asked: the candidates of a proof do not depend on
         // what it happens to hold.
         let class = &self.pool.class;
-        let cached = match disc::step_tower(disc, veven, self.bits, Some(&self.nmodp)) {
+        let cached = match disc::step_tower(disc, veven, self.bits, Some(&self.nmodp2)) {
             _ if self.frozen => None,
             Some(tower) => class.tower_in_memory(tower),
             None => class.hilbert_in_memory(disc.d).then_some(false),
         };
-        let cost = disc::cost(disc, veven, self.bits, cached, Some(&self.nmodp));
+        let cost = disc::cost(disc, veven, self.bits, cached, Some(&self.nmodp2));
         (cost, beyond(self.bits, disc, cost))
     }
 
@@ -1300,7 +1300,7 @@ impl<'a> Scan<'a> {
                 q,
                 veven,
                 cost,
-                tower: disc::step_tower(d, veven, self.bits, Some(&self.nmodp)),
+                tower: disc::step_tower(d, veven, self.bits, Some(&self.nmodp2)),
                 pstar,
                 sqrts,
             });
@@ -1546,8 +1546,8 @@ pub(crate) mod tests {
         // (the scan may have lowered the gain to 1 in the perseverance mode)
         assert!(cand.q <= (n >> 1usize), "q above n / 2");
         let _ = qmax;
-        let nmodp = crate::classpoly::kummer::DEGREES.map(|p| mod_small(n, p as u64));
-        assert_eq!(cand.tower, disc::step_tower(d, cand.veven, n.bit_len(), Some(&nmodp)));
+        let nmodp2 = crate::classpoly::kummer::residues(n);
+        assert_eq!(cand.tower, disc::step_tower(d, cand.veven, n.bit_len(), Some(&nmodp2)));
     }
 
     #[test]
@@ -1601,8 +1601,8 @@ pub(crate) mod tests {
         let mut primorial = primorial_on_demand();
         let candidate = scan.next_candidate(&mut primorial).unwrap();
         let disc = &pool.data().discs[candidate.disc];
-        let nmodp = crate::classpoly::kummer::DEGREES.map(|p| mod_small(&n, p as u64));
-        let in_memory = match disc::step_tower(disc, candidate.veven, n.bit_len(), Some(&nmodp)) {
+        let nmodp2 = crate::classpoly::kummer::residues(&n);
+        let in_memory = match disc::step_tower(disc, candidate.veven, n.bit_len(), Some(&nmodp2)) {
             Some(tower) => {
                 assert!(pool.class().tower(tower, false).is_some());
                 pool.class().tower_in_memory(tower).is_some()

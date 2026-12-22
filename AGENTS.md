@@ -56,6 +56,7 @@ fma-ntt 开）。改了乘法后端、GPU 内核、算法或换了机器，下�
 | 验证器 | `eta.rs::VERIFY` | `eta.rs` | 整证明的 verify_ms（注意它超线性：4096 位 0.37 s → 10000 位 9.5 s） |
 | 类多项式的数值（dashu-ball / 精度公式） | `disc::cost` 里塔和 H_D 数值的单价；`kummer_wanted` 的取舍阈值（扩域求根的价是低估的，PERF.md 第 12 条） | `disc.rs` | 对着实测的塔/H_D 用时回归（现有测试要求 25% 以内） |
 | 求根（`poly/kron.rs`、dashu-poly 的 `root_split`、dashu-int 的大数乘除） | `disc.rs` 的 `ROOT_FIVE`、`ROOT_TWENTY_THREE`（5 次以上求根的价，按位数）；`poly::kron::BITS`（256，dashu-poly 在这以下）；`KUMMER_BITS`（数据省下的是幂，幂便宜了取舍就移）；价变了就是评分变了，"扫描 / 评分"一行的那一串（`GAIN`、`PATIENCE`、`MIN_PRIME`、`BACKTRACKS`…）也要重量（2026-12-22 改价之后只量了整证明，那一串没重 tune） | `disc.rs`、`poly/kron.rs`、`scan.rs`、`params.rs` | `poly::kron::tests::the_time_of_a_root`（4096 位以上）、`the_time_of_a_root_below`（2048 位以下，和 dashu-poly 对照）、`the_time_of_the_pieces`；整证明对照，12288 位以上求根占实现的大头 |
+| Kummer 数据的下降（`classpoly/kummer.rs` 的 `in_fn`/`in_f2`、dashu-poly 的 `QuadraticExt` 和 `nth_root`、dashu-int 的模幂） | `disc.rs` 的 `ROOT_IN_F`、`ROOT_IN_F_TWICE`（F_n 里的价）、`ROOT_IN_F2`、`ROOT_IN_F2_TWICE`（F_(n²) 里的价，按位数；p² 整除 n∓1 的两张是 p-Sylow 子群里的离散对数）；`KUMMER_BITS`；5 次多项式和"F_(n²) 里 p² 整除"的价在 12288 位上下交叉（`level_cost` 取便宜的，`Kummer::descent` 按同一条规则选），改了哪一边都要看这个交叉；扫描那一串同上一行 | `disc.rs`、`classpoly/kummer.rs` | `classpoly::tower::tests::the_time_of_a_kummer_descent`（1024 到 16384 位 × 四种情形，约半小时；机器要空闲，和别的任务挤配额时量出的数不可信；找 ζ 的 g 有 1/p 的概率是 p 次幂、要重来，基准取多种子的最小值）；整证明对照 |
 
 ### 怎么量
 
