@@ -1,6 +1,7 @@
 //! Polynomials with integer coefficients (ascending, constant term first),
 //! as the class data stores them, and their use modulo n.
 
+pub(crate) mod kron;
 pub(crate) mod roots;
 
 use dashu_base::{Sign, UnsignedAbs as _};

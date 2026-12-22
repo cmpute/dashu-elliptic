@@ -30,6 +30,9 @@ Done:
   7, 11 and 13 (one p-th root instead of the powers of a degree-p
   polynomial), built where the cost model says the numerics pay for
   themselves;
+- the powers of the other levels by integer products (`poly/kron.rs`, from
+  256 bits on): a root at the degree 11 takes 2.2 s at 4096 bits where
+  dashu-poly's random splitting takes 9.7;
 - a disk cache for the class polynomial data between the proofs
   (`cache_dir`), and proofs that can be resumed: a progress file
   (`progress`), and `descend` for the first phase alone;
@@ -406,7 +409,9 @@ src/
   classpoly/   H_D, the genus factors, the class field towers; numeric.rs is all the ball arithmetic
                kummer.rs the Kummer data and the descents through them; store.rs the disk cache
   poly/        the bridge from the integer coefficients to the ring, and
-               the root finding through dashu-poly's certified rings
+               the root finding: dashu-poly's certified rings, and from
+               256 bits on in a degree of 5 or more kron.rs, the random
+               splitting with the powering carried by integer products
   disc.rs      the discriminant pool and the cost model
   scan.rs      one step of the descent: square roots, Cornacchia, batch trial division, tests
   downrun.rs   phase 1

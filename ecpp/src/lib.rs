@@ -23,8 +23,9 @@
 //! feature the GPU ([`engine::GpuEngine`]), which takes the order checks of
 //! the base curves of a step in one batch; [`EngineChoice::Auto`] picks by
 //! the size of the number.  The levels of a class field tower are descended by Kummer
-//! theory where that pays, from [`params::KUMMER_BITS`] on, and by
-//! polynomial powers else.
+//! theory where that pays, from [`params::KUMMER_BITS`] on, and else by
+//! the powers of the polynomial, carried by integer products
+//! (`poly::kron.rs`) from 256 bits on in a degree of 5 or more.
 //!
 //! The class polynomial data can be kept in a directory between the proofs
 //! ([`ProveOptions::cache_dir`]), and the progress of a proof in a file, so

@@ -54,7 +54,8 @@ fma-ntt 开）。改了乘法后端、GPU 内核、算法或换了机器，下�
 | 调度（交替 / 后台作业） | `ALTERNATE_BITS`（2048）；`Scheduler::limit_of`（8192 位上量过 6 到 24：12 以上是平的，以下作业排队；大尺寸和 4 线程上没量）；抢占做没做（PERF.md 第 3 条） | `prove.rs`、`schedule.rs` | 两阶段对交替，同一批素数；4 线程和 24 线程都要 |
 | 扫描里一批要试多少个候选（命中位置的分布） | `POW_WAVE`：变换族的波越大每个实例越便宜，但平均第 64 个候选就命中（PERF.md 第 9 条） | `ecpp/src/engine/gpu.rs` | 整证明对照，16384 位以上，波 64 对 192 |
 | 验证器 | `eta.rs::VERIFY` | `eta.rs` | 整证明的 verify_ms（注意它超线性：4096 位 0.37 s → 10000 位 9.5 s） |
-| 类多项式的数值（dashu-ball / 精度公式） | `disc::cost` 里塔和 H_D 数值的单价；`kummer_wanted` 的取舍阈值；`root_finding` 的常数（扩域那段是低估的，PERF.md 第 11 条） | `disc.rs` | 对着实测的塔/H_D 用时回归（现有测试要求 25% 以内） |
+| 类多项式的数值（dashu-ball / 精度公式） | `disc::cost` 里塔和 H_D 数值的单价；`kummer_wanted` 的取舍阈值（扩域求根的价是低估的，PERF.md 第 12 条） | `disc.rs` | 对着实测的塔/H_D 用时回归（现有测试要求 25% 以内） |
+| 求根（`poly/kron.rs`、dashu-poly 的 `root_split`、dashu-int 的大数乘除） | `disc.rs` 的 `ROOT_FIVE`、`ROOT_TWENTY_THREE`（5 次以上求根的价，按位数）；`poly::kron::BITS`（256，dashu-poly 在这以下）；`KUMMER_BITS`（数据省下的是幂，幂便宜了取舍就移）；价变了就是评分变了，"扫描 / 评分"一行的那一串（`GAIN`、`PATIENCE`、`MIN_PRIME`、`BACKTRACKS`…）也要重量（2026-12-22 改价之后只量了整证明，那一串没重 tune） | `disc.rs`、`poly/kron.rs`、`scan.rs`、`params.rs` | `poly::kron::tests::the_time_of_a_root`（4096 位以上）、`the_time_of_a_root_below`（2048 位以下，和 dashu-poly 对照）、`the_time_of_the_pieces`；整证明对照，12288 位以上求根占实现的大头 |
 
 ### 怎么量
 

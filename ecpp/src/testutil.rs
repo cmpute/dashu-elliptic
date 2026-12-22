@@ -10,6 +10,54 @@ use dashu_int::{IBig, UBig};
 
 use crate::Rng;
 
+/// A probable prime of exactly `bits` bits, above 64: the odd numbers from
+/// a random point on, sieved by the primes below 10^5 and tested on every
+/// thread, the strong probable-prime test to base 2 first; the one found
+/// is tested whole.  `next_prime` tests every odd number: a minute at
+/// 8000 bits.
+pub(crate) fn prime_of_size(bits: usize, rng: &mut Rng) -> UBig {
+    prime_in_class(bits, rng, 1, 0)
+}
+
+/// [`prime_of_size`] in the class `residue` modulo the odd `modulus`.
+pub(crate) fn prime_in_class(bits: usize, rng: &mut Rng, modulus: u64, residue: u64) -> UBig {
+    let small = dashu_ntheory::primes_up_to(100_000);
+    const WINDOW: u64 = 1 << 16;
+    let half = UBig::from(1u8) << (bits - 1);
+    let mut low = (rng.next_below(&half) << 1usize) | &half | UBig::from(1u8);
+    loop {
+        // sieved[k]: a prime below 10^5 divides low + 2k, or low + 2k is out of the class
+        let mut sieved = vec![false; WINDOW as usize];
+        if modulus > 1 {
+            // low + 2k = residue (mod modulus): k = (residue - low) / 2, 2 inverted modulo the odd modulus
+            let k = (residue + modulus - crate::scan::mod_small(&low, modulus)) % modulus * ((modulus + 1) / 2) % modulus;
+            for (i, out) in sieved.iter_mut().enumerate() {
+                if i as u64 % modulus != k {
+                    *out = true;
+                }
+            }
+        }
+        for &p in small.iter().skip(1) {
+            let p = p as u64;
+            // low + 2k = 0 (mod p): k = (p - low) / 2
+            let k = (p - crate::scan::mod_small(&low, p)) % p * ((p + 1) / 2) % p;
+            if k < WINDOW {
+                for marked in sieved[k as usize..].iter_mut().step_by(p as usize) {
+                    *marked = true;
+                }
+            }
+        }
+        let survivors: Vec<usize> = (0..WINDOW as usize).filter(|k| !sieved[*k]).collect();
+        let tests = crate::par::map(survivors.len(), crate::par::default_threads(), |k| crate::nt::bpsw::strong_probable_prime_to_base_2(&(&low + UBig::from(2 * survivors[k] as u64))));
+        if let Some(k) = tests.into_iter().position(|passed| passed) {
+            let prime = low + UBig::from(2 * survivors[k] as u64);
+            assert!(dashu_ntheory::is_probable_prime(&prime) && prime.bit_len() == bits && crate::scan::mod_small(&prime, modulus) == residue % modulus);
+            return prime;
+        }
+        low += UBig::from(2 * WINDOW);
+    }
+}
+
 /// A prime represented by the principal form of the discriminant d < 0,
 /// which therefore splits completely in its ring class field:
 /// n = x^2 + |d| y^2 / 4 for d = 0 (mod 4), n = x^2 + x y + (1 + |d|) y^2 / 4
