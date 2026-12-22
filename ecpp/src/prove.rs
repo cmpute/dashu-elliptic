@@ -42,6 +42,15 @@ pub struct Params {
     pub tdivexp: Option<u32>,
     /// Candidates realised for one number before the pool is given up on.
     pub max_tries: usize,
+    /// How many levels of the descent are given up on, one after the other,
+    /// before a level with nothing left has its scan see a larger size of
+    /// the pool ([`crate::downrun::BACKTRACKS`] by default).  With 0 none
+    /// is: the pool has every size from the start ([`Pool::whole`]), made
+    /// once, and a level with nothing left sees the next size at once rather
+    /// than going back, up to the largest, where it takes what it parked (a
+    /// dear step, or one of a discriminant of a large class number) rather
+    /// than going back, as CM's `ecpp` does.
+    pub backtracks: usize,
 }
 
 impl Default for Params {
@@ -50,6 +59,7 @@ impl Default for Params {
             pmax: None,
             tdivexp: None,
             max_tries: cst::MAX_TRIES,
+            backtracks: crate::downrun::BACKTRACKS,
         }
     }
 }
@@ -60,9 +70,12 @@ impl Default for Params {
 /// Attempt 0 is FLINT's tuning: there a proof starts.  The sizes are
 /// [`scan::shape`]; a proof gone on with has the pool made up to the size
 /// its journal is in, so that it has every discriminant the journal names.
+/// A proof that does not go back ([`Params::backtracks`] 0) has the pool
+/// with every size made from the start, whatever size is asked for.
 pub(crate) fn pool_for(bits: usize, attempt: u32, params: &Params, cache_dir: Option<&Path>) -> (Pool, u32) {
     let tdivexp = params.tdivexp.unwrap_or(cst::tune(bits).2);
-    (Pool::new(bits, attempt, params, cache_dir), tdivexp)
+    let pool = if params.backtracks == 0 { Pool::whole(bits, params, cache_dir) } else { Pool::new(bits, attempt, params, cache_dir) };
+    (pool, tdivexp)
 }
 
 /// When the steps of a chain are realised.
@@ -232,8 +245,8 @@ fn open_journal(n: &UBig, options: &ProveOptions) -> Result<(Option<Journal>, Op
     let resumed = Progress::load(path, n).map_err(|message| progress_error(path, message))?;
     if let Some(progress) = &resumed {
         let tdivexp = options.params.tdivexp.unwrap_or(cst::tune(n.bit_len()).2);
-        if (progress.tdivexp, progress.pmax, progress.max_tries) != (tdivexp, options.params.pmax, options.params.max_tries) {
-            return Err(progress_error(path, "it was written for other parameters (--tdivexp, --pmax, --max-tries); remove it to start over"));
+        if (progress.tdivexp, progress.pmax, progress.max_tries, progress.backtracks) != (tdivexp, options.params.pmax, options.params.max_tries, options.params.backtracks) {
+            return Err(progress_error(path, "it was written for other parameters (--tdivexp, --pmax, --max-tries, --backtracks); remove it to start over"));
         }
     }
     let journal = match &resumed {
@@ -267,8 +280,24 @@ fn seed_of(journal: Option<&Journal>, resumed: Option<&Progress>, options: &Prov
 
 /// The size of the pool a proof starts from: the one its journal is in,
 /// when the proof is gone on with.
-fn first_attempt(resumed: Option<&Progress>) -> u32 {
+fn first_attempt(resumed: Option<&Progress>, bits: usize, params: &Params) -> u32 {
+    // every size of the pool is made from the start: it is at its largest one to begin with
+    if params.backtracks == 0 {
+        return scan::largest_attempt(bits, params.pmax);
+    }
     resumed.map_or(0, |progress| progress.attempt)
+}
+
+/// Says in the journal how many levels the descent gives up on, when that is
+/// not the default: a proof gone on with has to give up on as many, or on
+/// none and have every size of the pool from the start
+/// ([`Params::backtracks`]).  Written before
+/// the size of the pool is: cut in between, the journal says nothing and
+/// the proof starts over, not with the other policy.
+fn journal_backtracks(journal: &Journal, params: &Params) {
+    if params.backtracks != crate::downrun::BACKTRACKS {
+        journal.backtracks(params.backtracks);
+    }
 }
 
 /// A proof over before its descent: the error is the reporter's too.
@@ -310,7 +339,9 @@ pub fn prove(n: &UBig, options: &ProveOptions) -> Result<Certificate, ProveError
 /// ([`scan::shape`]), made as the scans need them: a level of the descent
 /// that has no candidate in the size its scan sees goes back, and then has
 /// the scan see the next size and goes on; past the largest size no
-/// certificate is found ([`ProveError::GaveUp`]).  With a progress
+/// certificate is found ([`ProveError::GaveUp`]).  No level goes back, and
+/// every size of the pool is made from the start, when
+/// [`Params::backtracks`] is 0.  With a progress
 /// file ([`ProveOptions::progress`]) the proof goes on with what an earlier
 /// run of the same number wrote there; if a write to the file fails, the
 /// proof is carried through and the journal given up on (the warning is in
@@ -344,7 +375,7 @@ pub fn prove_with_stats(n: &UBig, options: &ProveOptions) -> Result<(Certificate
     reporter.engine(engine.as_ref());
     let (journal, mut resumed) = early(&reporter, open_journal(n, options))?;
     let seed = early(&reporter, seed_of(journal.as_ref(), resumed.as_ref(), options))?;
-    let attempt = first_attempt(resumed.as_ref());
+    let attempt = first_attempt(resumed.as_ref(), bits, &options.params);
     // no pool of that size: the primes would pass their largest bound
     if scan::shape(bits, attempt, options.params.pmax).is_none() {
         return early(&reporter, Err(ProveError::GaveUp));
@@ -354,6 +385,7 @@ pub fn prove_with_stats(n: &UBig, options: &ProveOptions) -> Result<(Certificate
     // with it; before anything else is done, so that a proof stopped at once
     // goes on with that size
     if let (Some(journal), false) = (&journal, resumed.is_some()) {
+        journal_backtracks(journal, &options.params);
         journal.attempt(attempt, tdivexp, options.params.pmax, options.params.max_tries);
     }
     let (pool, _) = pool_for(bits, attempt, &options.params, options.cache_dir.as_deref());
@@ -401,7 +433,7 @@ pub fn descend(n: &UBig, options: &ProveOptions) -> Result<Progress, ProveError>
     let (journal, resumed) = early(&reporter, open_journal(n, options))?;
     let journal = journal.expect("a progress file");
     let engine = engine.as_ref();
-    let attempt = first_attempt(resumed.as_ref());
+    let attempt = first_attempt(resumed.as_ref(), bits, &options.params);
     if scan::shape(bits, attempt, options.params.pmax).is_none() {
         return early(&reporter, Err(ProveError::GaveUp));
     }
@@ -409,6 +441,7 @@ pub fn descend(n: &UBig, options: &ProveOptions) -> Result<Progress, ProveError>
     // the size the journal is in is not written again; the line comes before
     // anything else is done
     if resumed.is_none() {
+        journal_backtracks(&journal, &options.params);
         journal.attempt(attempt, tdivexp, options.params.pmax, options.params.max_tries);
     }
     let (pool, _) = pool_for(bits, attempt, &options.params, options.cache_dir.as_deref());
@@ -513,6 +546,7 @@ fn descend_with<'a, 'f>(
 ) -> Result<Option<Through<'a, 'f>>, ProveError> {
     let Run { n, options, threads, engine, .. } = run;
     let mut descent = Descent::new(n, pool, tdivexp, threads, options.params.max_tries, engine);
+    descent.backtracks(options.params.backtracks);
     descent.observe(Some(follower));
     // the realisation running beside the descent computes class data at times that vary: the scans are not to see them
     descent.freeze_costs(scheduler.is_some());
@@ -925,6 +959,53 @@ mod tests {
     }
 
     #[test]
+    fn a_proof_that_does_not_go_back() {
+        // Every size of the pool made from the start and no level given up
+        // on: the journal says how many levels the descent gives up on, a proof gone
+        // with it does the same, and the default does not go on with it.
+        let mut rng = Rng::from_seed(29);
+        let dir = scratch("noback");
+        let path = dir.join("progress");
+        let mut proved = 0;
+        let mut compared = false;
+        while proved < 2 {
+            let n = crate::scan::tests::random_prime(&mut rng, 300);
+            let _ = std::fs::remove_file(&path);
+            let whole = Params { backtracks: 0, ..Default::default() };
+            let with = ProveOptions { progress: Some(path.clone()), params: whole.clone(), ..options(2) };
+            let certificate = match prove(&n, &with) {
+                Ok(certificate) => certificate,
+                Err(_) => continue,
+            };
+            crate::verify::verify(&n, &certificate).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let progress = Progress::load(&path, &n).unwrap().unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((progress.backtracks, progress.attempt), (0, crate::scan::largest_attempt(n.bit_len(), None)));
+            assert!(text.lines().any(|line| line == "backtracks 0"), "{text}");
+            assert!(!text.lines().any(|line| line.starts_with("drop ")), "{text}");
+            assert!(matches!(prove(&n, &ProveOptions { progress: Some(path.clone()), ..options(2) }), Err(ProveError::Progress(_))));
+            assert!(matches!(descend(&n, &ProveOptions { progress: Some(path.clone()), ..options(2) }), Err(ProveError::Progress(_))));
+            // gone on with: the journal is used, and nothing is written twice
+            let _ = std::fs::remove_file(&path);
+            let progress = descend(&n, &with).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text.lines().filter(|line| *line == "backtracks 0").count(), 1);
+            let certificate = prove(&n, &with).unwrap();
+            crate::verify::verify(&n, &certificate).unwrap();
+            let again = Progress::load(&path, &n).unwrap().expect("the journal of the proof");
+            assert_eq!((again.levels, again.steps.len()), (progress.levels, certificate.steps.len()));
+            if !compared {
+                // the certificate of the default is another chain, as valid
+                let default = prove(&n, &ProveOptions { ..options(2) }).unwrap();
+                crate::verify::verify(&n, &default).unwrap();
+                compared = true;
+            }
+            proved += 1;
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_jobs_of_the_levels_given_up_count_for_nothing() {
         // A pool of one odd prime has descents that go back: a level the
         // descent pops had a job.  Its result is dropped: no step of it is
@@ -1067,6 +1148,9 @@ mod tests {
         assert!(matches!(descend(&other_n, &with), Err(ProveError::Progress(_))));
         let mut other_options = with.clone();
         other_options.params.tdivexp = Some(options_tdivexp(&n) + 1);
+        assert!(matches!(prove(&n, &other_options), Err(ProveError::Progress(_))));
+        let mut other_options = with.clone();
+        other_options.params.backtracks = 0;
         assert!(matches!(prove(&n, &other_options), Err(ProveError::Progress(_))));
         let mut other_options = with.clone();
         other_options.seed = Some(if whole.steps.is_empty() { 1 } else { 2 });

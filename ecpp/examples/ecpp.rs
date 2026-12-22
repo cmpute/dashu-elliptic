@@ -1,10 +1,10 @@
 //! Prove and verify on the command line.
 //!
 //! ```text
-//! cargo run --release --example ecpp -- prove [--threads N] [--engine auto|cpu|gpu[N]] [--schedule auto|two-phase|alternating] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] [--out FILE] NUMBER
-//! cargo run --release --example ecpp -- descend [--threads N] [--engine auto|cpu|gpu[N]] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] NUMBER
+//! cargo run --release --example ecpp -- prove [--threads N] [--engine auto|cpu|gpu[N]] [--schedule auto|two-phase|alternating] [--seed S] [--tdivexp E] [--backtracks N] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] [--out FILE] NUMBER
+//! cargo run --release --example ecpp -- descend [--threads N] [--engine auto|cpu|gpu[N]] [--tdivexp E] [--backtracks N] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] NUMBER
 //! cargo run --release --example ecpp -- verify [--threads N] FILE
-//! cargo run --release --example ecpp -- is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
+//! cargo run --release --example ecpp -- is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--backtracks N] [--cache-dir DIR] NUMBER
 //! ```
 //!
 //! A number is decimal, or hexadecimal with a `0x` prefix.  `prove` writes
@@ -64,10 +64,10 @@ use dashu_ecpp::{descend, prove, prove_with_stats, verify_with_threads, Certific
 use dashu_int::UBig;
 
 const USAGE: &str = "usage:
-  ecpp prove [--threads N] [--engine auto|cpu|gpu[N]] [--schedule auto|two-phase|alternating] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] [--out FILE] NUMBER
-  ecpp descend [--threads N] [--engine auto|cpu|gpu[N]] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] NUMBER
+  ecpp prove [--threads N] [--engine auto|cpu|gpu[N]] [--schedule auto|two-phase|alternating] [--seed S] [--tdivexp E] [--backtracks N] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] [--out FILE] NUMBER
+  ecpp descend [--threads N] [--engine auto|cpu|gpu[N]] [--tdivexp E] [--backtracks N] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] NUMBER
   ecpp verify [--threads N] FILE
-  ecpp is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
+  ecpp is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--backtracks N] [--cache-dir DIR] NUMBER
   ecpp log FILE
   ecpp --version
 numbers are decimal, or hexadecimal with a 0x prefix";
@@ -79,6 +79,7 @@ struct Options {
     engine: EngineChoice,
     seed: Option<u64>,
     tdivexp: Option<u32>,
+    backtracks: Option<usize>,
     cache_dir: Option<std::path::PathBuf>,
     progress: Option<std::path::PathBuf>,
     log: Option<std::path::PathBuf>,
@@ -132,6 +133,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--tdivexp" => {
                 options.tdivexp = Some(value()?.parse().map_err(|_| "--tdivexp needs a number")?);
+                i += 2;
+            }
+            "--backtracks" => {
+                options.backtracks = Some(value()?.parse().map_err(|_| "--backtracks needs a number")?);
                 i += 2;
             }
             "--cache-dir" => {
@@ -188,7 +193,7 @@ fn main() {
                 log,
                 verbose: options.verbose,
                 progress_bar: !options.no_progress,
-                params: Params { tdivexp: options.tdivexp, ..Default::default() },
+                params: Params { tdivexp: options.tdivexp, backtracks: options.backtracks.unwrap_or_else(|| Params::default().backtracks), ..Default::default() },
                 cache_dir: options.cache_dir.clone(),
                 progress: options.progress.clone(),
             };
@@ -283,7 +288,7 @@ fn main() {
             let prove_options = ProveOptions {
                 threads: options.threads,
                 engine: options.engine.clone(),
-                params: Params { tdivexp: options.tdivexp, ..Default::default() },
+                params: Params { tdivexp: options.tdivexp, backtracks: options.backtracks.unwrap_or_else(|| Params::default().backtracks), ..Default::default() },
                 cache_dir: options.cache_dir.clone(),
                 progress: Some(file.to_path_buf()),
                 log: options.log.clone(),
@@ -351,7 +356,7 @@ fn main() {
                 threads: options.threads,
                 engine: options.engine.clone(),
                 seed: options.seed,
-                params: Params { tdivexp: options.tdivexp, ..Default::default() },
+                params: Params { tdivexp: options.tdivexp, backtracks: options.backtracks.unwrap_or_else(|| Params::default().backtracks), ..Default::default() },
                 cache_dir: options.cache_dir,
                 ..Default::default()
             };
@@ -519,8 +524,8 @@ fn log_view(path: &str) {
     println!("dashu-ecpp {version}, {commit_note}unix time {unix_time}");
     let taken = if taken.is_empty() { String::new() } else { format!(" (taken: {taken})") };
     println!(
-        "{} bits, {} threads, engine {}{}, schedule {}, seed {}, tdiv {}, pmax {}, max tries {}",
-        of("bits"), of("threads"), of("engine"), taken, of("schedule"), of("seed"), of("tdivexp"), of("pmax"), of("max_tries")
+        "{} bits, {} threads, engine {}{}, schedule {}, seed {}, tdiv {}, pmax {}, max tries {}, backtracks {}",
+        of("bits"), of("threads"), of("engine"), taken, of("schedule"), of("seed"), of("tdivexp"), of("pmax"), of("max_tries"), of("backtracks")
     );
     println!();
     let lost = if lost_ms > 0.0 { format!(" ({lost_ms:.0}ms lost)") } else { String::new() };

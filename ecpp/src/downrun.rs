@@ -178,7 +178,13 @@ impl<'a> Level<'a> {
 /// dearer still: measured on ten 4096-bit primes on 24 threads, 27.0 s on
 /// the average with one, 27.7 with two, 54.0 with none (a stuck level then
 /// takes, in the end, the candidates the larger sizes keep for when nothing
-/// else is left).
+/// else is left).  Nor on larger primes, where the levels given up cost more
+/// (17 per cent of the descent at 12288 bits, 35 at 16384): without going
+/// back, the pool having every size from the start
+/// ([`crate::prove::Params::backtracks`] 0), one prime of 12288 bits takes
+/// 857 s against 588 and one of 16384 bits 2132 against 1636, both with
+/// another proof on the other GPU; the descent is a little faster, and the
+/// steps of a large class number it takes are dear to realise.
 pub(crate) const BACKTRACKS: usize = 1;
 
 /// The pool is exhausted: no chain could be built.
@@ -203,10 +209,14 @@ pub struct Descent<'a, 'j> {
     pub enlarged_at: Vec<usize>,
     /// How deep the descent has been, in levels, and how many levels have
     /// been given up since it last went deeper than that: once that is
-    /// [`BACKTRACKS`], a level with nothing left has its scan see a larger
-    /// pool instead of being given up too.
+    /// [`backtracks`](Self::backtracks), a level with nothing left has its
+    /// scan see a larger pool instead of being given up too.
     deepest: usize,
     given_up: usize,
+    /// How many levels are given up on, one after the other, before a level
+    /// with nothing left has its scan see a larger size of the pool
+    /// ([`BACKTRACKS`] to begin with, [`Self::backtracks`]).
+    backtracks: usize,
     /// Who is told of what the descent settles ([`Self::journal`],
     /// [`Self::observe`]); nobody by default.
     observer: Option<&'j dyn DescentObserver>,
@@ -230,6 +240,7 @@ impl<'a> Descent<'a, 'static> {
             enlarged_at: Vec::new(),
             deepest: 1,
             given_up: 0,
+            backtracks: BACKTRACKS,
             observer: None,
             frozen: false,
         }
@@ -248,6 +259,15 @@ impl<'a, 'j> Descent<'a, 'j> {
     /// a journal alone: whoever follows it.
     pub(crate) fn observe(&mut self, observer: Option<&'j dyn DescentObserver>) {
         self.observer = observer;
+    }
+
+    /// How many levels are given up on, one after the other, before a level
+    /// with nothing left has its scan see a larger size of the pool, from
+    /// now on: [`BACKTRACKS`] to begin with.  With none, a level goes on
+    /// with what it parked (a dear step, or one of a discriminant only a
+    /// larger size admits) instead of going back.
+    pub fn backtracks(&mut self, backtracks: usize) {
+        self.backtracks = backtracks;
     }
 
     /// Has every scan cost its candidates as if no class data had been
@@ -269,7 +289,7 @@ impl<'a, 'j> Descent<'a, 'j> {
     /// Takes the chain one level on from the last: candidates are taken there
     /// until one is found.  A level whose scan has no candidate left is
     /// popped, and the level above tries its next candidate; but no more than
-    /// `BACKTRACKS` times in a row: then the scan has the level see the next
+    /// its `backtracks` times in a row: then the scan has the level see the next
     /// size of the pool, if there is one, and is asked again.  The first level
     /// is never popped while there is one.  Whether the chain is complete:
     /// the candidate taken has a prime below 2^64 for q.  [`Err`] means that
@@ -289,6 +309,7 @@ impl<'a, 'j> Descent<'a, 'j> {
                 enlarged_at,
                 deepest,
                 given_up,
+                backtracks,
                 frozen,
                 observer,
                 ..
@@ -310,7 +331,7 @@ impl<'a, 'j> Descent<'a, 'j> {
                         // Nothing left in the pool as this scan sees it: go back,
                         // as long as that was not done too often since the descent
                         // last went deeper.  The first level cannot go back.
-                        None if index > 0 && *given_up < BACKTRACKS => {
+                        None if index > 0 && *given_up < *backtracks => {
                             *given_up += 1;
                             if let Some(observer) = observer {
                                 observer.dropped(index, &level.n, Some(&level.scan.timing), level.scan.active_primes());
@@ -562,6 +583,49 @@ mod tests {
         let drops = lines.iter().filter(|line| line.starts_with("drop ")).count();
         assert!(crate::scan::shape(n.bit_len(), pool.attempt() + 1, params.pmax).is_some());
         assert!(drops <= BACKTRACKS * (descent.enlarged_at.len() + 1), "{drops} drops for {:?} enlargings", descent.enlarged_at);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_descent_that_does_not_go_back() {
+        // With no backtracking the pool has every size from the start, and a
+        // level with nothing cheap left sees the next one and goes on with
+        // what it parked: no level is given up on, and no size is made on
+        // the way.  With the default, a pool of one odd prime has descents
+        // that go back.
+        let mut rng = crate::Rng::from_seed(23);
+        let params = crate::prove::Params { pmax: Some(3), ..Default::default() };
+        let mut went_back = 0;
+        let dir = std::env::temp_dir().join(format!("dashu-ecpp-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("progress");
+        for seed in 0..3 {
+            let n = crate::scan::tests::random_prime(&mut rng, 300);
+            let _ = std::fs::remove_file(&path);
+            let whole = crate::prove::Params { backtracks: 0, ..params.clone() };
+            let (pool, tdivexp) = pool_for(n.bit_len(), 0, &whole, None);
+            let sizes = crate::scan::largest_attempt(n.bit_len(), params.pmax);
+            assert_eq!((pool.attempt(), pool.data().sizes.len()), (sizes, sizes as usize + 1));
+            let journal = Journal::create(&n, &path).unwrap();
+            let mut descent = Descent::new(&n, &pool, tdivexp, 2, MAX_TRIES, &CpuEngine);
+            descent.backtracks(0);
+            descent.journal(Some(&journal));
+            descent.continue_from_last().expect("a chain");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.lines().any(|line| line.starts_with("drop ")), "seed {seed}: {text}");
+            assert!(pool.attempt() == sizes && descent.levels.iter().all(|level| level.scan.size() <= sizes));
+            for (n, candidate) in descent.chain() {
+                crate::scan::tests::check_candidate(n, &pool, candidate, tdivexp);
+            }
+            // the same number, the default: the levels are given up on and
+            // the pool is enlarged, made again
+            let (pool, _) = pool_for(n.bit_len(), 0, &params, None);
+            let mut descent = Descent::new(&n, &pool, tdivexp, 2, MAX_TRIES, &CpuEngine);
+            descent.continue_from_last().expect("a chain");
+            went_back += descent.enlarged_at.len();
+        }
+        assert!(went_back > 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

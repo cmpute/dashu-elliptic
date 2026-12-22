@@ -206,12 +206,13 @@ impl Reporter {
             let pmax = options.params.pmax.map_or_else(|| "table".to_string(), |pmax| pmax.to_string());
             reporter.log(&format!("# dashu-ecpp {} commit={} unix_time={unix}", crate::VERSION, crate::COMMIT));
             reporter.log(&format!(
-                "bits={bits} threads={} seed={seed} engine={} schedule={} tdivexp={} pmax={pmax} max_tries={}",
+                "bits={bits} threads={} seed={seed} engine={} schedule={} tdivexp={} pmax={pmax} max_tries={} backtracks={}",
                 options.threads.unwrap_or(0),
                 options.engine,
                 picked,
                 table(options.params.tdivexp),
-                options.params.max_tries
+                options.params.max_tries,
+                options.params.backtracks
             ));
         }
         reporter

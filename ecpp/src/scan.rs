@@ -243,6 +243,72 @@ impl Pool {
         pool
     }
 
+    /// The pool with every size made from the start, for a proof that does
+    /// not go back ([`Params::backtracks`] 0): a scan that has nothing left
+    /// sees the next size at once, so that no level goes back while a table
+    /// would be built.  The sizes are what [`Self::new`] makes them one
+    /// after the other, the same primes and the same discriminants in the
+    /// same order; but the class numbers are sieved once and the table built
+    /// once, the largest size's, and shared out among the sizes.  Every scan
+    /// still starts with the first size, FLINT's tuning, and sees the others
+    /// as it needs them.
+    pub(crate) fn whole(bits: usize, params: &Params, cache_dir: Option<&Path>) -> Self {
+        let largest = largest_attempt(bits, params.pmax);
+        let shapes: Vec<Shape> = (0..=largest).map(|attempt| shape(bits, attempt, params.pmax).expect("a size")).collect();
+        let last = shapes[largest as usize];
+        let start = std::time::Instant::now();
+        let classes = disc::class_data(last.dmax);
+        let class_numbers = start.elapsed();
+        let primes = odd_primes(last.pmax);
+        let discs = disc::table_with(&classes, &primes, last.dmax, last.hmax, last.omax, last.costmax);
+        // the first size that has a discriminant, as `table_with` makes it:
+        // in the range, smooth over the primes, and admitted by the bounds;
+        // all of which only grow from one size to the next
+        let size_of = |disc: &Disc| {
+            shapes
+                .iter()
+                .position(|size| {
+                    disc.d.unsigned_abs() <= size.dmax
+                        && disc.h <= size.hmax
+                        && (disc.o <= size.omax || disc.cost < size.costmax)
+                        && disc.fac.iter().all(|&f| primes[f as usize] <= size.pmax)
+                })
+                .expect("the largest size built the table")
+        };
+        // the discriminants of the smaller sizes come first, each size in the
+        // order of the table: where the sizes made one after the other have them
+        let mut count = vec![0usize; shapes.len() + 1];
+        for disc in &discs {
+            count[size_of(disc) + 1] += 1;
+        }
+        for k in 1..count.len() {
+            count[k] += count[k - 1];
+        }
+        let mut at = count.clone();
+        let mut placed = vec![None; discs.len()];
+        for disc in discs {
+            let size = size_of(&disc);
+            placed[at[size]] = Some(disc);
+            at[size] += 1;
+        }
+        let discs: Vec<Disc> = placed.into_iter().map(|disc| disc.expect("placed once")).collect();
+        let sizes = shapes.iter().enumerate().map(|(k, size)| (primes.partition_point(|&p| p <= size.pmax), count[k + 1])).collect();
+        let table = start.elapsed() - class_numbers;
+        let class = match cache_dir {
+            Some(dir) => crate::classpoly::ClassData::with_cache(dir),
+            None => crate::classpoly::ClassData::new(),
+        };
+        let with_prime = with_prime(&primes, &discs);
+        Self {
+            data: RwLock::new(Arc::new(PoolData { primes, discs, sizes, with_prime })),
+            class,
+            bits,
+            pmax: params.pmax,
+            classes: RwLock::new(classes),
+            built: (class_numbers, table),
+        }
+    }
+
     /// The primes and the discriminants as they are, with what the pool has
     /// at each of its sizes.
     pub fn data(&self) -> Arc<PoolData> {
@@ -1736,6 +1802,93 @@ pub(crate) mod tests {
         let mut scan = Scan::new(&n, &largest, tdivexp, 1, &CpuEngine);
         while scan.enlarge() {}
         assert_eq!(scan.size(), 11);
+    }
+
+    /// Whether the size `size` of the pool has the discriminant, as
+    /// `disc::table_with` makes it.
+    fn size_has(disc: &Disc, size: Shape, primes: &[u64]) -> bool {
+        disc.d.unsigned_abs() <= size.dmax
+            && disc.h <= size.hmax
+            && (disc.o <= size.omax || disc.cost < size.costmax)
+            && disc.fac.iter().all(|&f| primes[f as usize] <= size.pmax)
+    }
+
+    #[test]
+    fn every_size_made_from_the_start() {
+        // For a proof that does not go back: the pool has every size from the
+        // start, made once.  From `BIGPOOL_BITS` on, the sizes have the same
+        // range, and the pool is the one the sizes make one after the other
+        // up to the last of them: the same primes, the same discriminants in
+        // the same order with the same costs.
+        // three sizes: making them one after the other is the dear part here
+        let params = crate::prove::Params { pmax: Some(24_000), backtracks: 0, ..Default::default() };
+        let growing = crate::prove::Params { pmax: Some(24_000), ..Default::default() };
+        let bits = cst::BIGPOOL_BITS;
+        let largest = largest_attempt(bits, params.pmax);
+        assert_eq!(largest, 2);
+        let (pool, _) = crate::prove::pool_for(bits, 0, &params, None);
+        let data = pool.data();
+        let (made, _) = crate::prove::pool_for(bits, u32::MAX, &growing, None);
+        let (whole, made) = (&*data, &*made.data());
+        assert_eq!((whole.sizes.len(), pool.attempt()), (largest as usize + 1, largest));
+        assert_eq!((whole.primes.as_slice(), whole.sizes.as_slice()), (made.primes.as_slice(), made.sizes.as_slice()));
+        let of = |data: &PoolData| data.discs.iter().map(|disc| (disc.d, disc.h, disc.o, disc.cost, disc.fac.clone())).collect::<Vec<_>>();
+        assert_eq!(of(&whole), of(&made));
+        assert_eq!(whole.with_prime.len(), made.with_prime.len());
+        assert!(whole.with_prime.iter().zip(&made.with_prime).all(|(a, b)| a == b));
+        placed_by_size(&whole, &shape_all(bits, params.pmax));
+        assert!(whole.sizes.windows(2).all(|pair| pair[0].0 < pair[1].0 && pair[0].1 < pair[1].1), "a size adds nothing");
+        // there is no size to make: a scan that asks for the next one gets
+        // the one that is there, and nothing once it sees the last
+        assert!(!pool.enlarge() && !pool.grow_to(largest + 1) && pool.attempt() == largest);
+        let n = UBig::from(2u8).pow(bits as usize) - UBig::from(39u8);
+        let mut scan = Scan::new(&n, &pool, cst::tune(bits).2, 1, &CpuEngine);
+        assert_eq!((scan.size(), primes_seen(&scan, &pool)), (0, made.sizes[0].0));
+        for size in 1..=largest as usize {
+            assert!(scan.enlarge() && primes_seen(&scan, &pool) == made.sizes[size].0 && pool.attempt() == largest);
+        }
+        assert!(scan.at_largest() && !scan.enlarge());
+    }
+
+    /// Every discriminant is where the first size that has it puts it.
+    fn placed_by_size(data: &PoolData, shapes: &[Shape]) {
+        assert_eq!(shapes.len(), data.sizes.len());
+        let froms = std::iter::once(0).chain(data.sizes.iter().map(|&(_, discs)| discs));
+        for (k, ((_, discs), from)) in data.sizes.iter().zip(froms).enumerate() {
+            for disc in &data.discs[from..*discs] {
+                assert!(size_has(disc, shapes[k], &data.primes) && (k == 0 || !size_has(disc, shapes[k - 1], &data.primes)), "D = {} at size {k}", disc.d);
+            }
+        }
+        assert_eq!(data.sizes.last().expect("a size").1, data.discs.len());
+    }
+
+    #[test]
+    fn the_whole_pool_of_a_small_number() {
+        // Below `BIGPOOL_BITS` the range of a size is the square of its
+        // largest prime: the sizes do not have the same range, and the cost
+        // of a discriminant is estimated where 4|D| is out of it.  The pool
+        // with every size made from the start has each discriminant at the
+        // first size that has it all the same, and what a scan finds through
+        // it is what a scan finds through the pool as it grows.
+        let mut rng = Rng::from_seed(13);
+        let n = random_prime(&mut rng, 256);
+        let params = crate::prove::Params { pmax: Some(30), backtracks: 0, ..Default::default() };
+        let growing = crate::prove::Params { pmax: Some(30), ..Default::default() };
+        let largest = largest_attempt(n.bit_len(), params.pmax);
+        let (pool, tdivexp) = crate::prove::pool_for(n.bit_len(), 0, &params, None);
+        let (grown, _) = crate::prove::pool_for(n.bit_len(), 0, &growing, None);
+        assert_eq!((pool.attempt(), pool.data().sizes.len()), (largest, largest as usize + 1));
+        // the size a pool is asked for does not matter
+        assert_eq!(crate::prove::pool_for(n.bit_len(), 2, &params, None).0.data().sizes, pool.data().sizes);
+        placed_by_size(&pool.data(), &shape_all(n.bit_len(), params.pmax));
+        let found = candidates_through(&n, &pool, tdivexp, largest);
+        assert_eq!(found, candidates_through(&n, &grown, tdivexp, largest));
+        assert!(found.len() >= 4, "{} candidates", found.len());
+    }
+
+    /// Every size of the pool, from the first to the largest.
+    fn shape_all(bits: usize, pmax: Option<u64>) -> Vec<Shape> {
+        (0..=largest_attempt(bits, pmax)).map(|attempt| shape(bits, attempt, pmax).expect("a size")).collect()
     }
 
     #[test]

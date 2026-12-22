@@ -178,10 +178,10 @@ as lower when there are more threads.
 From the command line:
 
 ```text
-cargo run --release --example ecpp -- prove [--threads N] [--engine auto|cpu|gpu[N]] [--schedule auto|two-phase|alternating] [--seed S] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] [--out FILE] NUMBER
-cargo run --release --example ecpp -- descend [--threads N] [--engine auto|cpu|gpu[N]] [--tdivexp E] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] NUMBER
+cargo run --release --example ecpp -- prove [--threads N] [--engine auto|cpu|gpu[N]] [--schedule auto|two-phase|alternating] [--seed S] [--tdivexp E] [--backtracks N] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] [--out FILE] NUMBER
+cargo run --release --example ecpp -- descend [--threads N] [--engine auto|cpu|gpu[N]] [--tdivexp E] [--backtracks N] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] NUMBER
 cargo run --release --example ecpp -- verify [--threads N] FILE
-cargo run --release --example ecpp -- is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--cache-dir DIR] NUMBER
+cargo run --release --example ecpp -- is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--backtracks N] [--cache-dir DIR] NUMBER
 cargo run --release --example ecpp -- log FILE
 cargo run --release --example ecpp -- --version
 ```
@@ -251,7 +251,18 @@ When a level runs out of candidates in the default pool, the descent
 backtracks once and then enlarges that level's scan in place rather than
 restarting from scratch: all three 4096-bit primes finish in 14.9 to 21.5 s
 (20.5 to 28.6 s before the Lucas test moved out of the scan, 18.0 to 43.4 s
-when restarting).  The descent is the longer phase from 3000 bits on: at
+when restarting).
+`--backtracks N` is how many levels are given up on, one after the other,
+before a level with nothing left has its scan see a larger pool (1 by
+default).  `--backtracks 0` turns that off, as CM's `ecpp` goes on without
+going back: the pool has every size from the start, made once, and a level
+with nothing left sees the next size at once, up to the largest, where it
+takes what it parked, a step of a large class number or a dear one, rather
+than going back.  On one prime each that is the slower of the two: 857 s
+against 588 s at 12288 bits (both with another proof on the other GPU), and
+2132 s against 1636 s at 16384 bits.  The descent is a little faster, but
+the steps of a large class number it takes cost up to a quarter of an hour
+each to realise.  The descent is the longer phase from 3000 bits on: at
 4096 bits, of one proof's 19.6 s on 24 threads, the descent is 10.6 s and
 the realisation 5.7 s.  The scan tests the cofactors with a Miller–Rabin
 round to base 2 only; the strong Lucas half of BPSW runs at the start of

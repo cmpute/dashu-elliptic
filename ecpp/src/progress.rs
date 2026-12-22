@@ -16,6 +16,7 @@
 //! n <the number>
 //! seed <the seed of the realisation>
 //! attempt <the size of the pool> <trial division exponent> <largest prime of the set at the first size, 0 for the tuning's> <candidates tried for one number>
+//! backtracks <how many levels are given up on in a row before a scan sees a larger pool> (only when that is not 1)
 //! down <level> <its number> <D> <m> <q> <even or odd: the v of the step>
 //! drop <level> <its number>
 //! end <level>
@@ -23,7 +24,8 @@
 //! ```
 //!
 //! The `attempt` line comes before anything else is done: a file that has
-//! none yet was cut at once, and says nothing ([`Progress::load`]).
+//! none yet was cut at once, and says nothing ([`Progress::load`]).  The
+//! `backtracks` line, when there is one, comes right before it.
 //!
 //! `down` is the candidate a level takes; `drop` gives a level up and rules
 //! its number out at the level above (a level that took no candidate has no
@@ -93,6 +95,10 @@ pub struct Progress {
     pub pmax: Option<u64>,
     /// The candidates realised for one number before the pool is given up on.
     pub max_tries: usize,
+    /// How many levels are given up on, one after the other, before a scan
+    /// sees a larger pool ([`crate::downrun::BACKTRACKS`] when the journal
+    /// does not say).
+    pub backtracks: usize,
     /// The seed of the random choices of the realisation; `None` until the
     /// journal has it.
     pub seed: Option<u64>,
@@ -151,6 +157,7 @@ impl Progress {
             tdivexp: 0,
             pmax: None,
             max_tries: 0,
+            backtracks: crate::downrun::BACKTRACKS,
             seed: None,
             levels: Vec::new(),
             open: true,
@@ -215,6 +222,10 @@ impl Progress {
                 self.max_tries = unsigned(&mut words)? as usize;
                 // the pool is larger: the descent goes on where it is
                 self.sized = true;
+                no_more(&mut words)
+            }
+            "backtracks" => {
+                self.backtracks = unsigned(&mut words)? as usize;
                 no_more(&mut words)
             }
             "down" => {
@@ -385,6 +396,13 @@ impl Journal {
         self.line(format_args!("attempt {attempt} {tdivexp} {} {max_tries}", pmax.unwrap_or(0)));
     }
 
+    /// How many levels the descent gives up on, one after the other, before
+    /// a scan sees a larger pool ([`crate::downrun::BACKTRACKS`] when the
+    /// journal has no such line).
+    pub fn backtracks(&self, backtracks: usize) {
+        self.line(format_args!("backtracks {backtracks}"));
+    }
+
     /// The level `level`, of the number `n`, takes the candidate.
     pub fn down(&self, level: usize, n: &UBig, choice: &Choice) {
         let Choice { d, m, q, veven } = choice;
@@ -458,6 +476,11 @@ mod tests {
         let progress = Progress::read(&text(), &n).unwrap();
         assert_eq!(progress.n, n);
         assert_eq!((progress.attempt, progress.tdivexp, progress.pmax, progress.max_tries, progress.seed), (0, 21, None, 16, Some(11)));
+        // the levels given up on: the default when the journal does not say
+        assert_eq!(progress.backtracks, crate::downrun::BACKTRACKS);
+        let whole = Progress::read(&format!("{}backtracks 0\n", text()), &n).unwrap();
+        assert_eq!((whole.backtracks, whole.attempt, whole.levels.len(), whole.steps.len()), (0, 0, 2, 2));
+        assert!(Progress::read(&format!("{}backtracks 2 3\n", text()), &n).unwrap_err().ends_with("a number too many: 3"));
         assert!(progress.complete && !progress.open);
         let choice = |d: i64, m: &UBig, q: &UBig, veven| Some(Choice { d, m: m.clone(), q: q.clone(), veven });
         assert_eq!(
