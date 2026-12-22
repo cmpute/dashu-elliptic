@@ -319,6 +319,12 @@ impl Tower {
         self.with_kummer
     }
 
+    /// Whether the level of degree `p` carries its Kummer data: they are
+    /// asked for with the tower, but may not be algebraic integers.
+    pub(super) fn kummer_at(&self, p: usize) -> bool {
+        self.levels.iter().any(|level| level.m == p && level.kummer.is_some())
+    }
+
     /// The tower for the cache ([`super::store`]): the invariant, the bottom
     /// polynomial, and the levels with their Kummer data.
     pub(super) fn encode(&self, out: &mut Encoder) {

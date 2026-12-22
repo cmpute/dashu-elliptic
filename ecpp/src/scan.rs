@@ -525,13 +525,14 @@ pub(crate) fn candidate_again(pool: &Pool, n: &UBig, choice: &crate::progress::C
         // 2 sqrt(q0) for q0 = -4, 8, -8
         sqrts.push((ring.reduce(IBig::from(d.q0)).sqrt()?.residue() << 1usize) % n);
     }
+    let nmodp = crate::classpoly::kummer::DEGREES.map(|p| mod_small(n, p as u64));
     Some(Candidate {
         disc,
         m: choice.m.clone(),
         q: choice.q.clone(),
         veven: choice.veven,
-        cost: disc::cost(d, choice.veven, n.bit_len(), None, None),
-        tower: disc::use_tower(d, choice.veven),
+        cost: disc::cost(d, choice.veven, n.bit_len(), None, Some(&nmodp)),
+        tower: disc::step_tower(d, choice.veven, n.bit_len(), Some(&nmodp)),
         pstar,
         sqrts,
     })
@@ -1129,7 +1130,7 @@ impl<'a> Scan<'a> {
         // directory is not asked: the candidates of a proof do not depend on
         // what it happens to hold.
         let class = &self.pool.class;
-        let cached = match disc::use_tower(disc, veven) {
+        let cached = match disc::step_tower(disc, veven, self.bits, Some(&self.nmodp)) {
             _ if self.frozen => None,
             Some(tower) => class.tower_in_memory(tower),
             None => class.hilbert_in_memory(disc.d).then_some(false),
@@ -1299,7 +1300,7 @@ impl<'a> Scan<'a> {
                 q,
                 veven,
                 cost,
-                tower: disc::use_tower(d, veven),
+                tower: disc::step_tower(d, veven, self.bits, Some(&self.nmodp)),
                 pstar,
                 sqrts,
             });
@@ -1545,7 +1546,8 @@ pub(crate) mod tests {
         // (the scan may have lowered the gain to 1 in the perseverance mode)
         assert!(cand.q <= (n >> 1usize), "q above n / 2");
         let _ = qmax;
-        assert_eq!(cand.tower, disc::use_tower(d, cand.veven));
+        let nmodp = crate::classpoly::kummer::DEGREES.map(|p| mod_small(n, p as u64));
+        assert_eq!(cand.tower, disc::step_tower(d, cand.veven, n.bit_len(), Some(&nmodp)));
     }
 
     #[test]
@@ -1599,7 +1601,8 @@ pub(crate) mod tests {
         let mut primorial = primorial_on_demand();
         let candidate = scan.next_candidate(&mut primorial).unwrap();
         let disc = &pool.data().discs[candidate.disc];
-        let in_memory = match disc::use_tower(disc, candidate.veven) {
+        let nmodp = crate::classpoly::kummer::DEGREES.map(|p| mod_small(&n, p as u64));
+        let in_memory = match disc::step_tower(disc, candidate.veven, n.bit_len(), Some(&nmodp)) {
             Some(tower) => {
                 assert!(pool.class().tower(tower, false).is_some());
                 pool.class().tower_in_memory(tower).is_some()

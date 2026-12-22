@@ -316,7 +316,7 @@ impl ClassData {
     /// polynomial of the discriminant `disc` of the pool: n splits completely
     /// in its ring class field, so a root is a j-invariant with CM by the
     /// discriminant.  `tower` is the discriminant of the class field tower to
-    /// try first ([`crate::disc::use_tower`]); `pstar` are the genus
+    /// try first ([`crate::disc::step_tower`]); `pstar` are the genus
     /// characters of the discriminant and `sqrts` their square roots modulo n.
     ///
     /// The tower comes first, then the factor of H_D over the genus field
@@ -503,6 +503,27 @@ mod tests {
             // one Kummer descent per root when the data serve n
             assert_eq!(data.kummer_descents(), if kummer { 2 } else { 0 }, "D = {d}, {bits} bits");
         }
+
+        // Odd D with D = 1 (mod 8), so v even: asked for, the Kummer data of
+        // the tower of 4D are not algebraic integers; the step takes the
+        // tower of D itself ([`disc::step_tower`]), which descends by them
+        let d = -143;
+        let disc = Disc::describe(d);
+        let data = ClassData::new();
+        let n = splitting_prime_of_size(d, big, 5, 1);
+        let nmodp = crate::classpoly::kummer::DEGREES.map(|p| crate::scan::mod_small(&n, p as u64));
+        let ring = MontgomeryRepr::new(n);
+        let pstar = pstar(d);
+        let sqrts: Vec<_> = pstar.iter().map(|&p| ring.reduce(IBig::from(p)).sqrt().expect("a square modulo n")).collect();
+        let expected = poly::monic_mod(&ring, &data.hilbert(d).unwrap()).unwrap();
+        let tower = disc::step_tower(&disc, true, big, Some(&nmodp));
+        assert_eq!(tower, Some(d));
+        let mut rng = Rng::from_seed(9);
+        let j = data.root(&ring, &disc, tower, &pstar, &sqrts, &mut rng).unwrap();
+        assert!(evaluate(&ring, &expected, &ring.reduce(j)).is_zero());
+        assert_eq!(data.kummer_descents(), 1);
+        assert!(!data.tower(4 * d, true).unwrap().kummer_at(5));
+        assert!(data.tower(d, true).unwrap().kummer_at(5));
     }
 
     #[test]
