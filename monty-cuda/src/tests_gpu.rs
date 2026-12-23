@@ -470,6 +470,18 @@ fn per_modulus_errors() {
         dev.ring_per_modulus(std::slice::from_ref(&small), Some(Shape::new(3, 5))),
         Err(Error::ShapeUnavailable { .. })
     ));
+    // more moduli than the ring holds constants for: refused at once, so
+    // that the caller splits the batch in waves (not at the first operation,
+    // when the ring is already built)
+    let capacity = dev
+        .ring(small.clone(), Some(shape))
+        .expect("ring")
+        .capacity();
+    let too_many: Vec<UBig> = (0..=capacity).map(|_| rng.odd_ubig(100)).collect();
+    assert!(matches!(
+        dev.ring_per_modulus(&too_many, Some(shape)),
+        Err(Error::BatchTooLarge { .. })
+    ));
     // one modulus is a ring like any other, with the shared constants
     let one = dev
         .ring_per_modulus(std::slice::from_ref(&small), None)

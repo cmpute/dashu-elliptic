@@ -108,12 +108,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         for count in counts.iter().copied().filter(|&c| c > 0) {
             let one = rng.odd(bits, shape);
-            let same: Vec<UBig> = std::iter::repeat(one.clone()).take(count).collect();
-            let distinct: Vec<UBig> = (0..count).map(|_| rng.odd(bits, shape)).collect();
+            // a ring holds `capacity` moduli: the build cases stay within it
+            let build = count.min(capacity);
+            let same: Vec<UBig> = std::iter::repeat(one.clone()).take(build).collect();
+            let distinct: Vec<UBig> = (0..build).map(|_| rng.odd(bits, shape)).collect();
             let exps: Vec<UBig> = (0..count).map(|_| rng.odd(ebits, shape)).collect();
             let base = UBig::from(3u8);
 
-            // the constants of K identical moduli, as a square roots' batch has
+            // the constants of K identical moduli, as a square roots' wave has
             let mut best = f64::INFINITY;
             for _ in 0..reps {
                 let at = Instant::now();

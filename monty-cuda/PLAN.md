@@ -965,6 +965,17 @@ ecpp 的平方根一批几百个数模同一个 n（x³ + ax + b 的根），`ri
 要省得让内核按广播取常数，动参数块。整批一个模数的调用已经从 ecpp 那边走 `Device::ring`
 （一份常数）了，本库这个上限只在调用方真传一串重复模数时才碰到。
 
+### 13.11 超容量的批在构造期被拒（2026-12-23）
+
+`ring_per_modulus` 的文档一直承诺"更长的批是 [`Error::BatchTooLarge`]"，但检查原来在操作期
+（`fit`，`from_ubig` 和启动才调）：构造照常成功，到第一个操作才报错。调用方（ecpp 的
+`powers`）的降波重试包在**构造**外面，接不到它——错误直接逃出去，整批静默回退到主机。
+ecpp 的波 384 撞上 n11 形状的容量 368 时就是这样（cert51，36910 位的证明：一个 384 测试的
+Miller–Rabin 波 155 s，是 GPU 速度的 ~28 倍；分界线精确落在容量上——349 个测试走 GPU，
+384 个走主机）。现在 `new_per_modulus` 在算出容量后立刻拒绝超长的批，ecpp 的重试环当场把
+波裁到容量；`per_modulus_errors` 加了构造期的断言。波被裁到容量后，LG11 上一波 368 对两波
+192 每实例仍便宜 ~26%，ecpp 的 `POW_WAVE=384` 保持。
+
 ## 附：相关位置
 
 - `~/gmp-ecm-gpu-stage1`：后端来源。`gpu_mont.cuh`、`gpu_common.cuh`、`gpu_kset.cuh`、`gpu_kernels.cu`、`gpu_stage1_kernel.cuh`、`gpu_stage1.cu`、`gpu_dev/gpu_arith_test.cu`（一致性测试的参照）；`gpu_nmul.cuh`（变换族，13.9；`nmul_test.cu` 是它的一致性测试，主机部分要 GMP，没有用）。

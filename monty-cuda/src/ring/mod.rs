@@ -184,6 +184,15 @@ impl MontgomeryRing {
             shape,
             sms,
         )?;
+        // the arrays hold the constants of `capacity` instances: a longer
+        // batch is refused here, so that the caller splits it in waves (the
+        // operations would refuse it later, when the ring is already built)
+        if count > capacity {
+            return Err(Error::BatchTooLarge {
+                len: count,
+                max: capacity,
+            });
+        }
         // the constants of the distinct moduli, once each
         let (values, of) = distinct_of(&moduli);
         let r2: Vec<UBig> = values.iter().map(|m| (UBig::ONE << (64 * n)) % m).collect();
