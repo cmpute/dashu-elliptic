@@ -28,7 +28,7 @@ use crate::report::{Phase, Reporter};
 use crate::rng::Rng;
 use crate::scan::{self, Pool};
 use crate::schedule::Scheduler;
-use crate::verify::verify_timed;
+use crate::verify::verify_timed_with;
 use crate::UBig;
 
 /// What [`prove`] may change of FLINT's tuning.
@@ -678,9 +678,11 @@ fn proof_within(
             // never return a certificate that does not verify
             reporter.phase(Phase::Verify);
             let verifying = Instant::now();
-            let (verified, timings) = verify_timed(n, &certificate, threads);
+            let verified = verify_timed_with(n, &certificate, threads, &|timing, done, total| {
+                reporter.verify_step(timing, done, total);
+            })
+            .0;
             reporter.verified(certificate.steps.len(), verifying.elapsed());
-            reporter.verify_steps(&timings);
             return verified.map(|()| certificate).map_err(ProveError::VerificationFailed);
         };
         let error = match &results[level] {

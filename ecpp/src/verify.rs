@@ -93,12 +93,30 @@ fn kind_of(step: &Step) -> &'static str {
 /// [`verify_with_threads`] with the wall time of every step's check, for the
 /// log and the profiling of long verifications.
 pub fn verify_timed(n: &UBig, cert: &Certificate, threads: usize) -> (Result<(), VerifyError>, Vec<StepTiming>) {
+    verify_timed_with(n, cert, threads, &|_, _, _| {})
+}
+
+/// The same, and `on_step` sees a step's timing as its check returns: `done`
+/// of `total` steps have been checked by then, in no particular order, the
+/// steps running in parallel.
+pub fn verify_timed_with(
+    n: &UBig,
+    cert: &Certificate,
+    threads: usize,
+    on_step: &(dyn Fn(&StepTiming, usize, usize) + Sync),
+) -> (Result<(), VerifyError>, Vec<StepTiming>) {
     let mut timings = Vec::new();
-    let result = verify_timed_inner(n, cert, threads, &mut timings);
+    let result = verify_timed_inner(n, cert, threads, &mut timings, on_step);
     (result, timings)
 }
 
-fn verify_timed_inner(n: &UBig, cert: &Certificate, threads: usize, timings: &mut Vec<StepTiming>) -> Result<(), VerifyError> {
+fn verify_timed_inner(
+    n: &UBig,
+    cert: &Certificate,
+    threads: usize,
+    timings: &mut Vec<StepTiming>,
+    on_step: &(dyn Fn(&StepTiming, usize, usize) + Sync),
+) -> Result<(), VerifyError> {
     let timed = |index: usize, number: &UBig, step: &Step| {
         let start = Instant::now();
         let next = check_step(index, number, step);
@@ -116,8 +134,13 @@ fn verify_timed_inner(n: &UBig, cert: &Certificate, threads: usize, timings: &mu
         // each number of the chain follows from the step above alone, without any
         // point arithmetic, so the steps hold or fail independently of each other
         if let Some(numbers) = cert.chain() {
+            let done = std::sync::atomic::AtomicUsize::new(0);
+            let total = cert.steps.len();
             let checks: Vec<(Result<UBig, VerifyError>, StepTiming)> = crate::par::map(cert.steps.len(), threads, |index| {
-                timed(index, &numbers[index], &cert.steps[index])
+                let (next, timing) = timed(index, &numbers[index], &cert.steps[index]);
+                let done = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                on_step(&timing, done, total);
+                (next, timing)
             });
             timings.extend(checks.iter().map(|(_, timing)| timing.clone()));
             // the failure of the first step that fails, as the serial verification reports it
@@ -130,6 +153,7 @@ fn verify_timed_inner(n: &UBig, cert: &Certificate, threads: usize, timings: &mu
     let mut current = n.clone();
     for (index, step) in cert.steps.iter().enumerate() {
         let (next, timing) = timed(index, &current, step);
+        on_step(&timing, index + 1, cert.steps.len());
         timings.push(timing);
         current = next?;
     }

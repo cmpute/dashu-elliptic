@@ -426,22 +426,27 @@ impl Reporter {
     self.draw(&mut state, true);
     }
 
-    /// The wall time of every step's verification, for the profiling of long
-    /// verifications: a line a step, and the splits the summary line keeps.
-    pub(crate) fn verify_steps(&self, timings: &[crate::verify::StepTiming]) {
+    /// A step's check has returned: its timing goes into the log as it
+    /// happens (the verification of a long certificate takes minutes, and
+    /// the line is its progress), with the splits the summary line keeps.
+    /// The steps run in parallel: the lines come in no order, `index` has
+    /// the step's place in the certificate.
+    pub(crate) fn verify_step(&self, timing: &crate::verify::StepTiming, done: usize, total: usize) {
         let mut state = self.state();
-        for timing in timings {
-            let kind = match timing.kind {
-                "ec" => 0usize,
-                "n-1" => 1,
-                _ => 2,
-            };
-            state.vsteps[kind] += 1;
-            if timing.ms as f64 > state.vstep_max.0 {
-                state.vstep_max = (timing.ms as f64, timing.bits);
-            }
-            Self::write(&mut state, self.shared.start, &format!("vstep={} kind={} bits={} ms={}", timing.index, timing.kind, timing.bits, timing.ms));
+        let kind = match timing.kind {
+            "ec" => 0usize,
+            "n-1" => 1,
+            _ => 2,
+        };
+        state.vsteps[kind] += 1;
+        if timing.ms as f64 > state.vstep_max.0 {
+            state.vstep_max = (timing.ms as f64, timing.bits);
         }
+        Self::write(
+            &mut state,
+            self.shared.start,
+            &format!("vstep={} kind={} bits={} ms={} done={done} total={total}", timing.index, timing.kind, timing.bits, timing.ms),
+        );
     }
 
     /// The proof is over: the terminal line becomes its summary (with the
