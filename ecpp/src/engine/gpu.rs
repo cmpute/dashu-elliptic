@@ -278,12 +278,17 @@ impl GpuEngine {
 }
 
 /// The instances a power kernel is given at most.  On an L20 the time of the
-/// kernel is flat up to about this many: measured at 1000 to 24000 bits (the
+/// kernel is flat up to 192 instances: measured at 1000 to 24000 bits (the
 /// shapes of [`shape::suggest`]), 192 instances take what 24 do, and 384 take
-/// 1.4 to 3 times as long from 2500 bits on.  A longer batch is cut into
-/// waves of this size, in the order of the scan, and a wave runs only when
-/// the ones before found nothing.
-const POW_WAVE: usize = 192;
+/// 1.4 to 3 times as long from 2500 bits on — for twice the candidates, so
+/// the per-candidate cost falls.  The 384 was measured on whole descents to
+/// be what the scan wants (the kernel's per-wave cost is paid once per wave,
+/// and the deeper the hit, the more the bigger wave amortises it): 16384
+/// bits, the descent took 709.3 s at 384 against 832.7 s at 192; 18500 bits,
+/// 1219.1 s against 1419.2 s.  64 lost by 72 and 88 per cent there.  A
+/// longer batch is cut into waves of this size, in the order of the scan,
+/// and a wave runs only when the ones before found nothing.
+const POW_WAVE: usize = 384;
 /// From this many bits on, the shape of [`shape::suggest_pow`] is one of 128
 /// threads, whose wave is flat only to about 48 (24000 bits: 48 instances
 /// 1.92 s, 96 twice that); the batches of the scan are bigger, so the shape
@@ -399,13 +404,23 @@ fn nmul_ms(count: usize, shape: Shape) -> f64 {
         _ if b <= 17.0 => 4167.0 + 1384.0 * (b - 16.0),
         _ => 5551.0 + 463.0 * (b - 17.0),
     };
-    let wave = |n: usize| match lg {
-        12 => one * n.max(1).div_ceil(92) as f64,
-        11 => one * (1.0 + 0.77 * n.saturating_sub(NMUL_FLAT).min(POW_WAVE - NMUL_FLAT) as f64 / (POW_WAVE - NMUL_FLAT) as f64),
-        _ => one * (1.0 + 0.35 * n.saturating_sub(NMUL_FLAT).min(POW_WAVE - NMUL_FLAT) as f64 / (POW_WAVE - NMUL_FLAT) as f64),
+    // the wave's cost, in units of the 64-instance wave: flat to
+    // [`NMUL_FLAT`], 1.35 (LG 10) and 1.77 (LG 11) of it at 192
+    // (`pow_bench`), 1.98 of it at 384 (the descent of the 16384-bit proof,
+    // 1376 ms against 694) — the pieces linear in between and beyond, and at
+    // LG 12 the wave is rings of 92
+    let units = |n: usize| match lg {
+        12 => n.max(1).div_ceil(92) as f64,
+        11 => {
+            let n = (n.max(NMUL_FLAT) - NMUL_FLAT) as f64;
+            1.0 + 0.77 / 128.0 * n.min(128.0) + 0.79 / 192.0 * (n - 128.0).max(0.0)
+        }
+        _ => {
+            let n = (n.max(NMUL_FLAT) - NMUL_FLAT) as f64;
+            1.0 + 0.35 / 128.0 * n.min(128.0) + 0.63 / 192.0 * (n - 128.0).max(0.0)
+        }
     };
-    let waves = count.max(1).div_ceil(POW_WAVE);
-    wave(POW_WAVE) * (waves - 1) as f64 + wave(count - (waves - 1) * POW_WAVE)
+    units(count.max(1)) * one
 }
 
 /// Up to this many instances the transform family's power kernel at LG 10
@@ -1018,15 +1033,16 @@ mod tests {
         assert_eq!(gpu.power_batch(24, 1000, 24), 24);
         // 300 of 5000 bits: a wave, cut by the wave the kernel takes
         let batch = gpu.power_batch(300, 5000, 24);
-        assert!(batch == 192 || batch == 300, "{batch}");
-        assert_eq!(gpu.power_batch(300, 24000, 24), 192);
+        assert_eq!(batch, 300, "{batch}");
+        assert_eq!(gpu.power_batch(300, 24000, 24), 300);
         // a level's whole batch of 851 cofactors of 22551 bits, and 2000 of
-        // 32768: the transform family's kernel is dearer for 192 instances
-        // than for 64, and all those would be more waves than the host's
-        // rounds; but the scan stops at the first probable prime, so a wave
-        // is what the GPU is charged for, and it is the faster one
-        assert_eq!(gpu.power_batch(851, 22551, 24), 192);
-        assert_eq!(gpu.power_batch(2000, 32768, 24), 192);
+        // 32768, cut to the wave the transform family's kernel takes; the
+        // scan stops at the first probable prime, so a wave is what the GPU
+        // is charged for, and the bigger wave amortises its cost over the
+        // deeper hits of the big sizes (whole descents: 384 against 192 at
+        // 16384 and 18500 bits, PERF.md 9)
+        assert_eq!(gpu.power_batch(851, 22551, 24), 384);
+        assert_eq!(gpu.power_batch(2000, 32768, 24), 384);
     }
 
     #[test]
