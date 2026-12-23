@@ -9,10 +9,14 @@
 //! loses is what it was doing, not what it had done.
 //!
 //! The file is a journal, a line per event in order, written and flushed at
-//! once, in decimal numbers:
+//! once.  The wide numbers (the level numbers, the cofactors, the orders,
+//! the steps' witnesses and curve fields) are in radix 36, which keeps the
+//! file a third smaller than decimal; the small counts (the levels, the
+//! seed, the pool's parameters, the discriminants) are decimal, as they are
+//! in the files of version 2, which the reader still takes:
 //!
 //! ```text
-//! dashu-ecpp-progress 2
+//! dashu-ecpp-progress 3
 //! n <the number>
 //! seed <the seed of the realisation>
 //! attempt <the size of the pool> <trial division exponent> <largest prime of the set at the first size, 0 for the tuning's> <candidates tried for one number>
@@ -51,7 +55,11 @@ use dashu_int::{IBig, UBig};
 
 use crate::cert::{Curve, Step};
 
-const MAGIC: &str = "dashu-ecpp-progress 2";
+/// The journal's version: 3 writes the wide numbers in radix 36, 2 wrote
+/// everything in decimal, and both are read (the numbers are unambiguous
+/// once the version has said the radix).
+const MAGIC: &str = "dashu-ecpp-progress 3";
+const MAGIC_DECIMAL: &str = "dashu-ecpp-progress 2";
 
 /// The candidate a level of the descent took, as a journal keeps it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,21 +125,26 @@ pub struct Progress {
     sized: bool,
 }
 
+/// The radix of the wide numbers of a journal of version 3; the files of
+/// version 2 have everything in decimal.
+const RADIX: u32 = 36;
+
 /// The next word of a line.
 fn word<'s>(words: &mut std::str::SplitWhitespace<'s>) -> Result<&'s str, String> {
     words.next().ok_or_else(|| "a field is missing".to_string())
 }
 
-/// The next word of a line: a decimal number.
-fn number(words: &mut std::str::SplitWhitespace<'_>) -> Result<UBig, String> {
+/// The next word of a line: a number in the journal's radix.
+fn number(words: &mut std::str::SplitWhitespace<'_>, radix: u32) -> Result<UBig, String> {
     let word = word(words)?;
-    word.parse().map_err(|_| format!("a malformed number: {word}"))
+    UBig::from_str_radix(word, radix).map_err(|_| format!("a malformed number: {word}"))
 }
 
-/// The next word of a line: a decimal number that may be negative.
-fn signed(words: &mut std::str::SplitWhitespace<'_>) -> Result<IBig, String> {
+/// The next word of a line: a number in the journal's radix, that may be
+/// negative.
+fn signed(words: &mut std::str::SplitWhitespace<'_>, radix: u32) -> Result<IBig, String> {
     let word = word(words)?;
-    word.parse().map_err(|_| format!("a malformed number: {word}"))
+    IBig::from_str_radix(word, radix).map_err(|_| format!("a malformed number: {word}"))
 }
 
 /// The next word of a line: a small decimal number.
@@ -185,12 +198,14 @@ impl Progress {
     pub fn read(text: &str, n: &UBig) -> Result<Progress, String> {
         let whole = text.lines().count();
         let mut lines = text.lines();
-        if lines.next() != Some(MAGIC) {
-            return Err("not the progress file of a dashu-ecpp proof".into());
-        }
+        let radix = match lines.next() {
+            Some(MAGIC) => RADIX,
+            Some(MAGIC_DECIMAL) => 10,
+            _ => return Err("not the progress file of a dashu-ecpp proof".into()),
+        };
         let mut progress = Progress::new(n.clone());
         for (i, line) in lines.enumerate() {
-            if let Err(message) = progress.record(line) {
+            if let Err(message) = progress.record(line, radix) {
                 if i + 2 == whole && !text.ends_with('\n') {
                     break;
                 }
@@ -201,11 +216,11 @@ impl Progress {
     }
 
     /// Takes the next line of the journal.
-    fn record(&mut self, line: &str) -> Result<(), String> {
+    fn record(&mut self, line: &str, radix: u32) -> Result<(), String> {
         let mut words = line.split_whitespace();
         match word(&mut words)? {
             "n" => {
-                let n = number(&mut words)?;
+                let n = number(&mut words, radix)?;
                 if n != self.n {
                     return Err(format!("the journal is of another number: {n}"));
                 }
@@ -230,10 +245,10 @@ impl Progress {
             }
             "down" => {
                 let level = unsigned(&mut words)? as usize;
-                let n = number(&mut words)?;
+                let n = number(&mut words, radix)?;
                 let d = word(&mut words)?.parse::<i64>().map_err(|_| "a malformed discriminant".to_string())?;
-                let m = number(&mut words)?;
-                let q = number(&mut words)?;
+                let m = number(&mut words, radix)?;
+                let q = number(&mut words, radix)?;
                 let veven = match word(&mut words)? {
                     "even" => true,
                     "odd" => false,
@@ -270,7 +285,7 @@ impl Progress {
             }
             "drop" => {
                 let level = unsigned(&mut words)? as usize;
-                let n = number(&mut words)?;
+                let n = number(&mut words, radix)?;
                 no_more(&mut words)?;
                 // a level that took no candidate has no line of its own: its number is the q above
                 let reached = match self.levels.get(level) {
@@ -306,18 +321,18 @@ impl Progress {
             }
             "step" => {
                 let level = unsigned(&mut words)? as usize;
-                let s = number(&mut words)?;
-                let w = signed(&mut words)?;
+                let s = number(&mut words, radix)?;
+                let w = signed(&mut words, radix)?;
                 let curve = match word(&mut words)? {
-                    "j" => Curve::J(signed(&mut words)?),
+                    "j" => Curve::J(signed(&mut words, radix)?),
                     "a" => {
-                        let a = signed(&mut words)?;
-                        let b = signed(&mut words)?;
+                        let a = signed(&mut words, radix)?;
+                        let b = signed(&mut words, radix)?;
                         Curve::Ab { a, b }
                     }
                     _ => return Err("a malformed step: the curve is neither j nor a, b".to_string()),
                 };
-                let t = number(&mut words)?;
+                let t = number(&mut words, radix)?;
                 no_more(&mut words)?;
                 if self.levels.get(level).is_none_or(|current| current.choice.is_none()) {
                     return Err(format!("level {level} has no candidate"));
@@ -342,6 +357,11 @@ struct JournalState {
     file: Option<BufWriter<std::fs::File>>,
     /// The first error, after which nothing is written any more.
     failure: Option<String>,
+    /// The radix of the numbers the file takes: 36 in the journals of
+    /// version 3, 10 in those of version 2, which a journal gone on with
+    /// keeps (a file of one version with the lines of the other does not
+    /// read).
+    radix: u8,
 }
 
 impl Journal {
@@ -350,14 +370,14 @@ impl Journal {
     pub fn create(n: &UBig, path: &Path) -> io::Result<Self> {
         let mut file = BufWriter::new(std::fs::File::create(path)?);
         writeln!(file, "{MAGIC}")?;
-        writeln!(file, "n {n}")?;
+        writeln!(file, "n {}", n.in_radix(36))?;
         file.flush()?;
-        Ok(Self::with(file))
+        Ok(Self::with(file, 36))
     }
 
     /// The journal of `path`, gone on with (it is the journal of the
     /// number, says [`Progress::read`]).  A last line that is not whole is
-    /// cut.
+    /// cut.  A journal of version 2 goes on in decimal, as it was.
     pub fn resume(path: &Path) -> io::Result<Self> {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         let mut bytes = Vec::new();
@@ -366,11 +386,17 @@ impl Journal {
             let whole = bytes.iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
             file.set_len(whole as u64)?;
         }
-        Ok(Self::with(BufWriter::new(file)))
+        let radix = if bytes.starts_with(MAGIC.as_bytes()) { 36 } else { 10 };
+        Ok(Self::with(BufWriter::new(file), radix))
     }
 
-    fn with(file: BufWriter<std::fs::File>) -> Self {
-        Self { state: Mutex::new(JournalState { file: Some(file), failure: None }) }
+    fn with(file: BufWriter<std::fs::File>, radix: u8) -> Self {
+        Self { state: Mutex::new(JournalState { file: Some(file), failure: None, radix }) }
+    }
+
+    /// The radix the journal's file takes its numbers in.
+    fn radix(&self) -> u8 {
+        self.state.lock().expect("not poisoned").radix
     }
 
     /// Writes the line, and nothing more after a failure.
@@ -406,13 +432,20 @@ impl Journal {
     /// The level `level`, of the number `n`, takes the candidate.
     pub fn down(&self, level: usize, n: &UBig, choice: &Choice) {
         let Choice { d, m, q, veven } = choice;
-        self.line(format_args!("down {level} {n} {d} {m} {q} {}", if *veven { "even" } else { "odd" }));
+        let radix = self.radix();
+        self.line(format_args!(
+            "down {level} {} {d} {} {} {}",
+            n.in_radix(radix),
+            m.in_radix(radix),
+            q.in_radix(radix),
+            if *veven { "even" } else { "odd" }
+        ));
     }
 
     /// The level `level`, of the number `n`, is given up: the number is
     /// ruled out at the level above.
     pub fn drop(&self, level: usize, n: &UBig) {
-        self.line(format_args!("drop {level} {n}"));
+        self.line(format_args!("drop {level} {}", n.in_radix(self.radix())));
     }
 
     /// The chain is complete: the number of the level is a prime below 2^64.
@@ -423,11 +456,17 @@ impl Journal {
     /// The step that proves the level was realised.
     pub fn step(&self, level: usize, step: &Step) {
         let Step::Ec { s, w, curve, t } = step else { return };
+        let radix = self.radix();
         let curve = match curve {
-            Curve::J(j) => format!("j {j}"),
-            Curve::Ab { a, b } => format!("a {a} {b}"),
+            Curve::J(j) => format!("j {}", j.in_radix(radix)),
+            Curve::Ab { a, b } => format!("a {} {}", a.in_radix(radix), b.in_radix(radix)),
         };
-        self.line(format_args!("step {level} {s} {w} {curve} {t}"));
+        self.line(format_args!(
+            "step {level} {} {} {curve} {}",
+            s.in_radix(radix),
+            w.in_radix(radix),
+            t.in_radix(radix)
+        ));
     }
 
     /// Why the journal stopped, when a write failed.
@@ -444,6 +483,11 @@ mod tests {
         UBig::from_be_bytes(bytes)
     }
 
+    /// A number as the journal of version 3 writes it.
+    fn r(n: &UBig) -> String {
+        format!("{}", n.in_radix(36))
+    }
+
     /// A journal as a proof of 10^30 + 7 would write it.
     fn text() -> String {
         let n = UBig::from(10u8).pow(30) + UBig::from(7u8);
@@ -454,17 +498,17 @@ mod tests {
             journal.push('\n');
         };
         write(MAGIC.to_string());
-        write(format!("n {n}"));
+        write(format!("n {}", r(&n)));
         write("seed 11".into());
         write("attempt 0 21 0 16".into());
-        write(format!("down 0 {n} -23 {a} {b} odd"));
-        write(format!("down 1 {b} -47 {b} {c} even"));
-        write(format!("down 2 {c} -3 {a} {a} even"));
+        write(format!("down 0 {} -23 {} {} odd", r(&n), r(&a), r(&b)));
+        write(format!("down 1 {} -47 {} {} even", r(&b), r(&b), r(&c)));
+        write(format!("down 2 {} -3 {} {} even", r(&c), r(&a), r(&a)));
         // the step of level 1 did not work out: another candidate at level 1
-        write(format!("drop 2 {c}"));
-        write(format!("down 1 {b} -71 {a} {a} even"));
-        write(format!("step 1 {a} -5 j {b} {c}"));
-        write(format!("step 0 {b} 7 a {a} {c} {c}"));
+        write(format!("drop 2 {}", r(&c)));
+        write(format!("down 1 {} -71 {} {} even", r(&b), r(&a), r(&a)));
+        write(format!("step 1 {} -5 j {} {}", r(&a), r(&b), r(&c)));
+        write(format!("step 0 {} 7 a {} {} {}", r(&b), r(&a), r(&c), r(&c)));
         write("end 1".into());
         journal
     }
@@ -518,7 +562,7 @@ mod tests {
         assert_eq!(read, text());
         assert_eq!(Progress::load(path, &n).unwrap(), Some(progress.clone()));
         // the files of the first version, whose `attempt` started the descent over, are not read
-        assert!(Progress::read(&text().replace("progress 2", "progress 1"), &n).is_err());
+        assert!(Progress::read(&text().replace("progress 3", "progress 1"), &n).is_err());
         // gone on with: a step of another curve, and the end of the chain taken back
         let journal = Journal::resume(path).unwrap();
         journal.drop(1, &b);
@@ -529,34 +573,34 @@ mod tests {
         // the step of the first level is worth as much as before
         assert!(progress.steps.contains_key(&0) && progress.steps.len() == 1 && !progress.complete && !progress.open);
         assert_eq!(Progress::load(path, &(n.clone() + UBig::from(2u8))).unwrap_err().to_string(), "line 2: the journal is of another number: 1000000000000000000000000000007");
-        // a line that is not whole is ignored, and cut as the journal is gone on with
+        // a partial line that says a wider number is cut all the same
         let whole = std::fs::read(path).unwrap();
-        std::fs::write(path, [&whole[..], b"down 1 5"].concat()).unwrap();
+        std::fs::write(path, [&whole[..], &format!("down 1 {}", r(&b)).into_bytes()].concat()).unwrap();
         assert_eq!(Progress::load(path, &n).unwrap(), Some(progress));
         let _ = Journal::resume(path).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), whole);
         // damaged: a line that makes no sense is refused
         for damaged in [
-            format!("{MAGIC}\nn {n}\ndown 1 {n} -23 1 2 even\n"),
-            format!("{MAGIC}\nn {n}\ndown 0 {n} -23 4 5 odd\nend 1\n"),
-            format!("{MAGIC}\nn {}\n", n.clone() + UBig::ONE),
-            format!("{MAGIC}\nn {n}\nstep 0 1 2 j 3 4\n"),
-            format!("{MAGIC}\nn {n}\ndown 0 {n} -23 4 5 odd\nstep 0 1 2 q 3 4\n"),
+            format!("{MAGIC}\nn {}\ndown 1 {} -23 1 2 even\n", r(&n), r(&n)),
+            format!("{MAGIC}\nn {}\ndown 0 {} -23 4 5 odd\nend 1\n", r(&n), r(&n)),
+            format!("{MAGIC}\nn {}\n", r(&(n.clone() + UBig::ONE))),
+            format!("{MAGIC}\nn {}\nstep 0 1 2 j 3 4\n", r(&n)),
+            format!("{MAGIC}\nn {}\ndown 0 {} -23 4 5 odd\nstep 0 1 2 q 3 4\n", r(&n), r(&n)),
         ] {
             assert!(Progress::read(&damaged, &n).is_err(), "{damaged}");
         }
         // a level that took no candidate is dropped all the same: the descent
         // went on below the last level and found nothing there
-        let progress = Progress::read(&format!("{}down 2 {a} -3 {a} {c} even\nend 2\n", text()), &n).unwrap();
+        let progress = Progress::read(&format!("{}down 2 {} -3 {} {} even\nend 2\n", text(), r(&a), r(&a), r(&c)), &n).unwrap();
         assert!(progress.complete && progress.levels.len() == 3);
-        let progress = Progress::read(&format!("{}drop 2 {a}\n", text()), &n).unwrap();
+        let progress = Progress::read(&format!("{}drop 2 {}\n", text(), r(&a)), &n).unwrap();
         assert!(!progress.complete && !progress.open && progress.levels.len() == 2);
         assert_eq!(progress.levels[1].excluded, [c.clone(), a.clone()]);
         // of another number than the level above leads to
-        assert!(Progress::read(&format!("{}drop 2 {}\n", text(), big(&[4, 5])), &n).is_err());
-        assert!(Progress::read(&format!("{MAGIC}\nn {n}\ndrop 0 {n}\n"), &n).is_ok());
+        assert!(Progress::read(&format!("{}drop 2 {}\n", text(), r(&big(&[4, 5]))), &n).is_err());
+        assert!(Progress::read(&format!("{MAGIC}\nn {}\ndrop 0 {}\n", r(&n), r(&n)), &n).is_ok());
         // cut before its line about the pool: it says nothing, and is as if there were none
-        for cut in [format!("{MAGIC}\nn {n}\n"), format!("{MAGIC}\nn {n}\nseed 11\n")] {
+        for cut in [format!("{MAGIC}\nn {}\n", r(&n)), format!("{MAGIC}\nn {}\nseed 11\n", r(&n))] {
             std::fs::write(path, &cut).unwrap();
             assert_eq!(Progress::load(path, &n).unwrap(), None, "{cut}");
             let progress = Progress::read(&cut, &n).unwrap();
@@ -578,6 +622,44 @@ mod tests {
         let progress = Progress::load(path, &n).unwrap().unwrap();
         assert_eq!((progress.attempt, progress.levels.len()), (1, 2));
         assert!(progress.open && !progress.complete && progress.levels.iter().all(|level| level.tries == 1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The journals of version 2, everything in decimal, are still read.
+    #[test]
+    fn a_decimal_journal_reads_back() {
+        let n = UBig::from(10u8).pow(30) + UBig::from(7u8);
+        let (a, b, c) = (big(&[1, 2, 3]), big(&[4, 5]), UBig::from(991u32));
+        let mut journal = String::new();
+        let mut write = |line: String| {
+            journal.push_str(&line);
+            journal.push('\n');
+        };
+        write(MAGIC_DECIMAL.to_string());
+        write(format!("n {n}"));
+        write("seed 11".into());
+        write("attempt 0 21 0 16".into());
+        write(format!("down 0 {n} -23 {a} {b} odd"));
+        write(format!("down 1 {b} -47 {b} {c} even"));
+        write(format!("step 0 {b} 7 a {a} {c} {c}"));
+        write("end 1".into());
+        let progress = Progress::read(&journal, &n).unwrap();
+        assert_eq!(progress.levels.len(), 2);
+        assert_eq!(progress.steps.len(), 1);
+        assert!(progress.complete && !progress.open);
+        // radix 36 digits in a file of version 2 are refused: there they are decimal
+        assert!(Progress::read(&journal.replace("progress 2", "progress 3"), &n).is_err());
+        // gone on with, a journal of version 2 stays decimal
+        let dir = std::env::temp_dir().join(format!("dashu-ecpp-journal-2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = &dir.join("proof");
+        std::fs::write(path, &journal).unwrap();
+        let journal = Journal::resume(path).unwrap();
+        journal.drop(1, &b);
+        assert_eq!(journal.failure(), None);
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.ends_with(&format!("drop 1 {b}\n")));
+        assert_eq!(Progress::read(&text, &n).unwrap().levels.len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
