@@ -6,6 +6,7 @@
 //! operation is one kernel launch over a batch.  A ring of the transform
 //! family holds that family's constants as well (`nmul`).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -102,6 +103,23 @@ pub(crate) fn neg_inverse_mod_2_32(n0: u32) -> u32 {
     x.wrapping_neg()
 }
 
+/// The distinct values of `ns`, and for every entry the index of its value
+/// among them: a batch with one modulus repeated (the square roots of one
+/// x³ + ax + b) has the constants of that modulus computed once.
+pub(crate) fn distinct_of(ns: &[UBig]) -> (Vec<UBig>, Vec<usize>) {
+    let mut seen: HashMap<&UBig, usize> = HashMap::new();
+    let mut values: Vec<UBig> = Vec::new();
+    let mut of = Vec::with_capacity(ns.len());
+    for n in ns {
+        let i = *seen.entry(n).or_insert_with(|| {
+            values.push(n.clone());
+            values.len() - 1
+        });
+        of.push(i);
+    }
+    (values, of)
+}
+
 /// Uploads `words`, and returns their device address once it is final.
 fn upload_final<T: DeviceRepr>(
     stream: &Arc<CudaStream>,
@@ -166,18 +184,20 @@ impl MontgomeryRing {
             shape,
             sms,
         )?;
-        let r2: Vec<UBig> = moduli.iter().map(|m| (UBig::ONE << (64 * n)) % m).collect();
+        // the constants of the distinct moduli, once each
+        let (values, of) = distinct_of(&moduli);
+        let r2: Vec<UBig> = values.iter().map(|m| (UBig::ONE << (64 * n)) % m).collect();
         let mut words = vec![0u32; 2 * capacity * n];
         let mut np0 = vec![0u32; capacity];
         // (the calls write the limbs: keep them out of debug_assert!)
         let mut fits = true;
         for (i, word) in np0.iter_mut().enumerate() {
-            let j = i % count;
+            let j = of[i % count];
             let at = i * n;
-            fits &= limbs::to_limbs(&moduli[j], &mut words[at..at + n]);
+            fits &= limbs::to_limbs(&values[j], &mut words[at..at + n]);
             let at = (capacity + i) * n;
             fits &= limbs::to_limbs(&r2[j], &mut words[at..at + n]);
-            *word = neg_inverse_mod_2_32(moduli[j].as_words()[0] as u32);
+            *word = neg_inverse_mod_2_32(values[j].as_words()[0] as u32);
         }
         debug_assert!(fits);
 

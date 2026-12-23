@@ -18,7 +18,7 @@ use dashu_int::{IBig, Sign, UBig, Word};
 
 use crate::error::Error;
 use crate::limbs;
-use crate::ring::neg_inverse_mod_2_32;
+use crate::ring::{distinct_of, neg_inverse_mod_2_32};
 
 /// The primes of the transforms (`NM_P0`, `NM_P1`): below 2^30, with
 /// 2^23 dividing p - 1.
@@ -217,13 +217,15 @@ pub(crate) struct Modulus {
 }
 
 /// The constants of every modulus, a few at a time on the host's threads.
+/// A modulus repeated in `ns` (the square roots' batch) is computed once.
 pub(crate) fn moduli(ns: &[UBig], lg: u32, b: u32, limbs: usize) -> Result<Vec<Modulus>, Error> {
+    let (distinct, of) = distinct_of(ns);
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
-        .min(ns.len());
-    let chunk = ns.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        let parts: Vec<_> = ns
+        .min(distinct.len());
+    let chunk = distinct.len().div_ceil(workers);
+    let consts = std::thread::scope(|scope| {
+        let parts: Vec<_> = distinct
             .chunks(chunk)
             .map(|part| {
                 scope.spawn(move || {
@@ -233,14 +235,16 @@ pub(crate) fn moduli(ns: &[UBig], lg: u32, b: u32, limbs: usize) -> Result<Vec<M
                 })
             })
             .collect();
-        let mut out = Vec::with_capacity(ns.len());
+        let mut out = Vec::with_capacity(distinct.len());
         for part in parts {
             for r in part.join().expect("a worker panicked") {
                 out.push(r?);
             }
         }
-        Ok(out)
-    })
+        Ok::<_, Error>(out)
+    })?;
+    // the constants of every entry, the repeated ones shared
+    Ok(of.into_iter().map(|i| consts[i].clone()).collect())
 }
 
 /// The constants of a modulus for a shape of the transform family: 2^`lg`

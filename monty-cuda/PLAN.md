@@ -935,6 +935,36 @@ schoolbook 一列是基准里表用的形状（线程数最少的有梯乘的形
 - `suggest`、`suggest_pow`、`suggest_ladder` 仍只给 schoolbook 的形状；变换族的形状要调用方自己拿（`suggest_nmul`），ecpp 这么做了。别的调用方（ECM 的示例）没接。
 - 真实证明树里的证据只有间接的。ecpp 的单元测试里走了引擎 `powers` 的是模幂（16384 位 60 个、20480 位 66 个的 Miller–Rabin，20480 位 130 个和 49152 位 93 个的短指数模幂，里面有和 B^D − 1 不互素的模数）；梯乘在 ecpp 里的路径（`check` 的逐模数 ring 和回退）靠的是 monty-cuda 自己的 `nmul_ladders`。16384 位的整证明新旧二进制各跑了一次（2026-12-21，同一个素数、种子 1、24 线程，449 步，两个并行各占一张卡，都是 3292 s）：步骤段逐字节相同，但这个证明走不到变换族——第 0 层是 192 个的一波（16384 位时只有 64 个以内的批才换族），第 1 层起就在 16384 位以下——它说明的只是其余的地方没变。20480 位以上的整证明没有跑过。
 
+### 13.10 按互异模数建的常数（2026-12-23）
+
+ecpp 的平方根一批几百个数模同一个 n（x³ + ax + b 的根），`ring_per_modulus` 却给每个实例
+算一份常数，每份一个 `gcd_ext`。改了两处：
+
+- **本库**：`ring::distinct_of` 把批次按互异模数去重，常数算一遍、重复条目展开时复用
+  （schoolbook 的 R²/np0 和变换族的 `nmul::moduli` 都是）；设备上的常数数组仍是每实例一份，
+  内核不动。`nmul_with_repeated_moduli` 测重复模数的 ring。
+- **ecpp**：`powers` 认出"整批一个模数"后不走 `ring_per_modulus`，走 `Device::ring`——
+  单模数 ring 常数一份、广播，整批一次调用（单模数 ring 不限批次长度，`pow_batch_lengths`
+  早就测过 2 倍容量的批次）；ecpp 的 `on_gpu` 给这种批次配了按一份常数算的价
+  （`gpu_ms_of_one_modulus`）。
+
+`ring_bench`（新基准例程，仿 `pow_bench` 计时）在 GPU1/L20 上量的，机器被一个 37k 位的证明
+占满 24 线程：绝对值偏大，前后同一负载，比例可信。36910 位（n11:19，容量 368）：
+
+| ring 的构建 | 92 个 | 229 个 | 744 个 |
+|---|---|---|---|
+| 相同模数，前 | 28.5 ms | 99.0 ms | 369.0 ms |
+| 相同模数，后 | 8.3 ms | 31.4 ms | 115.0 ms |
+| 互异模数，前 / 后 | 31.0 / 30.6 ms | 105.7 / 110.7 ms | 374.4 / 399.9 ms |
+
+去重后 3.2 倍，剩下的大头是按实例的展开（每份常数 ~50 KB 的 clone）和按实例的上传；互异
+模数不变。落到 ecpp：一个 744 根的平方根调用，ring 从 3 个波 × 368 份（~450 ms）变成一份
+（~5 ms）加一次调用。
+
+**没有做的**：`ring_per_modulus` 的设备常数数组仍按实例上传（n11 上 744 份 ≈ 158 MB）；
+要省得让内核按广播取常数，动参数块。整批一个模数的调用已经从 ecpp 那边走 `Device::ring`
+（一份常数）了，本库这个上限只在调用方真传一串重复模数时才碰到。
+
 ## 附：相关位置
 
 - `~/gmp-ecm-gpu-stage1`：后端来源。`gpu_mont.cuh`、`gpu_common.cuh`、`gpu_kset.cuh`、`gpu_kernels.cu`、`gpu_stage1_kernel.cuh`、`gpu_stage1.cu`、`gpu_dev/gpu_arith_test.cu`（一致性测试的参照）；`gpu_nmul.cuh`（变换族，13.9；`nmul_test.cu` 是它的一致性测试，主机部分要 GMP，没有用）。

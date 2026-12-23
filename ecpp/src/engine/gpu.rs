@@ -361,8 +361,13 @@ fn ring_ms(count: usize, bits: usize, nmul: bool) -> f64 {
     if count <= 1 {
         return 0.1;
     }
-    let each = if nmul { nmul_ring_ms(bits) } else { 0.9e-3 * (bits as f64 / 1000.0).powf(1.58) };
-    0.9 + count as f64 * each
+    0.9 + count as f64 * modulus_const_ms(bits, nmul)
+}
+
+/// The constants of one modulus of `bits` bits, in milliseconds: the R^2,
+/// or on the transform family the N^-1 mod (B^D - 1) with its `gcd_ext`.
+fn modulus_const_ms(bits: usize, nmul: bool) -> f64 {
+    if nmul { nmul_ring_ms(bits) } else { 0.9e-3 * (bits as f64 / 1000.0).powf(1.58) }
 }
 
 /// The constants of a ring of the transform family, per modulus, in
@@ -385,6 +390,19 @@ fn gpu_ms(count: usize, bits: usize) -> f64 {
         _ => power_of(&KERNEL_POWER, bits),
     };
     power + ring_ms(count, bits, nmul) + 0.15
+}
+
+/// What a batch of `count` powers that share one modulus takes on the GPU
+/// (the square roots'): one ring for the whole batch, whatever the count,
+/// its constants that of the one modulus.
+fn gpu_ms_of_one_modulus(count: usize, bits: usize) -> f64 {
+    let shape = pow_shape(bits, count);
+    let nmul = shape.is_some_and(|shape| shape.family() == Some(shape::Family::Nmul));
+    let power = match shape {
+        Some(shape) if nmul => nmul_ms(count, shape),
+        _ => power_of(&KERNEL_POWER, bits),
+    };
+    power + 0.9 + modulus_const_ms(bits, nmul) + 0.15
 }
 
 /// The time of a wave of `count` powers on the transform family's kernel of
@@ -575,6 +593,13 @@ impl GpuEngine {
         self.force_powers || gpu_ms(count, bits) <= rounds as f64 * power_of(&HOST_POWER, bits)
     }
 
+    /// The same, for a batch whose powers share one modulus: one ring takes
+    /// it, whatever the count ([`Self::powers`]).
+    fn on_gpu_of_one_modulus(&self, count: usize, bits: usize, rounds: usize) -> bool {
+        self.force_powers
+            || gpu_ms_of_one_modulus(count, bits) <= rounds as f64 * power_of(&HOST_POWER, bits)
+    }
+
     /// The rounds the host would need to meet the first probable prime of
     /// `count` cofactors on `threads` threads.
     fn probable_rounds(count: usize, threads: usize) -> usize {
@@ -596,6 +621,22 @@ impl GpuEngine {
         // the transform family computes modulo B^D - 1, and a modulus that
         // shares a factor with it (one with a small factor) cannot go in
         let transform = shape.family() == Some(shape::Family::Nmul);
+        // the square roots' case: every power modulo the same n.  One ring,
+        // its constants once, the whole batch in one call, however long.
+        if moduli.iter().all(|m| m == &moduli[0]) {
+            let ring = match self.device.ring(moduli[0].clone(), Some(shape)) {
+                Ok(ring) => ring,
+                Err(Error::TransformNotCoprime { .. }) if transform => {
+                    return Ok((moduli.iter().zip(bases).zip(exponents))
+                        .map(|((m, b), e)| host::pow_mod(b, e, m))
+                        .collect());
+                }
+                Err(error) => return Err(error),
+            };
+            let a = ring.from_ubig(stream, bases)?;
+            let r = ring.pow(stream, &a, exponents)?;
+            return ring.to_ubig(stream, &r);
+        }
         let mut out: Vec<Option<UBig>> = vec![None; moduli.len()];
         // the instances still to go up, in the order of the batch
         let mut pending: Vec<usize> = (0..moduli.len()).collect();
@@ -721,7 +762,7 @@ impl Engine for GpuEngine {
         // the plan's power (n = 1 mod 4) is one round more on the host
         let extra = usize::from(!n.bit(1));
         let rounds = values.len().div_ceil(threads.max(1)) + extra;
-        if !self.on_gpu(values.len() + extra, n.bit_len(), rounds) {
+        if !self.on_gpu_of_one_modulus(values.len() + extra, n.bit_len(), rounds) {
             return super::CpuEngine.square_roots(n, values, threads);
         }
         self.gpu_square_roots(n, values).unwrap_or_else(|| super::CpuEngine.square_roots(n, values, threads))

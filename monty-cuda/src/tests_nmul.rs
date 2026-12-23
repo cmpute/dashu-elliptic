@@ -424,6 +424,27 @@ fn nmul_with_per_instance_moduli() {
     check_per_modulus(&dev, &s, &mut rng, shape, &moduli);
 }
 
+/// A batch with one modulus repeated (the square roots' batch: every
+/// element modulo the same n): its constants are computed once, and every
+/// instance still takes the modulus of its entry.
+#[test]
+fn nmul_with_repeated_moduli() {
+    let Some(dev) = device() else {
+        return;
+    };
+    let s = dev.default_stream();
+    let mut rng = Rng::new(66);
+    let shape = shape::suggest_nmul(16384).expect("a shape for 16384 bits");
+    let one = odd_modulus(&mut rng, 16384, shape);
+    let other = odd_modulus(&mut rng, 16384, shape);
+    // the repeats in a pattern, so that the entries wrap them
+    let moduli: Vec<UBig> = [0, 0, 1, 0, 1, 1]
+        .into_iter()
+        .map(|i| if i == 0 { one.clone() } else { other.clone() })
+        .collect();
+    check_per_modulus(&dev, &s, &mut rng, shape, &moduli);
+}
+
 #[test]
 fn nmul_errors() {
     let Some(dev) = device() else {
