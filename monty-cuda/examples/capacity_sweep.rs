@@ -57,5 +57,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
+    // the schoolbook shapes `suggest` picks above 18000 bits, where the
+    // capacity falls towards the wave counts a square roots' batch needs:
+    // walk the sizes, and where `suggest`'s shape changes, its capacity —
+    // the exact steps of the capacity, as Rust table lines
+    let mut last: Option<(Shape, usize)> = None;
+    let mut first_bits = 0usize;
+    for bits in (18000..=98300).step_by(32) {
+        let Some(shape) = shape::suggest(bits) else { continue };
+        let known = last.filter(|(s, _)| *s == shape);
+        let capacity = match known {
+            Some((_, cap)) => cap,
+            None => dev.ring(odd(shape.max_bits()), Some(shape))?.capacity(),
+        };
+        if last.is_none() || known.is_none() {
+            if let Some((s, cap)) = last {
+                println!("    ({first_bits}, {cap}), // {s:?} holds {} bits", s.max_bits());
+            }
+            first_bits = bits;
+            last = Some((shape, capacity));
+        }
+    }
+    if let Some((s, cap)) = last {
+        println!("    ({first_bits}, {cap}), // {s:?} holds {} bits", s.max_bits());
+    }
     Ok(())
 }

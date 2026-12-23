@@ -317,12 +317,25 @@ const NMUL_MIN_BITS: usize = 16_384;
 /// against 41 at 49152, 21 against 123 at 81884; and 0.7 against 1.0 at
 /// 16384 bits for 64 instances.
 fn pow_shape(bits: usize, count: usize) -> Option<Shape> {
-    let count = count.max(1).min(POW_WAVE);
+    power_shape(bits, count, POW_WAVE)
+}
+
+/// The same, for a batch that rides one ring (the square roots'): the shape
+/// is the one the whole batch takes, not the wave's.
+fn shape_of_one_modulus(bits: usize, count: usize) -> Option<Shape> {
+    power_shape(bits, count, usize::MAX)
+}
+
+/// The shape of the power kernel for `count` powers of `bits` bits, the
+/// prices asked for at most `cap` of them (the Miller–Rabin wave cuts the
+/// batch, [`POW_WAVE`]; a batch on one ring rides whole).
+fn power_shape(bits: usize, count: usize, cap: usize) -> Option<Shape> {
+    let count = count.max(1).min(cap);
     let schoolbook = if bits >= WIDE_POW_BITS { shape::suggest(bits) } else { shape::suggest_pow(bits) };
     // the family where it was measured, and where its wave is the cheaper
     shape::suggest_nmul(bits)
         .filter(|_| bits >= NMUL_MIN_BITS)
-        .filter(|shape| nmul_ms(count, *shape) + ring_ms(count, bits, true) <= power_of(&KERNEL_POWER, bits) + ring_ms(count, bits, false))
+        .filter(|shape| nmul_ms(count, *shape) + ring_ms(count, bits, true) <= schoolbook_ms(count, bits))
         .or(schoolbook)
 }
 
@@ -334,8 +347,12 @@ fn pow_shape(bits: usize, count: usize) -> Option<Shape> {
 /// only as good elsewhere as the two speeds keep their ratio.
 const HOST_POWER: [(usize, f64); 12] =
     [(256, 0.012), (512, 0.065), (768, 0.183), (1000, 0.3179), (2000, 2.408), (3000, 7.37), (4000, 17.8), (5000, 33.3), (6000, 54.5), (8000, 132.3), (12000, 415.8), (24000, 3018.0)];
-const KERNEL_POWER: [(usize, f64); 13] = [
+const KERNEL_POWER: [(usize, f64); 15] = [
     (256, 0.147), (512, 0.49), (768, 1.18), (1000, 1.56), (2000, 6.0), (2500, 8.4), (3000, 15.2), (4000, 23.4), (5000, 33.0), (6000, 60.3), (8000, 128.8), (12000, 429.1), (24000, 2901.0),
+    // the schoolbook kernel's own waves at the transform family's sizes
+    // (`pow_bench`, PERF.md 9): 41 s at 49152, 123 s at 81884 — past 24000
+    // the powers grow faster than the old extrapolation had them
+    (49152, 41000.0), (81884, 123000.0),
 ];
 
 /// The time at `bits` bits from a table of times by size: a power of the
@@ -380,27 +397,59 @@ fn nmul_ring_ms(bits: usize) -> f64 {
 
 /// What a batch of `count` powers of `bits` bits takes on the GPU, the ring
 /// and the results included, in milliseconds: the kernel of the shape
-/// [`pow_shape`] takes, and the rings ([`ring_ms`]).  On the transform
-/// family the batch is timed wave by wave ([`nmul_ms`]).
+/// [`pow_shape`] takes, and the rings ([`ring_ms`]).  Both sides are timed
+/// wave by wave: the transform family's ([`nmul_ms`]) by its rings, the
+/// schoolbook kernel's by the waves the batch runs at the shape's capacity
+/// ([`schoolbook_capacity`]).
 fn gpu_ms(count: usize, bits: usize) -> f64 {
     let shape = pow_shape(bits, count);
     let nmul = shape.is_some_and(|shape| shape.family() == Some(shape::Family::Nmul));
-    let power = match shape {
-        Some(shape) if nmul => nmul_ms(count, shape),
-        _ => power_of(&KERNEL_POWER, bits),
+    let ms = match shape {
+        Some(shape) if nmul => nmul_ms(count, shape) + ring_ms(count, bits, true),
+        _ => schoolbook_ms(count, bits),
     };
-    power + ring_ms(count, bits, nmul) + 0.15
+    ms + 0.15
+}
+
+/// The instances one wave of the schoolbook power kernel holds at `bits`
+/// bits: the capacity of the shape `suggest`/`suggest_pow` picks there.
+/// `capacity_sweep` (monty-cuda's example) walked the sizes on this machine
+/// and printed the exact steps of the capacity wherever `suggest`'s shape
+/// changes; the anchor at or below `bits` stands for the sizes up to the
+/// next one.  A batch longer than a wave runs in as many waves, and the
+/// kernel's latency is paid for each ([`schoolbook_waves`]).
+const SCHOOLBOOK_CAPACITY: [(usize, usize); 15] = [
+    (2000, 8832), (3000, 6624), (4000, 4416), (6000, 3312), (8000, 2944), (12000, 1840), (16384, 1472),
+    (18000, 1472), (19472, 1104), (24592, 920), (30736, 736), (43024, 552), (49152, 460), (61456, 368), (86032, 276),
+];
+
+fn schoolbook_capacity(bits: usize) -> usize {
+    SCHOOLBOOK_CAPACITY.iter().rev().find(|&&(at, _)| at <= bits).map_or(8832, |&(_, cap)| cap)
+}
+
+/// The waves a schoolbook batch of `count` powers of `bits` bits runs in.
+fn schoolbook_waves(count: usize, bits: usize) -> f64 {
+    (count.max(1) as f64 / schoolbook_capacity(bits) as f64).ceil()
+}
+
+/// What the schoolbook kernel of a batch of `count` powers of `bits` bits
+/// takes, the rings included: the kernel's latency for each wave the batch
+/// runs ([`schoolbook_waves`]), and the rings ([`ring_ms`]).
+fn schoolbook_ms(count: usize, bits: usize) -> f64 {
+    schoolbook_waves(count, bits) * power_of(&KERNEL_POWER, bits) + ring_ms(count, bits, false)
 }
 
 /// What a batch of `count` powers that share one modulus takes on the GPU
 /// (the square roots'): one ring for the whole batch, whatever the count,
-/// its constants that of the one modulus.
+/// its constants that of the one modulus; the shape is the one the whole
+/// batch takes ([`shape_of_one_modulus`]), and the schoolbook kernel is
+/// paid for each of the batch's waves.
 fn gpu_ms_of_one_modulus(count: usize, bits: usize) -> f64 {
-    let shape = pow_shape(bits, count);
+    let shape = shape_of_one_modulus(bits, count);
     let nmul = shape.is_some_and(|shape| shape.family() == Some(shape::Family::Nmul));
     let power = match shape {
         Some(shape) if nmul => nmul_ms(count, shape),
-        _ => power_of(&KERNEL_POWER, bits),
+        _ => schoolbook_waves(count, bits) * power_of(&KERNEL_POWER, bits),
     };
     power + 0.9 + modulus_const_ms(bits, nmul) + 0.15
 }
@@ -617,16 +666,18 @@ impl GpuEngine {
         }
         let stream = &self.stream;
         let bits = moduli.iter().map(|m| m.bit_len()).max().expect("a batch");
-        let shape = pow_shape(bits, moduli.len()).ok_or(Error::ModulusTooLarge { bits, max_bits: self.device.max_bits() })?;
-        // the transform family computes modulo B^D - 1, and a modulus that
-        // shares a factor with it (one with a small factor) cannot go in
-        let transform = shape.family() == Some(shape::Family::Nmul);
         // the square roots' case: every power modulo the same n.  One ring,
-        // its constants once, the whole batch in one call, however long.
+        // its constants once, the whole batch in one call, however long; the
+        // shape is the one the whole batch takes, not the wave's ([`POW_WAVE`]
+        // is the Miller–Rabin wave, and the schoolbook kernel above its
+        // capacity runs in several waves).
         if moduli.iter().all(|m| m == &moduli[0]) {
+            let shape = shape_of_one_modulus(bits, moduli.len()).ok_or(Error::ModulusTooLarge { bits, max_bits: self.device.max_bits() })?;
             let ring = match self.device.ring(moduli[0].clone(), Some(shape)) {
                 Ok(ring) => ring,
-                Err(Error::TransformNotCoprime { .. }) if transform => {
+                // the transforms cannot compute with a modulus that shares a
+                // factor with B^D - 1: the host's power comes to the same
+                Err(Error::TransformNotCoprime { .. }) => {
                     return Ok((moduli.iter().zip(bases).zip(exponents))
                         .map(|((m, b), e)| host::pow_mod(b, e, m))
                         .collect());
@@ -637,6 +688,10 @@ impl GpuEngine {
             let r = ring.pow(stream, &a, exponents)?;
             return ring.to_ubig(stream, &r);
         }
+        let shape = pow_shape(bits, moduli.len()).ok_or(Error::ModulusTooLarge { bits, max_bits: self.device.max_bits() })?;
+        // the transform family computes modulo B^D - 1, and a modulus that
+        // shares a factor with it (one with a small factor) cannot go in
+        let transform = shape.family() == Some(shape::Family::Nmul);
         let mut out: Vec<Option<UBig>> = vec![None; moduli.len()];
         // the instances still to go up, in the order of the batch
         let mut pending: Vec<usize> = (0..moduli.len()).collect();
@@ -1084,6 +1139,25 @@ mod tests {
         // 16384 and 18500 bits, PERF.md 9)
         assert_eq!(gpu.power_batch(851, 22551, 24), 384);
         assert_eq!(gpu.power_batch(2000, 32768, 24), 384);
+    }
+
+    /// The schoolbook kernel's capacity by size, and the waves it cuts a
+    /// long batch into: cert52's square roots (930 roots of 47572 bits) ran
+    /// two schoolbook waves there where the transform family takes 11
+    /// rings, and the one-modulus batch rides the family now.
+    #[test]
+    fn the_schoolbook_capacity_by_size() {
+        assert_eq!(schoolbook_capacity(5000), 4416);
+        assert_eq!(schoolbook_capacity(16384), 1472);
+        // the transform family's sizes: 64 threads to 43004 bits, 128 above
+        assert_eq!(schoolbook_capacity(43008), 736);
+        assert_eq!(schoolbook_capacity(47572), 552);
+        assert_eq!(schoolbook_capacity(60000), 460);
+        assert_eq!(schoolbook_capacity(98200), 276);
+        assert_eq!(schoolbook_waves(931, 47572), 2.0);
+        assert_eq!(schoolbook_waves(384, 47572), 1.0);
+        let shape = shape_of_one_modulus(47572, 931).expect("a shape");
+        assert_eq!(shape.family(), Some(shape::Family::Nmul));
     }
 
     #[test]
