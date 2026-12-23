@@ -131,37 +131,45 @@ const SHAPE_CPU: [(f64, f64); 21] = [
 
 /// The time of a level of the top tenth of a proof, in milliseconds, by the
 /// bits of the proof (the same proofs; the first level is left out: its
-/// remainder tree takes the primorial whole, [`FIRST`]).
-const TOP_GPU: [(usize, f64); 8] = [(1000, 9.0), (2000, 30.0), (3000, 67.0), (4096, 103.0), (5000, 164.0), (6646, 315.0), (8192, 748.0), (10000, 1176.0)];
+/// remainder tree takes the primorial whole, [`FIRST`]; the 41007-bit point
+/// is the overnight run of 2026-12-23, 44.5 s a level of 30164 bits on the
+/// average).
+const TOP_GPU: [(usize, f64); 9] = [(1000, 9.0), (2000, 30.0), (3000, 67.0), (4096, 103.0), (5000, 164.0), (6646, 315.0), (8192, 748.0), (10000, 1176.0), (41007, 44504.1)];
 const TOP_CPU: [(usize, f64); 7] = [(1000, 9.0), (2000, 30.0), (3000, 80.0), (4096, 178.0), (5000, 388.0), (6646, 964.0), (8192, 2219.0)];
 
 /// What the first level takes beside a level of its size, in milliseconds, by
 /// the bits of the proof: its remainder tree takes the primorial whole, at
 /// the size of the number, once (the next levels reduce what is reduced
 /// already).  Small to 4096 bits, then steep: the primorial is the larger,
-/// the more bits a proof has.
-const FIRST: [(usize, f64); 8] = [(1000, 70.0), (2000, 92.0), (3000, 84.0), (4096, 60.0), (5000, 140.0), (6646, 390.0), (8192, 1750.0), (10000, 4060.0)];
+/// the more bits a proof has (41007 bits: 72.9 s, the overnight run of
+/// 2026-12-23).
+const FIRST: [(usize, f64); 9] = [(1000, 70.0), (2000, 92.0), (3000, 84.0), (4096, 60.0), (5000, 140.0), (6646, 390.0), (8192, 1750.0), (10000, 4060.0), (41007, 72946.0)];
 
 /// The pool of the proof (the class data of its discriminants), built before
 /// the descent on every thread there are ([`crate::disc::class_data`]), in
 /// milliseconds, by the bits of the proof: the sieve of the class numbers up
 /// to the bound of the discriminants, which grows with it as its 3/2 power
-/// ([`crate::params::dmax_bits`]), then the table.
-const POOL: [(usize, f64); 7] = [(1000, 9.5), (2000, 15.3), (3000, 306.0), (4096, 311.0), (8192, 1765.0), (12288, 11900.0), (22551, 32800.0)];
+/// ([`crate::params::dmax_bits`]), then the table (41007 bits: 425.3 s, the
+/// overnight run of 2026-12-23).
+const POOL: [(usize, f64); 8] = [(1000, 9.5), (2000, 15.3), (3000, 306.0), (4096, 311.0), (8192, 1765.0), (12288, 11900.0), (22551, 32800.0), (41007, 425340.8)];
 
 /// The bits a level takes off the number, on the average, by the bits of
-/// the number: the same proofs.
-const GAIN: [(usize, f64); 8] = [(64, 17.0), (128, 19.5), (256, 20.5), (512, 27.0), (1024, 30.5), (2048, 31.0), (4096, 34.0), (8192, 38.0)];
+/// the number: the same proofs (41007 bits: 42.8, the overnight run of
+/// 2026-12-23).
+const GAIN: [(usize, f64); 9] = [(64, 17.0), (128, 19.5), (256, 20.5), (512, 27.0), (1024, 30.5), (2048, 31.0), (4096, 34.0), (8192, 38.0), (41007, 42.8)];
 
 /// The order checks of the whole chain in one call of the GPU engine, in
-/// milliseconds, by the bits of the proof.
-const CHECKS: [(usize, f64); 8] = [(1000, 33.0), (2000, 100.0), (3000, 206.0), (4096, 485.0), (5000, 605.0), (6646, 1293.0), (8192, 2584.0), (10000, 4461.0)];
+/// milliseconds, by the bits of the proof (41007 bits: 712.7 s, the
+/// overnight run of 2026-12-23, one twist a level).
+const CHECKS: [(usize, f64); 9] = [(1000, 33.0), (2000, 100.0), (3000, 206.0), (4096, 485.0), (5000, 605.0), (6646, 1293.0), (8192, 2584.0), (10000, 4461.0), (41007, 712658.0)];
 
 /// The verification of the certificate on 24 threads, in milliseconds, by
 /// the bits of the proof.  Steeper than a scalar multiplication: the
 /// verifier builds the class data of the discriminants of the chain, and a
-/// large number's chain has the large ones.
-const VERIFY: [(usize, f64); 8] = [(1000, 6.0), (2000, 39.0), (3000, 135.0), (4096, 367.0), (5000, 774.0), (6646, 2194.0), (8192, 4232.0), (10000, 9500.0)];
+/// large number's chain has the large ones (16384 bits: 121.7 s, and
+/// 41007 bits: 2053.5 s — the overnight run of 2026-12-23; the growth
+/// flattens from 5.2 to 4.65 to the power of the bits).
+const VERIFY: [(usize, f64); 10] = [(1000, 6.0), (2000, 39.0), (3000, 135.0), (4096, 367.0), (5000, 774.0), (6646, 2194.0), (8192, 4232.0), (10000, 9500.0), (16384, 121650.0), (41007, 2051812.0)];
 
 /// The levels of the top that the model's rate counts for beside those the
 /// proof settled: light, so that the proof's own rate is the estimate's
