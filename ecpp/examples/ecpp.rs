@@ -60,13 +60,13 @@ use std::fmt::Write as _;
 use std::time::Instant;
 
 use dashu_base::BitTest as _;
-use dashu_ecpp::{descend, prove, prove_with_stats, verify_with_threads, Certificate, EngineChoice, Params, PrimoInfo, PrimoTimes, ProveOptions, ProofStats, Schedule, COMMIT, VERSION};
+use dashu_ecpp::{descend, prove, prove_with_stats, verify_timed, Certificate, EngineChoice, Params, PrimoInfo, PrimoTimes, ProveOptions, ProofStats, Schedule, COMMIT, VERSION};
 use dashu_int::UBig;
 
 const USAGE: &str = "usage:
   ecpp prove [--threads N] [--engine auto|cpu|gpu[N]] [--schedule auto|two-phase|alternating] [--seed S] [--tdivexp E] [--backtracks N] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] [--out FILE] NUMBER
   ecpp descend [--threads N] [--engine auto|cpu|gpu[N]] [--tdivexp E] [--backtracks N] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] NUMBER
-  ecpp verify [--threads N] FILE
+  ecpp verify [--threads N] [--log FILE] FILE
   ecpp is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--backtracks N] [--cache-dir DIR] NUMBER
   ecpp log FILE
   ecpp --version
@@ -341,8 +341,35 @@ fn main() {
                 std::process::exit(1);
             });
             let start = Instant::now();
-            match verify_with_threads(&certificate.n, &certificate, options.threads()) {
-                Ok(()) => eprintln!("ecpp: {} bits certified prime in {:.2?}", certificate.n.bit_len(), start.elapsed()),
+            let (result, timings) = verify_timed(&certificate.n, &certificate, options.threads());
+            // the per-step timings go to the file of --log, the lines the
+            // proof's log keeps; the terminal has the summary only
+            if let Some(log) = &options.log {
+                let written = std::fs::File::create(log)
+                    .map(|file| {
+                        use std::io::Write as _;
+                        let mut out = std::io::BufWriter::new(file);
+                        for timing in &timings {
+                            writeln!(out, "vstep={} kind={} bits={} ms={}", timing.index, timing.kind, timing.bits, timing.ms).ok();
+                        }
+                        writeln!(out, "steps={} ms={:.1}", timings.len(), start.elapsed().as_secs_f64() * 1e3).ok();
+                    })
+                    .unwrap_or_else(|error| usage(&format!("{log:?}: {error}")));
+                written
+            }
+            match result {
+                Ok(()) => {
+                    eprintln!("ecpp: {} bits certified prime in {:.2?}", certificate.n.bit_len(), start.elapsed());
+                    let ec = timings.iter().filter(|t| t.kind == "ec").count();
+                    let n1 = timings.iter().filter(|t| t.kind == "n-1").count();
+                    let np1 = timings.iter().filter(|t| t.kind == "n+1").count();
+                    if let Some(slowest) = timings.iter().max_by_key(|t| t.ms) {
+                        eprintln!(
+                            "ecpp: the steps: ec={ec} n-1={n1} n+1={np1}; the slowest: step {} of {} bits in {} ms",
+                            slowest.index, slowest.bits, slowest.ms
+                        );
+                    }
+                }
                 Err(error) => {
                     eprintln!("ecpp: {error}");
                     std::process::exit(1);

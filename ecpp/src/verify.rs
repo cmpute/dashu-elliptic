@@ -54,6 +54,7 @@ use crate::cert::{Certificate, Curve, Step};
 use crate::error::VerifyError;
 use crate::nt::lucas::lucas_v;
 use crate::point::{Curve as JacobianCurve, Order};
+use std::time::Instant;
 
 /// Checks that the certificate proves that `n` is prime.
 ///
@@ -66,6 +67,44 @@ pub fn verify(n: &UBig, cert: &Certificate) -> Result<(), VerifyError> {
 /// [`verify`] with the steps checked on `threads` threads, which matters for
 /// certificates of many thousands of bits.  The result is the same.
 pub fn verify_with_threads(n: &UBig, cert: &Certificate, threads: usize) -> Result<(), VerifyError> {
+    verify_timed(n, cert, threads).0
+}
+
+/// The wall time of one step's check: the step's index in the certificate,
+/// the kind of the step, the bits of the number it checks, and the time the
+/// check took (a thread's wall time when the steps run in parallel, so the
+/// sum over the steps is the verification on many cores).
+#[derive(Clone, Debug)]
+pub struct StepTiming {
+    pub index: usize,
+    pub kind: &'static str,
+    pub bits: usize,
+    pub ms: u64,
+}
+
+fn kind_of(step: &Step) -> &'static str {
+    match step {
+        Step::Ec { .. } => "ec",
+        Step::N1 { .. } => "n-1",
+        Step::NPlus1 { .. } => "n+1",
+    }
+}
+
+/// [`verify_with_threads`] with the wall time of every step's check, for the
+/// log and the profiling of long verifications.
+pub fn verify_timed(n: &UBig, cert: &Certificate, threads: usize) -> (Result<(), VerifyError>, Vec<StepTiming>) {
+    let mut timings = Vec::new();
+    let result = verify_timed_inner(n, cert, threads, &mut timings);
+    (result, timings)
+}
+
+fn verify_timed_inner(n: &UBig, cert: &Certificate, threads: usize, timings: &mut Vec<StepTiming>) -> Result<(), VerifyError> {
+    let timed = |index: usize, number: &UBig, step: &Step| {
+        let start = Instant::now();
+        let next = check_step(index, number, step);
+        let timing = StepTiming { index, kind: kind_of(step), bits: number.bit_len(), ms: start.elapsed().as_millis() as u64 };
+        (next, timing)
+    };
     if *n != cert.n {
         return Err(VerifyError::Chain { step: 0 });
     }
@@ -77,11 +116,12 @@ pub fn verify_with_threads(n: &UBig, cert: &Certificate, threads: usize) -> Resu
         // each number of the chain follows from the step above alone, without any
         // point arithmetic, so the steps hold or fail independently of each other
         if let Some(numbers) = cert.chain() {
-            let checks = crate::par::map(cert.steps.len(), threads, |index| {
-                check_step(index, &numbers[index], &cert.steps[index])
+            let checks: Vec<(Result<UBig, VerifyError>, StepTiming)> = crate::par::map(cert.steps.len(), threads, |index| {
+                timed(index, &numbers[index], &cert.steps[index])
             });
+            timings.extend(checks.iter().map(|(_, timing)| timing.clone()));
             // the failure of the first step that fails, as the serial verification reports it
-            if let Some(index) = checks.iter().position(Result::is_err) {
+            if let Some(index) = checks.iter().position(|(next, _)| next.is_err()) {
                 return check_step(index, &numbers[index], &cert.steps[index]).map(|_| ());
             }
             return endpoint(numbers.last().expect("nonempty"));
@@ -89,7 +129,9 @@ pub fn verify_with_threads(n: &UBig, cert: &Certificate, threads: usize) -> Resu
     }
     let mut current = n.clone();
     for (index, step) in cert.steps.iter().enumerate() {
-        current = check_step(index, &current, step)?;
+        let (next, timing) = timed(index, &current, step);
+        timings.push(timing);
+        current = next?;
     }
     endpoint(&current)
 }

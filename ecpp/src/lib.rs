@@ -83,4 +83,4 @@ pub use progress::{Choice, Journal, Progress, ProgressLevel};
 pub use prove::{descend, is_prime, prove, prove_with_stats, Params, ProveOptions, ProofStats, Schedule, ALTERNATE_BITS};
 pub use rng::Rng;
 pub use scan::{cornacchia, shape, Candidate, Pool, PoolData, Primorial, Scan, Shape};
-pub use verify::{verify, verify_with_threads};
+pub use verify::{verify, verify_timed, verify_with_threads};

@@ -115,6 +115,12 @@ struct State {
     work: [f64; 2],
     /// The order checks: their instances and their time in milliseconds.
     checks: (usize, f64),
+    /// The verified steps by kind: the elliptic curves, the N-1 and the N+1
+    /// steps ([`crate::verify`]).
+    vsteps: [usize; 3],
+    /// The slowest verified step: its wall time in milliseconds and the bits
+    /// of the number it checked.
+    vstep_max: (f64, usize),
     /// The levels whose realisation failed.
     failures: usize,
     /// The levels the pool was enlarged at.
@@ -167,6 +173,8 @@ fn deaf() -> State {
         drops: 0,
         work: [0.0; 2],
         checks: (0, 0.0),
+        vsteps: [0; 3],
+        vstep_max: (0.0, 0),
         failures: 0,
         enlarged: 0,
         enlarged_since: Duration::ZERO,
@@ -415,7 +423,25 @@ impl Reporter {
         let mut state = self.state();
         Self::turn(&mut state, Instant::now());
         Self::write(&mut state, self.shared.start, &format!("verify={steps} verify_ms={:.1}", ms(took)));
-        self.draw(&mut state, true);
+    self.draw(&mut state, true);
+    }
+
+    /// The wall time of every step's verification, for the profiling of long
+    /// verifications: a line a step, and the splits the summary line keeps.
+    pub(crate) fn verify_steps(&self, timings: &[crate::verify::StepTiming]) {
+        let mut state = self.state();
+        for timing in timings {
+            let kind = match timing.kind {
+                "ec" => 0usize,
+                "n-1" => 1,
+                _ => 2,
+            };
+            state.vsteps[kind] += 1;
+            if timing.ms as f64 > state.vstep_max.0 {
+                state.vstep_max = (timing.ms as f64, timing.bits);
+            }
+            Self::write(&mut state, self.shared.start, &format!("vstep={} kind={} bits={} ms={}", timing.index, timing.kind, timing.bits, timing.ms));
+        }
     }
 
     /// The proof is over: the terminal line becomes its summary (with the
@@ -466,7 +492,17 @@ impl Reporter {
             state.checks.1,
             state.failures
         );
-        let verify = format!("verify_ms={:.0} outside_ms={:.0} total_ms={:.0} outcome={outcome}", ms(state.took[2]), ms(outside), ms(total));
+        let verify = format!(
+            "verify_ms={:.0} outside_ms={:.0} total_ms={:.0} outcome={outcome} vsteps_ec={} vsteps_n1={} vsteps_np1={} vstep_ms_max={:.0} vstep_bits_max={}",
+            ms(state.took[2]),
+            ms(outside),
+            ms(total),
+            state.vsteps[0],
+            state.vsteps[1],
+            state.vsteps[2],
+            state.vstep_max.0,
+            state.vstep_max.1
+        );
         Self::write(&mut state, self.shared.start, "# summary");
         Self::write(&mut state, self.shared.start, &descent);
         Self::write(&mut state, self.shared.start, &lost);
