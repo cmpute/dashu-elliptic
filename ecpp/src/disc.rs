@@ -523,11 +523,13 @@ pub(crate) fn kummer_used(d: &Disc, veven: bool, bits: usize, nmodp2: Option<&[u
 /// tower has the smallest prime factor of the class number for its degree:
 /// it is always by its powers.
 pub fn cost(d: &Disc, veven: bool, bits: usize, cached: Option<bool>, nmodp2: Option<&[u64; 4]>) -> f64 {
-    // the twists are tried in turn: 6 for D = -3, 4 for D = -4, 2 else; a
-    // full scalar multiplication each, the last one in half of the cases
+    // the twists are tried in turn: 2 for an ordinary D, a full scalar
+    // multiplication and the second one in half of the cases.  For D = -3
+    // and -4 the characters predict the twist first (the realisation
+    // measured no fallbacks at 22551 to 41007 bits): one scalar
+    // multiplication, no tries
     let mut cost = match d.d {
-        -3 => 1.0 + 3.5,
-        -4 => 1.0 + 2.5,
+        -3 | -4 => 1.0,
         _ => 1.5,
     };
     if d.h == 1 {
@@ -1127,10 +1129,10 @@ mod tests {
 
     #[test]
     fn costs() {
-        // h = 1: only the twists
+        // h = 1: only the twists, and the characters predict those of -3 and -4
         assert_eq!(cost(&Disc::describe(-7), false, 4096, None, None), 1.5);
-        assert_eq!(cost(&Disc::describe(-3), false, 4096, None, None), 4.5);
-        assert_eq!(cost(&Disc::describe(-4), false, 4096, None, None), 3.5);
+        assert_eq!(cost(&Disc::describe(-3), false, 4096, None, None), 1.0);
+        assert_eq!(cost(&Disc::describe(-4), false, 4096, None, None), 1.0);
         let at = |bits: usize| scalar_multiplication(bits);
         let average = |h: u32, twists: f64| skeleton(h, 0, twists, 4096, None, false);
 
