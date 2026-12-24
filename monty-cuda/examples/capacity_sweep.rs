@@ -12,6 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let dev = Device::new(device)?;
+    let s = dev.default_stream();
     let mut rng_val = 0x5EEDu64;
     let mut next = || {
         rng_val ^= rng_val << 13;
@@ -80,6 +81,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some((s, cap)) = last {
         println!("    ({first_bits}, {cap}), // {s:?} holds {} bits", s.max_bits());
+    }
+    // the powers at the opened lg = 12 digit sizes: the kernel's wall time
+    // per wave at 46620-bit operands (the band the smaller digits reopen),
+    // the anchors the pricing needs
+    let counts = [64usize, 92, 184];
+    for b in 12u32..=15 {
+        let shape = Shape::nmul(12, b);
+        let mut moduli: Vec<UBig> = (0..counts[counts.len() - 1]).map(|_| odd(46620)).collect();
+        moduli.retain(|m| shape.nmul_coprime(m));
+        let ring = loop {
+            match dev.ring_per_modulus(&moduli, Some(shape)) {
+                Ok(ring) => break ring,
+                Err(dashu_monty_cuda::Error::BatchTooLarge { max, .. }) => {
+                    moduli.truncate(max);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let exps: Vec<UBig> = moduli.iter().map(|m| m - UBig::ONE).collect();
+        let bases = vec![UBig::from(2u8); moduli.len()];
+        let a = ring.from_ubig(&s, &bases)?;
+        let mut best = f64::INFINITY;
+        for _ in 0..2 {
+            let at = std::time::Instant::now();
+            let r = ring.pow(&s, &a, &exps)?;
+            let _ = ring.to_ubig(&s, &r)?;
+            best = best.min(at.elapsed().as_secs_f64());
+        }
+        println!(
+            "pow n12:{b} x {} of 46620 bits: {:.2} s (capacity {})",
+            moduli.len(),
+            best,
+            ring.capacity()
+        );
     }
     Ok(())
 }

@@ -445,6 +445,49 @@ fn nmul_with_repeated_moduli() {
     check_per_modulus(&dev, &s, &mut rng, shape, &moduli);
 }
 
+/// The opened digit sizes of lg = 12 (b = 12 to 15): the arithmetic and the
+/// powers agree with the host at the band's operand sizes -- a full-width
+/// modulus is the worst case of the quotient estimates, and the full-size
+/// exponents the longest chains of powers.
+#[test]
+fn nmul_at_the_band() {
+    let Some(dev) = device() else { return };
+    let s = dev.default_stream();
+    let mut rng = Rng::new(67);
+    for b in 12u32..=15 {
+        let shape = Shape::nmul(12, b);
+        let full = shape.max_bits();
+        let moduli = [
+            odd_modulus(&mut rng, full, shape),
+            odd_modulus(&mut rng, full * 3 / 4, shape),
+            odd_modulus(&mut rng, 1000, shape),
+            odd_modulus(&mut rng, full / 2, shape),
+        ];
+        let ring = dev.ring_per_modulus(&moduli, Some(shape)).expect("ring");
+        let count = 2 * moduli.len() + 3;
+        let len = count.min(ring.capacity()).max(moduli.len());
+        let of = |i: usize| &moduli[i % moduli.len()];
+        let xs: Vec<UBig> = (0..len).map(|i| rng.below(of(i))).collect();
+        let ys: Vec<UBig> = (0..len).map(|i| rng.below(of(i))).collect();
+        let a = ring.from_ubig(&s, &xs).expect("upload");
+        let b = ring.from_ubig(&s, &ys).expect("upload");
+        check(
+            &ring,
+            &s,
+            ring.mul(&s, &a, &b),
+            2,
+            Some(Level::Lazy2),
+            &|i| &xs[i] * &ys[i],
+            "mul, the band",
+        );
+        let exps: Vec<UBig> = (0..len).map(|i| rng.ubig(96 + i % 64)).collect();
+        check_pow(&ring, &s, &a, &exps, &xs, "pow, the band");
+        // the full-size exponents: the longest chains the shape runs
+        let exps_full: Vec<UBig> = (0..len).map(|_| rng.below_pow2(full - 16)).collect();
+        check_pow(&ring, &s, &a, &exps_full, &xs, "pow of full exponents, the band");
+    }
+}
+
 #[test]
 fn nmul_errors() {
     let Some(dev) = device() else {

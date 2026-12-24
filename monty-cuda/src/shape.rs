@@ -27,9 +27,19 @@ pub const SPARE_BITS: usize = 4;
 pub const NMUL_SPARE_BITS: usize = 10;
 
 /// The digit bits a transform of length 2^`lg` takes (`b`), from lg + 4 to
-/// (53 - lg) / 2 (`NM_BMIN`, `NM_BMAX` in kernels/gpu_nmul.cuh).
+/// (53 - lg) / 2 (`NM_BMIN`, `NM_BMAX` in kernels/gpu_nmul.cuh) -- except
+/// at lg = 12, where the range opens down to 12: the band 43008-65500 bits
+/// has no shape between lg = 11's ceiling (2048 x 21 = 43008) and
+/// 4096 x 16 = 65536, and a number of 43008-49142 bits pads to a 65536-bit
+/// width, 25-40% of the kernel's work wasted (measured on a 46620-bit
+/// certificate: the GPU busy 77% of a ~19 h proof).  The kernels take b at
+/// run time and the bounds argue in whole bits -- the margin of
+/// B^D >= 2^10 N is additive and the mantissa bound (53 - lg) / 2 is far
+/// away -- so the agreement suites, which run every compiled shape against
+/// the host, are the arbiters of the smaller digits.
 pub fn nmul_b_range(lg: u32) -> std::ops::RangeInclusive<u32> {
-    lg + 4..=(53 - lg) / 2
+    let bmin = if lg >= 12 { 12 } else { lg + 4 };
+    bmin..=(53 - lg) / 2
 }
 
 /// Threads per instance (1, 2, …, 32, 64 or 128) and limbs per thread.
@@ -673,7 +683,8 @@ mod tests {
                 assert!((1..=4).contains(&pow_window(s).unwrap()), "{s}");
             }
             // digit sizes outside the range have no kernels
-            assert!(!is_compiled(Shape::nmul(lg, lg + 3)));
+            let bmin = if lg >= 12 { 12 } else { lg + 4 };
+            assert!(!is_compiled(Shape::nmul(lg, bmin - 1)));
             assert!(!is_compiled(Shape::nmul(lg, (53 - lg) / 2 + 1)));
         }
         assert!(all.windows(2).all(|w| w[0] < w[1]));
@@ -713,9 +724,10 @@ mod tests {
                 }
             }
         }
-        // the default build: LG 10 to 12, 14300 to 81884 bits
+        // the default build: LG 10 to 12, 14300 to 81884 bits; the lg = 12
+        // digit sizes open down to 12 for the 43008-65500-bit band
         if lgs == [10, 11, 12] {
-            assert_eq!(all.len(), 8 + 7 + 5);
+            assert_eq!(all.len(), 8 + 7 + 9);
             assert_eq!(nmul_max_bits(), 81884);
             assert_eq!(Shape::nmul(10, 14).max_bits(), 14300);
             assert_eq!(suggest_nmul(16348), Some(Shape::nmul(10, 16)));
