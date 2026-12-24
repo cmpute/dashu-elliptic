@@ -677,6 +677,7 @@ fn proof_within(
             let certificate = Certificate { n: n.clone(), steps, discriminants };
             // never return a certificate that does not verify
             reporter.phase(Phase::Verify);
+            reporter.verify_begin(certificate.steps.len());
             let verifying = Instant::now();
             let verified = verify_timed_with(n, &certificate, threads, &|timing, done, total| {
                 reporter.verify_step(timing, done, total);

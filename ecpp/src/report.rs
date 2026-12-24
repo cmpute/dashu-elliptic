@@ -426,6 +426,14 @@ impl Reporter {
     self.draw(&mut state, true);
     }
 
+    /// The verification is starting: `total` steps to check, the first ones
+    /// of which are the largest of the certificate and take minutes to
+    /// return.
+    pub(crate) fn verify_begin(&self, total: usize) {
+        let mut state = self.state();
+        Self::write(&mut state, self.shared.start, &format!("vbegin={total}"));
+    }
+
     /// A step's check has returned: its timing goes into the log as it
     /// happens (the verification of a long certificate takes minutes, and
     /// the line is its progress), with the splits the summary line keeps.
