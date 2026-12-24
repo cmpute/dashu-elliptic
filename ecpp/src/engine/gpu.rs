@@ -1223,4 +1223,40 @@ mod tests {
         assert!(!engine(&EngineChoice::Cpu, 65536).expect("the CPU").batches());
         assert_eq!(GpuEngine::new(0).expect("the GPU").name().expect("a name"), GpuEngine::new(0).expect("the GPU").name().expect("a name"));
     }
+
+    /// The verification of a real certificate rides the engine's batches of
+    /// order checks, and says what the host's verification says -- a step
+    /// the engine cannot give a verdict for included (a tampered abscissa
+    /// passes the certificate's arithmetic and fails the order check).
+    #[test]
+    fn the_verify_rides_the_batches() {
+        let Some(gpu) = gpu() else { return };
+        let device = std::env::var("DASHU_ECPP_TEST_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let mut rng = Rng::from_seed(41);
+        let n = crate::point::tests::prime(&mut rng, 512);
+        let mut options = crate::ProveOptions::default();
+        options.engine = EngineChoice::Gpu { ordinal: device };
+        options.threads = Some(8);
+        let (certificate, _) = crate::prove_with_stats(&n, &options).expect("a proof");
+        assert!(certificate.steps.len() >= 16, "{} steps", certificate.steps.len());
+        let on_step = |_: &crate::verify::StepTiming, _: usize, _: usize| {};
+        assert!(crate::verify::verify_timed(&n, &certificate, 8).0.is_ok());
+        assert!(crate::verify::verify_timed_in(&n, &certificate, 8, Some(&gpu), &on_step).0.is_ok());
+        // a tampered cofactor: the certificate's arithmetic says no
+        let mut bad = certificate.clone();
+        match &mut bad.steps[2] {
+            crate::cert::Step::Ec { s, .. } => *s *= UBig::from(2u8),
+            _ => unreachable!("an elliptic-curve chain"),
+        }
+        assert!(crate::verify::verify_timed(&n, &bad, 8).0.is_err());
+        assert!(crate::verify::verify_timed_in(&n, &bad, 8, Some(&gpu), &on_step).0.is_err());
+        // a tampered abscissa: the arithmetic is fine, the order check fails
+        let mut bad = certificate.clone();
+        match &mut bad.steps[2] {
+            crate::cert::Step::Ec { t, .. } => *t += UBig::ONE,
+            _ => unreachable!("an elliptic-curve chain"),
+        }
+        assert!(crate::verify::verify_timed(&n, &bad, 8).0.is_err());
+        assert!(crate::verify::verify_timed_in(&n, &bad, 8, Some(&gpu), &on_step).0.is_err());
+    }
 }

@@ -72,11 +72,31 @@ fn main() {
     }
 }
 
-/// A random prime with `bits` bits, the three top bits set.
+/// A random prime with `bits` bits, the three top bits set.  The small
+/// factors are tried first: a BPSW of a candidate is dear at the large
+/// sizes, and a random odd number is prime once in hundreds of them.
 fn random_prime(rng: &mut Rng, bits: usize) -> UBig {
+    // the primes below 2000, by the sieve of Eratosthenes
+    let primes: Vec<UBig> = {
+        let limit = 2000usize;
+        let mut sieve = vec![true; limit];
+        let mut primes = Vec::new();
+        for p in 2..limit {
+            if sieve[p] {
+                primes.push(UBig::from(p as u32));
+                for multiple in (p * p..limit).step_by(p) {
+                    sieve[multiple] = false;
+                }
+            }
+        }
+        primes
+    };
     let top = UBig::ONE << (bits - 2);
     loop {
         let candidate = (rng.next_below(&top) << 2usize) | (&top << 1usize) | &top | UBig::ONE;
+        if !primes.iter().all(|p| (&candidate % p) != UBig::ZERO) {
+            continue;
+        }
         if dashu_ntheory::is_probable_prime(&candidate) {
             assert_eq!(candidate.bit_len(), bits);
             return candidate;
