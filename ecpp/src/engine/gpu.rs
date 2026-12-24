@@ -1250,10 +1250,14 @@ mod tests {
         }
         assert!(crate::verify::verify_timed(&n, &bad, 8).0.is_err());
         assert!(crate::verify::verify_timed_in(&n, &bad, 8, Some(&gpu), &on_step).0.is_err());
-        // a tampered abscissa: the arithmetic is fine, the order check fails
+        // a tampered trace: the order is no longer a multiple of S, and the
+        // certificate's arithmetic says no on both engines.  (The abscissa t
+        // is free -- tampering it mostly produces still-valid certificates,
+        // the twist by the new l being the certified class or its partner
+        // -- so it makes no test.)
         let mut bad = certificate.clone();
         match &mut bad.steps[2] {
-            crate::cert::Step::Ec { t, .. } => *t += UBig::ONE,
+            crate::cert::Step::Ec { w, .. } => *w += IBig::ONE,
             _ => unreachable!("an elliptic-curve chain"),
         }
         assert!(crate::verify::verify_timed(&n, &bad, 8).0.is_err());
