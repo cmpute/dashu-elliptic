@@ -438,7 +438,9 @@ impl Reporter {
     /// happens (the verification of a long certificate takes minutes, and
     /// the line is its progress), with the splits the summary line keeps.
     /// The steps run in parallel: the lines come in no order, `index` has
-    /// the step's place in the certificate.
+    /// the step's place in the certificate.  A step the engine checked in a
+    /// batch carries the batch's wall time, the batch being the unit the
+    /// engine's checks are timed in.
     pub(crate) fn verify_step(&self, timing: &crate::verify::StepTiming, done: usize, total: usize) {
         let mut state = self.state();
         let kind = match timing.kind {

@@ -51,6 +51,7 @@ use dashu_int::{IBig, UBig};
 use num_modular::ModularSymbols as _;
 
 use crate::cert::{Certificate, Curve, Step};
+use crate::engine::{Engine, PointJob, PointOutcome, Twist};
 use crate::error::VerifyError;
 use crate::nt::lucas::lucas_v;
 use crate::point::{Curve as JacobianCurve, Order};
@@ -105,8 +106,23 @@ pub fn verify_timed_with(
     threads: usize,
     on_step: &(dyn Fn(&StepTiming, usize, usize) + Sync),
 ) -> (Result<(), VerifyError>, Vec<StepTiming>) {
+    verify_timed_in(n, cert, threads, None, on_step)
+}
+
+/// [`verify_timed_with`], with the elliptic-curve steps of a long
+/// certificate riding the engine's batches of order checks when the engine
+/// runs them together: they are the descent's own order checks, on the
+/// certificate's curves.  A step the batch cannot give a verdict for falls
+/// back to the check by hand, whose verdicts are the same.
+pub fn verify_timed_in(
+    n: &UBig,
+    cert: &Certificate,
+    threads: usize,
+    engine: Option<&dyn Engine>,
+    on_step: &(dyn Fn(&StepTiming, usize, usize) + Sync),
+) -> (Result<(), VerifyError>, Vec<StepTiming>) {
     let mut timings = Vec::new();
-    let result = verify_timed_inner(n, cert, threads, &mut timings, on_step);
+    let result = verify_timed_inner(n, cert, threads, &mut timings, engine, on_step);
     (result, timings)
 }
 
@@ -115,6 +131,7 @@ fn verify_timed_inner(
     cert: &Certificate,
     threads: usize,
     timings: &mut Vec<StepTiming>,
+    engine: Option<&dyn Engine>,
     on_step: &(dyn Fn(&StepTiming, usize, usize) + Sync),
 ) -> Result<(), VerifyError> {
     let timed = |index: usize, number: &UBig, step: &Step| {
@@ -129,6 +146,13 @@ fn verify_timed_inner(
     // the chain ends in a prime below 2^64; for n itself below 2^64 the certificate is empty
     if cert.steps.is_empty() {
         return endpoint(n);
+    }
+    // the elliptic-curve steps of a long certificate ride the engine's
+    // batches when it runs them together
+    if let Some(engine) = engine.filter(|engine| engine.batches() && cert.steps.len() >= 16) {
+        if let Some(result) = batched_steps(n, cert, timings, on_step, engine) {
+            return result;
+        }
     }
     if threads > 1 {
         // each number of the chain follows from the step above alone, without any
@@ -187,8 +211,20 @@ fn q_large_enough(n: &UBig, q: &UBig) -> bool {
     root > UBig::ONE && (root - UBig::ONE).pow(4) > *n
 }
 
-/// An elliptic curve step; returns q.
-fn elliptic_curve(index: usize, n: &UBig, s: &UBig, w: &IBig, curve: &Curve, t: &UBig) -> Result<UBig, VerifyError> {
+/// The arithmetic of an elliptic-curve step that does not involve the
+/// point: the order and its divisibility by S, Hasse, the sizes, and the
+/// nonsingularity of the twisted curve.  The engine's order checks do not
+/// redo these, so a verification that rides them runs this first, and
+/// returns the curve as an order-check job for the engine.  (This is
+/// [`elliptic_curve`] without its last part.)
+fn elliptic_precheck(
+    index: usize,
+    n: &UBig,
+    s: &UBig,
+    w: &IBig,
+    curve: &Curve,
+    t: &UBig,
+) -> Result<(UBig, UBig, Twist), VerifyError> {
     let check = |condition: bool, reason: &'static str| -> Result<(), VerifyError> {
         if condition {
             Ok(())
@@ -206,7 +242,7 @@ fn elliptic_curve(index: usize, n: &UBig, s: &UBig, w: &IBig, curve: &Curve, t: 
     // Hasse: |w| <= 2 sqrt(n)
     check(w * w <= n.as_ibig() * 4, "|W| is above 2 sqrt(n)")?;
     let order = order.unsigned_abs();
-    let (q, remainder) = order.div_rem(s);
+    let (q, remainder) = (&order).div_rem(s);
     check(remainder.is_zero(), "n + 1 - W is not a multiple of S")?;
     check(q > UBig::ONE, "q is not above 1")?;
     check(q_large_enough(n, &q), "q is not above (n^(1/4) + 1)^2")?;
@@ -214,17 +250,31 @@ fn elliptic_curve(index: usize, n: &UBig, s: &UBig, w: &IBig, curve: &Curve, t: 
     // the curve: the base curve twisted by l = t^3 + a t + b
     let ring = MontgomeryRepr::new(n.clone());
     let (a, b) = curve.coefficients();
-    let (a, b, t) = (ring.reduce(a), ring.reduce(b), ring.reduce(t.clone()));
-    let l = &(t.sqr() * &t) + &(&a * &t) + &b;
+    let (am, bm, tr) = (ring.reduce(a.clone()), ring.reduce(b.clone()), ring.reduce(t.clone()));
+    let l = &(tr.sqr() * &tr) + &(&am * &tr) + &bm;
     check(!l.is_zero(), "T^3 + aT + b is zero modulo n")?;
     let (l2, l3) = (l.sqr(), l.sqr() * &l);
-    let (a, b) = (&a * &l2, &b * &l3);
+    let (am, bm) = (&am * &l2, &bm * &l3);
     // the curve must be nonsingular modulo every prime factor of n:
     // gcd(4a^3 + 27b^2, n) = 1
     let four = ring.reduce(4u8);
     let twenty_seven = ring.reduce(27u8);
-    let discriminant = a.sqr() * &a * &four + b.sqr() * &twenty_seven;
+    let discriminant = am.sqr() * &am * &four + bm.sqr() * &twenty_seven;
     check(Gcd::gcd(&discriminant.residue(), n).is_one(), "the curve is singular modulo a factor of n")?;
+    Ok((order, q, Twist { a: a, b: b, t: t.clone() }))
+}
+
+/// An elliptic curve step; returns q.
+fn elliptic_curve(index: usize, n: &UBig, s: &UBig, w: &IBig, curve: &Curve, t: &UBig) -> Result<UBig, VerifyError> {
+    let (_order, q, _twist) = elliptic_precheck(index, n, s, w, curve, t)?;
+
+    // the curve: the base curve twisted by l = t^3 + a t + b
+    let ring = MontgomeryRepr::new(n.clone());
+    let (a, b) = curve.coefficients();
+    let (a, b, t) = (ring.reduce(a), ring.reduce(b), ring.reduce(t.clone()));
+    let l = &(t.sqr() * &t) + &(&a * &t) + &b;
+    let (l2, l3) = (l.sqr(), l.sqr() * &l);
+    let (a, _b) = (&a * &l2, &b * &l3);
 
     // P = (t l, l^2); S P must not be O, and q (S P) must be O
     let curve = JacobianCurve::new(&ring, a);
@@ -616,5 +666,101 @@ mod tests {
             }
         }
         found.expect("a curve with points of the three kinds");
+    }
+}
+
+/// The elliptic-curve steps of a long certificate, as one batch of the
+/// engine's order checks: the certificate's arithmetic runs here first (the
+/// engine's checks do not redo it), the steps that pass ride the engine,
+/// and the steps without an engine verdict are checked by hand.  The
+/// timings are the wall time each step's check took -- the steps of a batch
+/// share theirs --, and `None` when the engine could not take the batch, so
+/// that the caller checks by hand.
+fn batched_steps(
+    n: &UBig,
+    cert: &Certificate,
+    timings: &mut Vec<StepTiming>,
+    on_step: &(dyn Fn(&StepTiming, usize, usize) + Sync),
+    engine: &dyn Engine,
+) -> Option<Result<(), VerifyError>> {
+    let Some(numbers) = cert.chain() else { return None };
+    let mut started: Vec<Instant> = vec![Instant::now(); cert.steps.len()];
+    let mut host_ms: Vec<Option<u64>> = vec![None; cert.steps.len()];
+
+    // the host arithmetic, and the jobs for the engine
+    let mut results: Vec<Option<Result<UBig, VerifyError>>> = vec![None; cert.steps.len()];
+    let (mut orders, mut qs, mut twists): (Vec<UBig>, Vec<UBig>, Vec<Twist>) = (Vec::new(), Vec::new(), Vec::new());
+    let mut job_of: Vec<usize> = Vec::new();
+    for (index, (step, number)) in cert.steps.iter().zip(&numbers).enumerate() {
+        started[index] = Instant::now();
+        match step {
+            Step::Ec { s, w, curve, t } => match elliptic_precheck(index, number, s, w, curve, t) {
+                Err(failure) => {
+                    host_ms[index] = Some(started[index].elapsed().as_millis() as u64);
+                    results[index] = Some(Err(failure));
+                }
+                Ok((order, q, twist)) => {
+                    orders.push(order);
+                    qs.push(q.clone());
+                    twists.push(twist);
+                    job_of.push(index);
+                }
+            },
+            other => {
+                let (next, ms) = {
+                    let start = Instant::now();
+                    (check_step(index, number, other), start.elapsed().as_millis() as u64)
+                };
+                host_ms[index] = Some(ms);
+                results[index] = Some(next);
+            }
+        }
+    }
+    let mut jobs: Vec<PointJob<'_>> = Vec::new();
+    for (slot, twist) in twists.into_iter().enumerate() {
+        let index = job_of[slot];
+        jobs.push(PointJob { modulus: &numbers[index], twists: vec![twist], m: &orders[slot], q: &qs[slot] });
+    }
+
+    // the engine's order checks, all the jobs in one call
+    let batch_started = Instant::now();
+    let mut rngs: Vec<crate::rng::Rng> = (0..jobs.len()).map(|i| crate::rng::Rng::from_seed(0x5EED_5EED + i as u64)).collect();
+    let Ok(outcomes) = engine.check_orders(&jobs, &mut rngs) else { return None };
+    for (slot, outcome) in outcomes.into_iter().enumerate() {
+        let index = job_of[slot];
+        results[index] = Some(match outcome {
+            PointOutcome::Found(_) => Ok(qs[slot].clone()),
+            PointOutcome::Composite(_) => Err(failure(index, "a denominator is not invertible modulo n")),
+            // no verdict of its own: the check by hand says which
+            // condition of the step fails
+            PointOutcome::WrongOrder => match &cert.steps[index] {
+                Step::Ec { s, w, curve, t } => elliptic_curve(index, &numbers[index], s, w, curve, t),
+                other => check_step(index, &numbers[index], other),
+            },
+        });
+    }
+    let batch_ms = batch_started.elapsed().as_millis() as u64;
+
+    // the timings and the progress, in the order of the steps: the steps of
+    // a batch share the batch's wall time, the rest have their own
+    let gpu_of: std::collections::HashSet<usize> = job_of.iter().copied().collect();
+    for (index, (step, number)) in cert.steps.iter().zip(&numbers).enumerate() {
+        let ms = match gpu_of.contains(&index) {
+            true => batch_ms,
+            false => host_ms[index].expect("a step resolved by hand has its time"),
+        };
+        let timing = StepTiming { index, kind: kind_of(step), bits: number.bit_len(), ms };
+        on_step(&timing, index + 1, cert.steps.len());
+        timings.push(timing);
+    }
+
+    // the failure of the first step that fails, as the serial verification reports it
+    if let Some(index) = results.iter().position(|r| r.as_ref().is_some_and(|r| r.is_err())) {
+        let error = results[index].clone().expect("a result").unwrap_err();
+        return Some(Err(error));
+    }
+    match endpoint(numbers.last().expect("nonempty")) {
+        Ok(()) => Some(Ok(())),
+        Err(error) => Some(Err(error)),
     }
 }

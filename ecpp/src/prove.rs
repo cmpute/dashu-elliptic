@@ -28,7 +28,7 @@ use crate::report::{Phase, Reporter};
 use crate::rng::Rng;
 use crate::scan::{self, Pool};
 use crate::schedule::Scheduler;
-use crate::verify::verify_timed_with;
+use crate::verify::verify_timed_in;
 use crate::UBig;
 
 /// What [`prove`] may change of FLINT's tuning.
@@ -679,7 +679,7 @@ fn proof_within(
             reporter.phase(Phase::Verify);
             reporter.verify_begin(certificate.steps.len());
             let verifying = Instant::now();
-            let verified = verify_timed_with(n, &certificate, threads, &|timing, done, total| {
+            let verified = verify_timed_in(n, &certificate, threads, Some(engine), &|timing, done, total| {
                 reporter.verify_step(timing, done, total);
             })
             .0;

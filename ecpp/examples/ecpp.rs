@@ -3,7 +3,7 @@
 //! ```text
 //! cargo run --release --example ecpp -- prove [--threads N] [--engine auto|cpu|gpu[N]] [--schedule auto|two-phase|alternating] [--seed S] [--tdivexp E] [--backtracks N] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] [--out FILE] NUMBER
 //! cargo run --release --example ecpp -- descend [--threads N] [--engine auto|cpu|gpu[N]] [--tdivexp E] [--backtracks N] [--cache-dir DIR] [--progress FILE] [--log FILE] [--verbose] [--no-progress] NUMBER
-//! cargo run --release --example ecpp -- verify [--threads N] FILE
+//! cargo run --release --example ecpp -- verify [--threads N] [--engine auto|cpu|gpu[N]] [--log FILE] FILE
 //! cargo run --release --example ecpp -- is-prime [--threads N] [--engine auto|cpu|gpu[N]] [--seed S] [--tdivexp E] [--backtracks N] [--cache-dir DIR] NUMBER
 //! ```
 //!
@@ -60,7 +60,7 @@ use std::fmt::Write as _;
 use std::time::Instant;
 
 use dashu_base::BitTest as _;
-use dashu_ecpp::{descend, prove, prove_with_stats, verify_timed, Certificate, EngineChoice, Params, PrimoInfo, PrimoTimes, ProveOptions, ProofStats, Schedule, COMMIT, VERSION};
+use dashu_ecpp::{descend, open_engine, prove, prove_with_stats, verify_timed_in, Certificate, EngineChoice, Params, PrimoInfo, PrimoTimes, ProveOptions, ProofStats, Schedule, COMMIT, VERSION};
 use dashu_int::UBig;
 
 const USAGE: &str = "usage:
@@ -341,7 +341,19 @@ fn main() {
                 std::process::exit(1);
             });
             let start = Instant::now();
-            let (result, timings) = verify_timed(&certificate.n, &certificate, options.threads());
+            // the elliptic-curve steps of a long certificate ride the
+            // engine's batches of order checks (`--engine`, auto by default)
+            let engine = match &options.engine {
+                EngineChoice::Cpu => None,
+                choice => Some(open_engine(choice, certificate.n.bit_len())),
+            };
+            let (result, timings) = verify_timed_in(
+                &certificate.n,
+                &certificate,
+                options.threads(),
+                engine.as_deref(),
+                &|_, _, _| {},
+            );
             // the per-step timings go to the file of --log, the lines the
             // proof's log keeps; the terminal has the summary only
             if let Some(log) = &options.log {

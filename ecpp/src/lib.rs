@@ -83,4 +83,13 @@ pub use progress::{Choice, Journal, Progress, ProgressLevel};
 pub use prove::{descend, is_prime, prove, prove_with_stats, Params, ProveOptions, ProofStats, Schedule, ALTERNATE_BITS};
 pub use rng::Rng;
 pub use scan::{cornacchia, shape, Candidate, Pool, PoolData, Primorial, Scan, Shape};
-pub use verify::{verify, verify_timed, verify_with_threads};
+pub use verify::{verify, verify_timed, verify_timed_in, verify_with_threads};
+/// The engine of a choice, for a proof or a verification built by hand:
+/// [`EngineChoice::Cpu`] is the host's engine, and `auto` the first GPU for
+/// a number of [`crate::engine::AUTO_GPU_BITS`] bits or more when there is
+/// one.  The steps of a proof or a verification run on it.
+pub fn open_engine(choice: &EngineChoice, bits: usize) -> Box<dyn Engine + 'static> {
+    // a GPU that does not open falls back to the host: a verification never
+    // fails because there was no engine
+    engine::engine(choice, bits).unwrap_or_else(|_| Box::new(crate::engine::CpuEngine))
+}
